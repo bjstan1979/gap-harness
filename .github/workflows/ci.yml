@@ -37,3 +37,11 @@ jobs:
       # The native smoke test: headless turns through the real shell launcher
       # (Git Bash is preinstalled on the runner) and a bg_task round trip.
       - run: python tests/smoke.py
+      - name: Native cmd.exe smoke
+        env:
+          GAP_WINDOWS_SHELL: cmd
+        run: python tests/smoke.py
+      - name: Native Windows PowerShell smoke
+        env:
+          GAP_WINDOWS_SHELL: powershell
+        run: python tests/smoke.py
