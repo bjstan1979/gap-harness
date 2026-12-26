@@ -341,6 +341,7 @@ impl AuthStore {
     }
 
     /// Atomically updates a single provider entry while preserving all other providers & fields.
+    #[cfg(test)]
     pub async fn upsert_oauth(&self, provider: &str, entry: &OAuthEntry) -> Result<()> {
         let _guard = self.lock.lock().await;
         let _file = self.lock_file().await?;
@@ -395,6 +396,38 @@ impl AuthStore {
             .collect();
         out.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
         Ok(out)
+    }
+
+    /// Returns `(name, OAuthEntry)` pairs for all saved accounts of `provider`.
+    pub fn list_account_entries(&self, provider: &str) -> Result<Vec<(String, OAuthEntry)>> {
+        let map = self.read_raw()?;
+        let canonical = canonical_provider_key(provider);
+        let pa = load_provider_accounts(&map, canonical);
+        Ok(pa.profiles.into_iter().collect())
+    }
+
+    /// Updates a specific saved account profile's tokens without changing which
+    /// account is active (also syncing top-level credentials if it IS active).
+    pub async fn update_account_entry(
+        &self,
+        provider: &str,
+        name: &str,
+        entry: &OAuthEntry,
+    ) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let _file = self.lock_file().await?;
+        let mut map = self.read_raw()?;
+        let canonical = canonical_provider_key(provider);
+        let mut pa = load_provider_accounts(&map, canonical);
+        if !pa.profiles.contains_key(name) {
+            return Ok(());
+        }
+        pa.profiles.insert(name.to_owned(), entry.clone());
+        store_provider_accounts(&mut map, canonical, &pa)?;
+        if pa.active == name {
+            map.insert(canonical.to_owned(), serde_json::to_value(entry)?);
+        }
+        write_json_atomic_0600(&self.path, &Value::Object(map))
     }
 
     /// Returns the currently active account summary for `provider`, if any.

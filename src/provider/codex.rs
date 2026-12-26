@@ -36,6 +36,142 @@ const SCOPE: &str = "openid profile email offline_access";
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuotaWindow {
+    pub used_percent: u8,
+    pub window_seconds: u64,
+    pub reset_after_seconds: Option<u64>,
+}
+
+impl QuotaWindow {
+    pub fn remaining_percent(&self) -> u8 {
+        100u8.saturating_sub(self.used_percent.min(100))
+    }
+
+    pub fn label(&self) -> String {
+        format_quota_window_label(self.window_seconds)
+    }
+
+    pub fn format_compact(&self) -> String {
+        let lbl = self.label();
+        let rem = self.remaining_percent();
+        match self.reset_after_seconds {
+            Some(secs) if secs > 0 => format!("{lbl} {rem}% left ({})", format_quota_reset(secs)),
+            _ => format!("{lbl} {rem}% left"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountQuota {
+    pub plan_type: Option<String>,
+    pub limit_reached: bool,
+    pub primary: Option<QuotaWindow>,
+    pub secondary: Option<QuotaWindow>,
+}
+
+impl AccountQuota {
+    pub fn format_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(w) = &self.primary {
+            parts.push(w.format_compact());
+        }
+        if let Some(w) = &self.secondary {
+            parts.push(w.format_compact());
+        }
+        if parts.is_empty() {
+            if self.limit_reached {
+                "limit reached".into()
+            } else {
+                "quota ok".into()
+            }
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+pub fn format_quota_window_label(seconds: u64) -> String {
+    if seconds == 0 {
+        return "win".into();
+    }
+    if seconds % 86_400 == 0 {
+        format!("{}d", seconds / 86_400)
+    } else if seconds % 3_600 == 0 {
+        format!("{}h", seconds / 3_600)
+    } else if seconds % 60 == 0 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+pub fn format_quota_reset(seconds: u64) -> String {
+    if seconds < 60 {
+        return "<1m".into();
+    }
+    let mins = seconds / 60;
+    if mins < 60 {
+        return format!("{mins}m");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours < 24 {
+        return if rem_mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h{rem_mins:02}m")
+        };
+    }
+    let days = hours / 24;
+    let rem_hours = hours % 24;
+    if rem_hours == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d{rem_hours}h")
+    }
+}
+
+fn parse_quota_window(v: &Value) -> Option<QuotaWindow> {
+    let used = v.get("used_percent").and_then(Value::as_u64)?;
+    let window_seconds = v
+        .get("limit_window_seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reset_after_seconds = v.get("reset_after_seconds").and_then(Value::as_u64);
+    Some(QuotaWindow {
+        used_percent: used.min(100) as u8,
+        window_seconds,
+        reset_after_seconds,
+    })
+}
+
+pub fn parse_codex_quota(body: &Value) -> Option<AccountQuota> {
+    let rl = body.get("rate_limit")?;
+    let primary = rl.get("primary_window").and_then(parse_quota_window);
+    let secondary = rl.get("secondary_window").and_then(parse_quota_window);
+    let limit_reached = rl
+        .get("limit_reached")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || rl.get("allowed").and_then(Value::as_bool) == Some(false);
+    let plan_type = body
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if primary.is_none() && secondary.is_none() && !limit_reached {
+        return None;
+    }
+    Some(AccountQuota {
+        plan_type,
+        limit_reached,
+        primary,
+        secondary,
+    })
+}
+
 #[derive(Clone)]
 pub struct CodexProvider {
     base_url: String,
@@ -66,6 +202,97 @@ impl CodexProvider {
             return live;
         }
         list_codex_models()
+    }
+
+    /// Concurrently fetches 5-hour and 7-day Codex usage quotas for all saved accounts.
+    pub async fn fetch_all_account_quotas(
+        auth_store: AuthStore,
+    ) -> std::collections::HashMap<String, AccountQuota> {
+        let Ok(provider) = Self::new(auth_store.clone()) else {
+            return std::collections::HashMap::new();
+        };
+        let Ok(entries) = auth_store.list_account_entries("openai-codex") else {
+            return std::collections::HashMap::new();
+        };
+        let futs = entries.into_iter().map(|(name, entry)| {
+            let p = provider.clone();
+            let store = auth_store.clone();
+            async move {
+                let quota = p.fetch_account_quota(&store, &name, entry).await.ok().flatten();
+                (name, quota)
+            }
+        });
+        futures::future::join_all(futs)
+            .await
+            .into_iter()
+            .filter_map(|(name, q)| q.map(|quota| (name, quota)))
+            .collect()
+    }
+
+    fn usage_url(&self) -> String {
+        let norm = self.base_url.trim_end_matches('/');
+        if let Some(prefix) = norm.strip_suffix("/codex/responses") {
+            format!("{prefix}/wham/usage")
+        } else if let Some(prefix) = norm.strip_suffix("/codex") {
+            format!("{prefix}/wham/usage")
+        } else {
+            format!("{norm}/wham/usage")
+        }
+    }
+
+    async fn fetch_account_quota(
+        &self,
+        store: &AuthStore,
+        name: &str,
+        mut entry: OAuthEntry,
+    ) -> Result<Option<AccountQuota>> {
+        if entry.is_expiring(60_000) && !entry.refresh.is_empty() {
+            if let Ok(refreshed) = refresh_codex_token(&self.http, entry.clone()).await {
+                let _ = store.update_account_entry("openai-codex", name, &refreshed).await;
+                entry = refreshed;
+            }
+        }
+        let account_id = extract_chatgpt_account_id(&entry.access)
+            .or_else(|| {
+                entry
+                    .extra
+                    .get("accountId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| anyhow!("Missing chatgpt_account_id"))?;
+        let url = self.usage_url();
+        let mut resp = self
+            .http
+            .get(&url)
+            .header("authorization", format!("Bearer {}", entry.access))
+            .header("chatgpt-account-id", &account_id)
+            .header("originator", "pi")
+            .header("accept", "application/json")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await?;
+        if matches!(resp.status().as_u16(), 401 | 403) && !entry.refresh.is_empty() {
+            if let Ok(refreshed) = refresh_codex_token(&self.http, entry.clone()).await {
+                let _ = store.update_account_entry("openai-codex", name, &refreshed).await;
+                let next_acc = extract_chatgpt_account_id(&refreshed.access).unwrap_or(account_id);
+                resp = self
+                    .http
+                    .get(&url)
+                    .header("authorization", format!("Bearer {}", refreshed.access))
+                    .header("chatgpt-account-id", next_acc)
+                    .header("originator", "pi")
+                    .header("accept", "application/json")
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await?;
+            }
+        }
+        if !resp.status().is_success() {
+            bail!("Codex usage HTTP {}", resp.status());
+        }
+        let body: Value = resp.json().await?;
+        Ok(parse_codex_quota(&body))
     }
 
     async fn fetch_live_models(&self) -> Result<Vec<ModelInfo>> {
@@ -405,6 +632,10 @@ pub fn is_terminal_rate_limit_error(error_text: &str) -> bool {
         "gousagelimiterror",
         "freeusagelimiterror",
         "monthly usage limit reached",
+        "usage_limit_reached",
+        "usage limit has been reached",
+        "usage_not_included",
+        "plan_limit_reached",
         "available balance",
         "insufficient_quota",
         "out of budget",
@@ -679,9 +910,39 @@ mod tests {
     fn distinguishes_terminal_quota_errors() {
         assert!(is_terminal_rate_limit_error("Error: insufficient_quota"));
         assert!(is_terminal_rate_limit_error("Monthly usage limit reached"));
+        assert!(is_terminal_rate_limit_error(
+            r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":1294}}"#
+        ));
         assert!(!is_terminal_rate_limit_error(
             "rate_limit_exceeded, try again in 2s"
         ));
+    }
+
+    #[test]
+    fn parses_codex_wham_usage_quota() {
+        let body = json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "allowed": false,
+                "limit_reached": true,
+                "primary_window": {
+                    "used_percent": 100,
+                    "limit_window_seconds": 18000,
+                    "reset_after_seconds": 1020
+                },
+                "secondary_window": {
+                    "used_percent": 32,
+                    "limit_window_seconds": 604800,
+                    "reset_after_seconds": 568378
+                }
+            }
+        });
+        let q = parse_codex_quota(&body).expect("quota parsed");
+        assert!(q.limit_reached);
+        assert_eq!(q.plan_type.as_deref(), Some("plus"));
+        assert_eq!(q.primary.as_ref().unwrap().remaining_percent(), 0);
+        assert_eq!(q.secondary.as_ref().unwrap().remaining_percent(), 68);
+        assert_eq!(q.format_summary(), "5h 0% left (17m) · 7d 68% left (6d13h)");
     }
 
     #[test]

@@ -827,6 +827,23 @@ impl Frontend {
                         selected,
                         filter: String::new(),
                     });
+                    if self.app.provider == ProviderKind::Codex {
+                        self.app.account_quota_req += 1;
+                        self.app.account_quotas_pending = true;
+                        let request = self.app.account_quota_req;
+                        let store = self.auth_store.clone();
+                        let tx = self.ui_tx.clone();
+                        tokio::spawn(async move {
+                            let quotas =
+                                crate::provider::codex::CodexProvider::fetch_all_account_quotas(
+                                    store,
+                                )
+                                .await;
+                            let _ = tx.send(UiAsyncMsg::AccountQuotas { request, quotas });
+                        });
+                    } else {
+                        self.app.account_quotas_pending = false;
+                    }
                 }
                 Err(e) => self.app.push_system(format!("{e:#}")),
             }
@@ -844,6 +861,14 @@ impl Frontend {
                     ));
                 }
                 Ok(accounts) => {
+                    let quotas = if self.app.provider == ProviderKind::Codex {
+                        crate::provider::codex::CodexProvider::fetch_all_account_quotas(
+                            self.auth_store.clone(),
+                        )
+                        .await
+                    } else {
+                        std::collections::HashMap::new()
+                    };
                     let mut lines = vec![format!("Saved {} accounts:", self.app.provider.as_str())];
                     for acc in accounts {
                         let mark = if acc.active { "●" } else { " " };
@@ -853,13 +878,23 @@ impl Frontend {
                         {
                             meta.push(email.to_owned());
                         }
-                        if let Some(plan) = acc.plan_type.as_deref() {
+                        if let Some(plan) = acc.plan_type.as_deref().or_else(|| {
+                            quotas.get(&acc.name).and_then(|q| q.plan_type.as_deref())
+                        }) {
                             meta.push(plan.to_owned());
                         }
+                        let quota_suffix = quotas
+                            .get(&acc.name)
+                            .map(|q| format!(" — {}", q.format_summary()))
+                            .unwrap_or_default();
                         if meta.is_empty() {
-                            lines.push(format!("  {mark} {}", acc.name));
+                            lines.push(format!("  {mark} {}{quota_suffix}", acc.name));
                         } else {
-                            lines.push(format!("  {mark} {} ({})", acc.name, meta.join(" · ")));
+                            lines.push(format!(
+                                "  {mark} {} ({}){quota_suffix}",
+                                acc.name,
+                                meta.join(" · ")
+                            ));
                         }
                     }
                     self.app.push_system(lines.join("\n"));

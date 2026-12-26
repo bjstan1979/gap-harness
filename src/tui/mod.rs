@@ -81,6 +81,10 @@ enum UiAsyncMsg {
     FilesListed(PathBuf, Vec<String>),
     Pager(String, Vec<String>),
     LoginCompleted(String),
+    AccountQuotas {
+        request: u64,
+        quotas: std::collections::HashMap<String, crate::provider::codex::AccountQuota>,
+    },
 }
 
 enum KeyAction {
@@ -1249,6 +1253,25 @@ impl Frontend {
                 }
                 self.refresh_active_account();
                 self.app.push_system(s);
+                true
+            }
+            UiAsyncMsg::AccountQuotas { request, quotas } => {
+                if request != self.app.account_quota_req {
+                    return false;
+                }
+                self.app.account_quotas_pending = false;
+                if let Some(Overlay::AccountPicker { accounts, .. }) = &mut self.app.overlay {
+                    for acc in accounts.iter_mut() {
+                        if acc.plan_type.is_none()
+                            && let Some(plan) = quotas
+                                .get(&acc.name)
+                                .and_then(|q| q.plan_type.as_deref())
+                        {
+                            acc.plan_type = Some(plan.to_owned());
+                        }
+                    }
+                }
+                self.app.account_quotas = quotas;
                 true
             }
             UiAsyncMsg::Compacted { result, cancelled } => {

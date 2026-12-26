@@ -315,9 +315,19 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
                 )
             };
             let inner = picker_frame(frame, popup, title, &t);
-            let list = draw_search(frame, inner, filter, "Account name or email…", false, &t);
+            let show_quota = app.provider == crate::provider::types::ProviderKind::Codex;
+            let list = draw_search(
+                frame,
+                inner,
+                filter,
+                "Account name or email…",
+                show_quota && app.account_quotas_pending,
+                &t,
+            );
             let filtered = crate::tui::app::filter_accounts(accounts, filter);
-            let (sel, start, end) = picker_window(*selected, filtered.len(), list.height);
+            let rows_per_item = if show_quota { 2 } else { 1 };
+            let visible_slots = (list.height / rows_per_item).max(1);
+            let (sel, start, end) = picker_window(*selected, filtered.len(), visible_slots);
             let items: Vec<ListItem> = if filtered.is_empty() {
                 vec![ListItem::new(Span::styled(
                     "  No matching accounts. Use /login to add one.",
@@ -338,7 +348,12 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
                         {
                             detail.push(email.to_owned());
                         }
-                        if let Some(plan) = acc.plan_type.as_deref() {
+                        let quota = app.account_quotas.get(&acc.name);
+                        if let Some(plan) = acc
+                            .plan_type
+                            .as_deref()
+                            .or_else(|| quota.and_then(|q| q.plan_type.as_deref()))
+                        {
                             detail.push(plan.to_owned());
                         }
                         if detail.is_empty()
@@ -347,12 +362,12 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
                         {
                             detail.push(id.chars().take(18).collect());
                         }
-                        let text = if detail.is_empty() {
+                        let header = if detail.is_empty() {
                             format!("{cursor}{active} {}", acc.name)
                         } else {
-                            format!("{cursor}{active} {:<26} {}", acc.name, detail.join(" · "))
+                            format!("{cursor}{active} {}  ({})", acc.name, detail.join(" · "))
                         };
-                        let style = if is_sel {
+                        let header_style = if is_sel {
                             Style::default()
                                 .fg(t.active_fg)
                                 .bg(t.active_bg)
@@ -362,7 +377,75 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
                         } else {
                             Style::default().fg(t.text)
                         };
-                        ListItem::new(text).style(style)
+                        if !show_quota {
+                            return ListItem::new(header).style(header_style);
+                        }
+                        let row_bg = if is_sel { t.active_bg } else { t.overlay_bg };
+                        let quota_line = if let Some(q) = quota {
+                            let mut spans = vec![Span::styled("   ", Style::default().bg(row_bg))];
+                            let window_color = |w: &crate::provider::codex::QuotaWindow| {
+                                let rem = w.remaining_percent();
+                                if rem == 0 {
+                                    t.error
+                                } else if rem <= 20 {
+                                    t.warning
+                                } else if is_sel {
+                                    t.active_fg
+                                } else {
+                                    t.text_secondary
+                                }
+                            };
+                            if let Some(primary) = &q.primary {
+                                spans.push(Span::styled(
+                                    primary.format_compact(),
+                                    Style::default().fg(window_color(primary)).bg(row_bg),
+                                ));
+                            }
+                            if let Some(secondary) = &q.secondary {
+                                if q.primary.is_some() {
+                                    spans.push(Span::styled(
+                                        " · ",
+                                        Style::default()
+                                            .fg(if is_sel { t.active_fg } else { t.muted })
+                                            .bg(row_bg),
+                                    ));
+                                }
+                                spans.push(Span::styled(
+                                    secondary.format_compact(),
+                                    Style::default().fg(window_color(secondary)).bg(row_bg),
+                                ));
+                            }
+                            if q.primary.is_none() && q.secondary.is_none() {
+                                let fg = if q.limit_reached {
+                                    t.error
+                                } else if is_sel {
+                                    t.active_fg
+                                } else {
+                                    t.muted
+                                };
+                                spans.push(Span::styled(
+                                    q.format_summary(),
+                                    Style::default().fg(fg).bg(row_bg),
+                                ));
+                            }
+                            Line::from(spans)
+                        } else if app.account_quotas_pending {
+                            Line::from(Span::styled(
+                                "   Loading 5h / 7d quota…",
+                                Style::default()
+                                    .fg(if is_sel { t.active_fg } else { t.muted })
+                                    .bg(row_bg),
+                            ))
+                        } else {
+                            Line::from(Span::styled(
+                                "   Quota unavailable",
+                                Style::default()
+                                    .fg(if is_sel { t.active_fg } else { t.muted })
+                                    .bg(row_bg),
+                            ))
+                        };
+                        ListItem::new(vec![Line::from(Span::styled(header, header_style)), quota_line])
+                            .style(Style::default().bg(row_bg))
                     })
                     .collect()
             };
