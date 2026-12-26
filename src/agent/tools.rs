@@ -1,5 +1,5 @@
 use crate::agent::context_broker::ContextBroker;
-use crate::agent::edit::{EditOp, FileViewTracker, lock_file, prepare_edits};
+use crate::agent::edit::{EditOp, FileViewTracker, lock_file, lock_read, prepare_edits};
 use crate::agent::fs_tools::{exec_glob, exec_grep, extract_outline};
 use crate::agent::image::{detect_supported_image_mime, process_image};
 use crate::agent::runner::AgentEvent;
@@ -500,7 +500,7 @@ fn exec_read(
     let path = resolve_path(cwd, raw_path);
     // Don't let a read publish its old view after a cooperating writer publishes
     // the new one. Reads need no undo lock.
-    let _file = lock_file(&path);
+    let _file = lock_read(&path);
     let meta = fs::metadata(&path).with_context(|| format!("Cannot read {}", path.display()))?;
     anyhow::ensure!(
         meta.is_file(),
@@ -704,7 +704,7 @@ fn exec_write(
     let path = resolve_path(cwd, raw_path);
     // Lock order: runtime undo stack, process-wide file lock(s), runtime views.
     let mut undo = undo.lock().unwrap_or_else(|e| e.into_inner());
-    let file = lock_file(&path);
+    let file = lock_file(&path)?;
     let unseen: Option<(String, u64)> = match fs::metadata(&path) {
         Ok(m) if m.is_file() && m.len() <= MAX_READ_BYTES => fs::read(&path)
             .ok()
@@ -776,13 +776,13 @@ fn exec_edit(
     let edits: Vec<EditOp> = serde_json::from_value(edits_val.clone())?;
     let path = resolve_path(cwd, raw_path);
     let mut undo = (!dry_run).then(|| undo.lock().unwrap_or_else(|e| e.into_inner()));
-    let file = lock_file(&path);
+    let file = (!dry_run).then(|| lock_file(&path)).transpose()?;
     let view = views
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .snapshot(&path);
     let mut prepared = prepare_edits(&path, &edits, dry_run, view)?;
-    if let Some(undo) = &mut undo {
+    if let (Some(undo), Some(file)) = (&mut undo, file) {
         let warn = undo.write_and_record_locked(
             &path,
             prepared.content.as_bytes(),
@@ -1036,6 +1036,69 @@ mod tests {
         fs::write(&blocked, "new").unwrap();
         undo.lock().unwrap().undo(None, 1, false).unwrap();
         assert!(!blocked.exists());
+    }
+
+    #[test]
+    fn parallel_cli_edits_preserve_every_committed_line() -> anyhow::Result<()> {
+        const CHILD: &str = "GAP_TEST_EDIT_PROCESS_INDEX";
+        if let Ok(i) = std::env::var(CHILD) {
+            let cwd = std::env::current_dir()?;
+            fs::write(format!("ready-{i}"), [])?;
+            let start = std::time::Instant::now();
+            while !cwd.join("go").exists() {
+                anyhow::ensure!(start.elapsed().as_secs() < 30, "parent did not signal");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            for j in 0..8 {
+                exec_edit(
+                    &json!({"path":"shared.txt", "edits":[{
+                        "oldText": format!("old-{i}-{j}"), "newText": format!("new-{i}-{j}")
+                    }]}),
+                    &cwd,
+                    &Default::default(),
+                    &Default::default(),
+                )?;
+            }
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shared.txt");
+        let original: String = (0..12)
+            .flat_map(|i| (0..8).map(move |j| format!("old-{i}-{j}\n")))
+            .collect();
+        fs::write(&path, &original)?;
+        let mut children = Vec::new();
+        for i in 0..12 {
+            children.push(
+                std::process::Command::new(std::env::current_exe()?)
+                    .current_dir(dir.path())
+                    .arg("parallel_cli_edits_preserve_every_committed_line")
+                    .env(CHILD, i.to_string())
+                    .env("GAP_HOME", dir.path())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()?,
+            );
+        }
+        let start = std::time::Instant::now();
+        while !(0..12).all(|i| dir.path().join(format!("ready-{i}")).exists())
+            && start.elapsed().as_secs() < 20
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        fs::write(dir.path().join("go"), [])?;
+        let outputs = children
+            .into_iter()
+            .map(std::process::Child::wait_with_output)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        for out in outputs {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+        assert_eq!(fs::read_to_string(path)?, original.replace("old-", "new-"));
+        Ok(())
     }
 
     #[test]

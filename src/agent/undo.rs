@@ -108,7 +108,7 @@ impl FileUndoStack {
         expected_base: Option<&str>,
         tool: &'static str,
     ) -> Result<Option<String>> {
-        let file = lock_file(path);
+        let file = lock_file(path)?;
         self.write_and_record_locked(path, new_bytes, expected_base, tool, &file)
     }
 
@@ -119,7 +119,7 @@ impl FileUndoStack {
         new_bytes: &[u8],
         expected_base: Option<&str>,
         tool: &'static str,
-        _file: &std::sync::MutexGuard<'static, ()>,
+        _file: &super::edit::WriteGuard,
     ) -> Result<Option<String>> {
         let existing_meta = match fs::symlink_metadata(path) {
             Ok(meta) => Some(meta),
@@ -291,7 +291,7 @@ impl FileUndoStack {
 
         // Hold every selected path from validation to the last restore, even
         // for force=true. Other runtimes may use independent undo stacks.
-        let _files = lock_files(indices.iter().map(|&idx| self.entries[idx].path.as_path()));
+        let _files = lock_files(indices.iter().map(|&idx| self.entries[idx].path.as_path()))?;
 
         // Pre-validate every file against external changes before mutating disk.
         if !force {

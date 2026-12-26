@@ -1,9 +1,8 @@
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::collections::HashMap;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::{Read as _, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -142,40 +141,63 @@ pub(super) fn file_key(path: &Path) -> PathBuf {
 }
 
 // Atomic rename prevents torn reads but does not make a check followed by
-// rename atomic. These process-wide locks coordinate independent runtimes
-// whose undo stacks are not shared. Shell/user/other process writes do not
-// participate. Fixed stripes avoid unbounded lock storage; collisions only
-// serialize unrelated files.
-const FILE_LOCK_STRIPES: usize = 256;
-static FILE_LOCKS: [Mutex<()>; FILE_LOCK_STRIPES] = [const { Mutex::new(()) }; FILE_LOCK_STRIPES];
+// rename atomic. Runtimes share local stripes; cooperating writers with the
+// same harness home also lock stable sidecars, not the replaced file inode.
+// Never unlink a sidecar: other processes may already have it open.
+static FILE_LOCKS: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
 
 fn file_lock_index(path: &Path) -> usize {
     let key = file_key(path);
-    let mut hasher = DefaultHasher::new();
-    #[cfg(not(windows))]
-    key.hash(&mut hasher);
     #[cfg(windows)]
-    key.to_string_lossy().to_lowercase().hash(&mut hasher);
-    hasher.finish() as usize % FILE_LOCK_STRIPES
+    let key = key.to_string_lossy().to_lowercase();
+    #[cfg(windows)]
+    let bytes = key.as_bytes();
+    #[cfg(not(windows))]
+    let bytes = key.as_os_str().as_encoded_bytes();
+    Sha256::digest(bytes)[0] as usize
 }
 
-pub(super) fn lock_file(path: &Path) -> MutexGuard<'static, ()> {
-    FILE_LOCKS[file_lock_index(path)]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+fn local_lock(index: usize) -> MutexGuard<'static, ()> {
+    FILE_LOCKS[index].lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn lock_files<'a>(
-    paths: impl IntoIterator<Item = &'a Path>,
-) -> Vec<MutexGuard<'static, ()>> {
+pub(super) fn lock_read(path: &Path) -> MutexGuard<'static, ()> {
+    local_lock(file_lock_index(path))
+}
+
+pub(super) struct WriteGuard {
+    _sidecar: fs::File,
+    _local: MutexGuard<'static, ()>,
+}
+
+fn lock_stripe(index: usize) -> Result<WriteGuard> {
+    let local = local_lock(index);
+    let dir = super::home_dir()
+        .ok_or_else(|| anyhow!("Cannot locate harness home for workspace lock"))?
+        .join(".gap-harness/workspace-locks");
+    fs::create_dir_all(&dir)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{index:02x}.lock")))?;
+    file.lock()?;
+    Ok(WriteGuard {
+        _sidecar: file,
+        _local: local,
+    })
+}
+
+pub(super) fn lock_file(path: &Path) -> Result<WriteGuard> {
+    lock_stripe(file_lock_index(path))
+}
+
+pub(super) fn lock_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<Vec<WriteGuard>> {
     let mut indices: Vec<_> = paths.into_iter().map(file_lock_index).collect();
     // Acquiring in stripe order avoids ABBA deadlocks between undo batches.
     indices.sort_unstable();
     indices.dedup();
-    indices
-        .into_iter()
-        .map(|i| FILE_LOCKS[i].lock().unwrap_or_else(|e| e.into_inner()))
-        .collect()
+    indices.into_iter().map(lock_stripe).collect()
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
