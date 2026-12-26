@@ -1,5 +1,5 @@
 use crate::agent::context_broker::ContextBroker;
-use crate::agent::edit::{EditOp, FileViewTracker, prepare_edits};
+use crate::agent::edit::{EditOp, FileViewTracker, lock_file, prepare_edits};
 use crate::agent::fs_tools::{exec_glob, exec_grep, extract_outline};
 use crate::agent::image::{detect_supported_image_mime, process_image};
 use crate::agent::runner::AgentEvent;
@@ -355,7 +355,25 @@ pub async fn execute_exclusive_tool(
         }
         "schedule" => super::schedule::execute(args, ctx.session),
         "update_plan" => super::plan::execute(ctx.call_id, args, ctx.session),
-        "undo" => exec_undo(args, ctx.cwd, ctx.views, ctx.undo, &mut undone_paths),
+        "undo" => {
+            let args = args.clone();
+            let cwd = ctx.cwd.to_path_buf();
+            let views = Arc::clone(ctx.views);
+            let undo = Arc::clone(ctx.undo);
+            match tokio::task::spawn_blocking(move || {
+                let mut paths = Vec::new();
+                let result = exec_undo(&args, &cwd, &views, &undo, &mut paths);
+                (result, paths)
+            })
+            .await
+            {
+                Ok((result, paths)) => {
+                    undone_paths = paths;
+                    result
+                }
+                Err(e) => Err(anyhow::anyhow!("undo task panicked: {e}")),
+            }
+        }
         _ => {
             let env = SharedToolEnv {
                 cwd: ctx.cwd,
@@ -480,6 +498,9 @@ fn exec_read(
         "read 'mode' must be 'lines' or 'outline'"
     );
     let path = resolve_path(cwd, raw_path);
+    // Don't let a read publish its old view after a cooperating writer publishes
+    // the new one. Reads need no undo lock.
+    let _file = lock_file(&path);
     let meta = fs::metadata(&path).with_context(|| format!("Cannot read {}", path.display()))?;
     anyhow::ensure!(
         meta.is_file(),
@@ -681,6 +702,9 @@ fn exec_write(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("write requires 'content'"))?;
     let path = resolve_path(cwd, raw_path);
+    // Lock order: runtime undo stack, process-wide file lock(s), runtime views.
+    let mut undo = undo.lock().unwrap_or_else(|e| e.into_inner());
+    let file = lock_file(&path);
     let unseen: Option<(String, u64)> = match fs::metadata(&path) {
         Ok(m) if m.is_file() && m.len() <= MAX_READ_BYTES => fs::read(&path)
             .ok()
@@ -696,10 +720,7 @@ fn exec_write(
         )),
         _ => None,
     };
-    let warn = undo
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .write_and_record(&path, content.as_bytes(), None, "write")?;
+    let warn = undo.write_and_record_locked(&path, content.as_bytes(), None, "write", &file)?;
     views
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -754,21 +775,21 @@ fn exec_edit(
         .ok_or_else(|| anyhow::anyhow!("edit requires 'edits' array"))?;
     let edits: Vec<EditOp> = serde_json::from_value(edits_val.clone())?;
     let path = resolve_path(cwd, raw_path);
+    let mut undo = (!dry_run).then(|| undo.lock().unwrap_or_else(|e| e.into_inner()));
+    let file = lock_file(&path);
     let view = views
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .snapshot(&path);
     let mut prepared = prepare_edits(&path, &edits, dry_run, view)?;
-    if !dry_run {
-        let warn = undo
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_and_record(
-                &path,
-                prepared.content.as_bytes(),
-                Some(&prepared.base),
-                "edit",
-            )?;
+    if let Some(undo) = &mut undo {
+        let warn = undo.write_and_record_locked(
+            &path,
+            prepared.content.as_bytes(),
+            Some(&prepared.base),
+            "edit",
+            &file,
+        )?;
         {
             let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
             prepared.record_view(&path, &mut guard);
@@ -818,10 +839,8 @@ fn exec_undo(
     let steps = steps as usize;
     let force = args.force.unwrap_or(false);
 
-    let outcome =
-        undo.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .undo(target.as_deref(), steps, force);
+    let mut undo = undo.lock().unwrap_or_else(|e| e.into_inner());
+    let outcome = undo.undo(target.as_deref(), steps, force);
     if let Some(completed) = UndoOutcome::completed(&outcome) {
         views.lock().unwrap_or_else(|e| e.into_inner()).clear();
         undone_paths.extend(completed.touched_paths().map(Path::to_path_buf));
@@ -1017,6 +1036,188 @@ mod tests {
         fs::write(&blocked, "new").unwrap();
         undo.lock().unwrap().undo(None, 1, false).unwrap();
         assert!(!blocked.exists());
+    }
+
+    #[test]
+    fn concurrent_edits_do_not_lose_successful_updates() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        const WORKERS: usize = 24;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let path = cwd.join("shared.txt");
+        let original: String = (0..WORKERS).map(|i| format!("before-{i}\n")).collect();
+        for _ in 0..6 {
+            fs::write(&path, &original).unwrap();
+            let start = Barrier::new(WORKERS);
+            thread::scope(|scope| {
+                let handles: Vec<_> = (0..WORKERS)
+                    .map(|i| {
+                        let start = &start;
+                        scope.spawn(move || {
+                            // Separate agents share a workspace, not their undo histories.
+                            let views = Default::default();
+                            let undo = Default::default();
+                            start.wait();
+                            exec_edit(
+                                &json!({"path": "./shared.txt", "edits": [{
+                                    "oldText": format!("before-{i}"),
+                                    "newText": format!("after-{i}")
+                                }]}),
+                                cwd,
+                                &views,
+                                &undo,
+                            )
+                        })
+                    })
+                    .collect();
+                let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+                let final_text = fs::read_to_string(&path).unwrap();
+                for (i, result) in results.into_iter().enumerate() {
+                    result.unwrap();
+                    assert_eq!(
+                        final_text.lines().nth(i).unwrap(),
+                        format!("after-{i}"),
+                        "successful edit {i} was lost"
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn concurrent_writes_capture_each_predecessor() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        const WORKERS: usize = 24;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let path = cwd.join("nested/file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(cwd, cwd.join("alias")).unwrap();
+        #[cfg(unix)]
+        let alias = "alias/nested/./file";
+        #[cfg(not(unix))]
+        let alias = "nested/./file";
+        let start = Barrier::new(WORKERS);
+        let views = Default::default();
+        let stacks = thread::scope(|scope| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|i| {
+                    let start = &start;
+                    let views = &views;
+                    scope.spawn(move || {
+                        let undo = Default::default();
+                        start.wait();
+                        exec_write(
+                            &json!({"path": if i % 2 == 0 { alias } else { "nested/file" },
+                                "content": i.to_string()}),
+                            cwd,
+                            views,
+                            &undo,
+                        )
+                        .unwrap();
+                        undo
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        // The last committed write also owns the last published view.
+        assert!(
+            views
+                .lock()
+                .unwrap()
+                .is_fresh(&path, &fs::read(&path).unwrap())
+        );
+
+        // Every successful write must have captured the immediately previous
+        // version. Unwinding in commit order must visit all 24 then remove it.
+        for _ in 0..WORKERS {
+            let writer: usize = fs::read_to_string(&path).unwrap().parse().unwrap();
+            exec_undo(
+                &json!({"path": alias}),
+                cwd,
+                &Default::default(),
+                &stacks[writer],
+                &mut Vec::new(),
+            )
+            .unwrap();
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn concurrent_undo_never_clobbers_newer_write() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let path = cwd.join("file");
+        // Both restoring a prior snapshot and removing a created file race
+        // against an overwrite in another runtime.
+        for original in [None, Some("original".repeat(16 * 1024))] {
+            for _ in 0..16 {
+                if let Some(original) = &original {
+                    fs::write(&path, original).unwrap();
+                }
+                let older = Default::default();
+                let newer = Default::default();
+                let views = Default::default();
+                exec_write(
+                    &json!({"path":"file", "content":"older"}),
+                    cwd,
+                    &views,
+                    &older,
+                )
+                .unwrap();
+                let start = Barrier::new(2);
+                let result = thread::scope(|scope| {
+                    let undo = scope.spawn(|| {
+                        start.wait();
+                        exec_undo(
+                            &json!({"path":"file"}),
+                            cwd,
+                            &views,
+                            &older,
+                            &mut Vec::new(),
+                        )
+                    });
+                    start.wait();
+                    exec_write(
+                        &json!({"path":"file", "content":"newer"}),
+                        cwd,
+                        &views,
+                        &newer,
+                    )
+                    .unwrap();
+                    undo.join().unwrap()
+                });
+                assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
+                exec_undo(&json!({}), cwd, &views, &newer, &mut Vec::new()).unwrap();
+                match result {
+                    Ok(_) => match &original {
+                        Some(original) => assert_eq!(&fs::read_to_string(&path).unwrap(), original),
+                        None => assert!(!path.exists()),
+                    },
+                    Err(err) => {
+                        assert!(
+                            err.to_string().contains("modified outside write/edit"),
+                            "{err:#}"
+                        );
+                        assert_eq!(fs::read_to_string(&path).unwrap(), "older");
+                        exec_undo(&json!({}), cwd, &views, &older, &mut Vec::new()).unwrap();
+                    }
+                }
+            }
+        }
     }
 
     #[test]

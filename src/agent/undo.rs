@@ -1,10 +1,12 @@
-//! Lightweight, zero-overhead in-memory undo stack for `write` and `edit` tools.
+//! Lightweight in-memory undo stack for `write` and `edit` tools.
 //!
 //! Only tracks file mutations made directly by `write` and `edit` in the current
 //! runtime. Never scans the workspace, never writes blob stores, and never blocks
 //! `bash` or `bg_task` execution.
 
-use crate::agent::edit::{atomic_write_with_permissions, sha256_hex};
+use crate::agent::edit::{
+    atomic_write_with_permissions, file_key, lock_file, lock_files, sha256_hex,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::VecDeque;
 use std::fs;
@@ -98,6 +100,7 @@ impl FileUndoStack {
 
     /// Atomically write `new_bytes` to `path` and record the previous file state
     /// in the in-memory undo stack (when within size limits).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn write_and_record(
         &mut self,
         path: &Path,
@@ -105,7 +108,26 @@ impl FileUndoStack {
         expected_base: Option<&str>,
         tool: &'static str,
     ) -> Result<Option<String>> {
-        let existing_meta = fs::symlink_metadata(path).ok();
+        let file = lock_file(path);
+        self.write_and_record_locked(path, new_bytes, expected_base, tool, &file)
+    }
+
+    /// Caller holds the file lock across tool-specific preparation and view publication.
+    pub(super) fn write_and_record_locked(
+        &mut self,
+        path: &Path,
+        new_bytes: &[u8],
+        expected_base: Option<&str>,
+        tool: &'static str,
+        _file: &std::sync::MutexGuard<'static, ()>,
+    ) -> Result<Option<String>> {
+        let existing_meta = match fs::symlink_metadata(path) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(err).with_context(|| format!("Cannot inspect {}", path.display()));
+            }
+        };
         let mut before_bytes: Option<Vec<u8>> = None;
         let mut note: Option<String> = None;
 
@@ -174,7 +196,7 @@ impl FileUndoStack {
         // Record only if we had no size-limit skip.
         if note.is_none() {
             self.next_id += 1;
-            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let canonical = file_key(path);
             self.entries.push_back(UndoEntry {
                 id: self.next_id,
                 path: canonical,
@@ -244,8 +266,7 @@ impl FileUndoStack {
         force: bool,
     ) -> Result<UndoOutcome> {
         ensure!(steps >= 1, "undo 'steps' must be at least 1");
-        let target_norm =
-            target_path.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let target_norm = target_path.map(file_key);
 
         // Select matching indices from newest to oldest.
         let mut indices = Vec::with_capacity(steps.min(self.entries.len()));
@@ -267,6 +288,10 @@ impl FileUndoStack {
             }
             bail!("Nothing to undo (no write/edit history recorded in this session).");
         }
+
+        // Hold every selected path from validation to the last restore, even
+        // for force=true. Other runtimes may use independent undo stacks.
+        let _files = lock_files(indices.iter().map(|&idx| self.entries[idx].path.as_path()));
 
         // Pre-validate every file against external changes before mutating disk.
         if !force {
