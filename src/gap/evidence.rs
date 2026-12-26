@@ -251,13 +251,6 @@ impl EvidenceTracker {
             .values()
             .filter(|c| c.passed == Some(true) && c.validity == Validity::Current)
             .count();
-        let next_hint = if unresolved > 0 {
-            "fix unresolved failures before delivery"
-        } else if passed_current > 0 {
-            "review check scope and coverage before delivery"
-        } else {
-            "run verification before delivery"
-        };
         let mut parts = vec![
             format!("{modified} modified file(s)"),
             format!("{passed_current} current passing check(s)"),
@@ -266,7 +259,7 @@ impl EvidenceTracker {
         if boundary > 0 {
             parts.push(format!("{boundary} boundary event(s)"));
         }
-        Some(format!("{} | {next_hint}", parts.join(" | ")))
+        Some(parts.join(" | "))
     }
 
     /// GAP Tier-1 live epistemic status line (0ms, zero subprocesses).

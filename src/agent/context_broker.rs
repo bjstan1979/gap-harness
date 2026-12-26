@@ -270,7 +270,7 @@ impl ContextBroker {
 
         if !sections.is_empty() {
             blocks.push(format!(
-                "<context_files>\nThe following files are pre-loaded and verified against your working directory (do NOT re-read them unless you need lines beyond truncation):\n\n{}\n</context_files>",
+                "<context_files>\nThe following files are pre-loaded and verified against your working directory:\n\n{}\n</context_files>",
                 sections.join("\n\n")
             ));
         }

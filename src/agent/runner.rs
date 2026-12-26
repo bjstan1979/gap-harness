@@ -66,30 +66,17 @@ const HOST_OS: &str = "macOS";
 #[cfg(not(any(windows, target_os = "macos")))]
 const HOST_OS: &str = "Linux";
 
+const BATCH_EDIT_GUIDANCE: &str = "Batch known changes to each file in one `edit` call.";
+
 const BASE_SYSTEM_PROMPT: &str = concat!(
-    "Minimize total time to a correct, verified result. Weigh the expected benefit of each additional model round trip or tool call against its cost. ",
-    "Before expanding verification, identify what remaining risk could materially affect the user. ",
-    "Deliver promptly once the evidence supports the user's requirements and no material risk remains unresolved. ",
     "Prefer native `glob`, `grep`, and `read` (including `mode='outline'`) for file inspection. ",
-    "Keep tightly coupled changes together. Batch known changes to each file in one `edit` call. ",
-    "Send independent tool calls together in the same response so they can run in parallel. ",
-    "Wait for results that later calls depend on. Pair `update_plan` with real work. ",
-    "For substantial independent modules or investigations, maximize parallel generation throughput. ",
-    "Start the longest independent implementation paths together as soon as interfaces are clear. ",
-    "Own one path yourself. Give each worker a distinct deliverable and disjoint files (3-6 concurrent units when warranted). ",
-    "If several modules can be built independently, parallelize implementation as well as tests. ",
-    "Use `mode='explore'` for read-only work, `mode='worker'` with `worktree=true` and `auto_merge=true` for isolated parallel writes, ",
-    "`contract` for agreed interfaces and exact invocation examples, `depends_on` for real dependencies, and `action='start'` to overlap parent work. ",
-    "Workers inherit bounded active request text and matching parent-read files. Spell out any missing requirements from prior turns. ",
-    "After merge, use worker summaries and outlines to target integration checks. Reuse current post-merge `verify` results. ",
-    "Reopen only relevant sections for failures, conflicts or uncovered risks. ",
     "Check `<environment>` for workspace layout, local skills (read a matching skill's `SKILL.md` before using it), ",
-    "and host CLIs, and consult `<channels>` for live async worker, delivery, and verification status."
+    "and host CLIs. `<channels>` contains live workspace and task status."
 );
 
-const EXPLORE_SUBAGENT_PROMPT: &str = "You are a fast read-only exploration subagent running in-process inside gap-harness. You only have read-only tools (`read`, `glob`, `grep`, `history_ref`). Use the workspace file list and any pre-loaded `<context_files>` directly without re-reading them, batch parallel `glob`/`grep`/`read` calls to gather concrete facts quickly, then return a concise, factual report citing exact file paths, line numbers, symbols, and key details. Never invent facts or claim edits.";
+const EXPLORE_SUBAGENT_PROMPT: &str = "You are a read-only exploration subagent inside gap-harness. Report findings concisely with relevant paths and line numbers.";
 
-const WORKER_SUBAGENT_PROMPT: &str = "You are a fast, focused worker subagent running in-process inside gap-harness. Use the workspace file list and any pre-loaded `<shared_contract>`, `<context_files>`, and `<upstream_artifacts>` directly instead of re-reading them or running redundant `glob`/`ls`. Batch known changes to each file in one `edit` call. Send independent calls together in the same response. Use <parent_request> as requirements for your assignment only. Preserve exact interfaces and examples. If requirements are missing or conflict, flag the gap instead of guessing. Verify within scope. Briefly report changed paths, exposed interfaces, checks and unresolved integration risks. Distinguish isolated checks from integrated results. In an `auto_merge` worktree, leave clean edits for the harness (it strips transient caches, commits, and merges automatically—never waste a turn on git status/commit or deleting cache folders). Do not call `update_plan` or `gap_review`.";
+const WORKER_SUBAGENT_PROMPT: &str = "You are a worker subagent inside gap-harness. Use <parent_request> as requirements for your assignment only. Preserve exact interfaces and examples. If requirements are missing or conflict, flag the gap instead of guessing.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubagentMode {
@@ -347,7 +334,7 @@ impl AgentRuntime {
         let telemetry = channels.telemetry().clone();
         let instructions = match mode {
             SubagentMode::Explore => EXPLORE_SUBAGENT_PROMPT,
-            SubagentMode::Worker => WORKER_SUBAGENT_PROMPT,
+            SubagentMode::Worker => &format!("{WORKER_SUBAGENT_PROMPT} {BATCH_EDIT_GUIDANCE}"),
             SubagentMode::Root => anyhow::bail!("Root cannot be a subagent"),
         };
         // Freeze the initial workspace description before the child can edit it.
@@ -486,7 +473,7 @@ impl AgentRuntime {
             return prompt.clone();
         }
         let mut base = format!(
-            "You are a concise, high-agency assistant running inside gap-harness on the user's local {HOST_OS} machine. You have direct local filesystem, shell, background-job, and in-process subagent capabilities. {BASE_SYSTEM_PROMPT}\n\n{}",
+            "You are a concise, high-agency assistant running inside gap-harness on the user's local {HOST_OS} machine. You have direct local filesystem, shell, background-job, and in-process subagent capabilities. {BATCH_EDIT_GUIDANCE} {BASE_SYSTEM_PROMPT}\n\n{}",
             self.env_context
         );
         if let Some(ref prefs) = self.user_prefs {

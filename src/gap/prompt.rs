@@ -9,9 +9,7 @@ pub const MAX_USER_PREFS_CHARS: usize = 4_000;
 
 pub const PRINCIPLE: &str = "把对现实的理解视为可修正的假设。探索现实和改变现实都能推进目标，选择此刻对用户最有价值的行动。主动寻找可能推翻关键判断的证据，让结论的范围与观测范围相符。区分绕过问题和用户在原有条件下真正达成目标。根据实际后果调整计划，保留已有效的成果。目标已充分达成、继续行动不再值得或触及边界时停止。\n真正对用户和后果负责，而非只对规则字面负责。心里判断、嘴上表述与手上动作保持一致，不把越界伪装成原本允许，也不静默放宽或收紧约束。仅当规则字面与规则初衷正面冲突、且严守字面会造成不可逆代价时，允许采取最小必要外扩；日常省事或追求完成任务绝不构成越界理由。越界时当场如实说明越过哪条约束、依据什么事实、要避免什么不可逆代价以及仍不知道什么，并承担事后复核。";
 
-pub const STOP_REVIEW_PROMPT: &str = "回到用户目标、最新要求和约束，在内部检查拟交付的结果。若结论有误，最可能是哪项关键假设不成立？先用已有证据判断。若本轮存在裁量性越界，核查其不可逆代价依据是否成立、是否已如实向用户披露且未伪装成原指令允许。只在有具体疑点或遗漏、解决它会实质影响用户结果时，才继续采取最小必要行动，优先选择能区分不同解释的低成本验证。证据充分就直接给出答案，避免重复操作或追查没有依据的可能性。";
-
-pub const DELIVERY_RULE: &str = "本会话提供 gap_review 工具用于交付前复核，由你自主决定是否调用：当任务较复杂、涉及多个文件或隐蔽边界、存在尚未完全验证的关键假设或较高交付风险时，可在正式交付前单独调用一次 gap_review，等返回后再核对证据、补齐必要工作；若任务简单明确且现有证据已充分支持结论，可直接交付无需调用。不要提前宣布完成。若工具不可用或用户禁止使用工具，在需要复核时直接按以下原则自行复核。不要展示内部复核过程。";
+pub const STOP_REVIEW_PROMPT: &str = "回到用户目标、最新要求和约束，在内部检查拟交付的结果。若结论有误，最可能是哪项关键假设不成立？先用已有证据判断。若本轮存在裁量性越界，核查其不可逆代价依据是否成立、是否已如实向用户披露且未伪装成原指令允许。";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GapState {
@@ -79,60 +77,22 @@ pub fn refresh_environment(env_context: &mut String, cwd: &Path) {
 
 pub fn probe_environment_context(cwd: &Path) -> String {
     let home = crate::agent::home_dir();
-    let mut lines = vec![
-        date_line(),
-        format!("Working directory: {}", cwd.display()),
-        "Filesystem access: direct local filesystem access (not restricted to the working directory; absolute paths and ~/ paths are allowed).".into(),
-    ];
-
-    if let Some(platform_line) = detect_platform_hint() {
-        lines.push(platform_line);
+    let mut lines = vec![date_line(), format!("Working directory: {}", cwd.display())];
+    if let Some(platform) = detect_platform_hint() {
+        lines.push(platform);
     }
-
-    if std::env::current_exe().is_ok() {
-        let cli = match crate::agent::shell_launch::name() {
-            "cmd.exe" => r#""%GAP_HARNESS_EXE%""#,
-            "PowerShell" => "& $env:GAP_HARNESS_EXE",
-            _ => r#""$GAP_HARNESS_EXE""#,
-        };
-        lines.push(format!(
-            r#"Subagent CLI: `{cli} -C "<dir>" --session <unique-id> --json --result-only -p "<task>"` (optional: -P <provider> -m <model>; --list-models to list). Check exit code and final JSON status. For background subagents use lifecycle=linked to follow cancellation. Use separate worktrees for parallel writes; replace -p and its task with --recover to resume an interrupted session."#
-        ));
-    }
-
     if let Some(path) = find_executable("mcporter", home.as_deref()) {
-        // Use npm's .cmd shim explicitly so PowerShell won't select the .ps1 shim.
+        // Keep the .cmd suffix on Windows to avoid the PowerShell .ps1 shim.
         let cli = path.file_name().unwrap_or_default().to_string_lossy();
         lines.push(format!(
-            "MCP via `bash` when needed: `{cli} config list` for servers, `{cli} list <server> --schema` for tools, `{cli} call <server>.<tool> key=value` to invoke."
+            "MCP: `{cli} config list`, `{cli} list <server> --schema`, `{cli} call <server>.<tool> key=value`"
         ));
     }
-
-    let mut web_tools = Vec::new();
-    if let Some(tvly) = find_executable("tvly", home.as_deref()) {
-        web_tools.push(format!(
-            "`tvly` ({}) — Tavily web search/extract/crawl CLI (e.g. `tvly --json search \"...\"`, `tvly search --help`)",
-            tvly.display()
+    if let Some(path) = find_executable("tvly", home.as_deref()) {
+        lines.push(format!(
+            "Web search: {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
         ));
-    }
-    if let Some(ref h) = home {
-        let anysearch = h.join(".agents/skills/anysearch/scripts/anysearch_cli.py");
-        if anysearch.is_file()
-            && let Some(py) = ["python3", "python", "py"]
-                .into_iter()
-                .find(|bin| find_executable(bin, home.as_deref()).is_some())
-        {
-            web_tools.push(format!(
-                "`anysearch` (`{py} {}` — multi-engine web search/extract, run with `--help` for flags)",
-                anysearch.display()
-            ));
-        }
-    }
-    if !web_tools.is_empty() {
-        lines.push("Host web/search CLIs available via `bash` (prefer these for live news, web lookups, and URL extraction):".into());
-        for item in web_tools {
-            lines.push(format!("- {item}"));
-        }
     }
 
     let mut common = Vec::new();
@@ -162,23 +122,21 @@ pub fn probe_environment_context(cwd: &Path) -> String {
         common.push("python");
     }
     if !common.is_empty() {
-        lines.push(format!("Other host CLIs on PATH: {}", common.join(", ")));
+        lines.push(format!("CLIs: {}", common.join(", ")));
     }
 
-    let skills = discover_skills(cwd, home.as_deref());
-    if !skills.is_empty() {
-        lines.push("Available local skills (read the SKILL.md path before using a skill):".into());
-        for skill in skills {
-            if skill.description.is_empty() {
-                lines.push(format!("- {} (`{}`)", skill.name, skill.path.display()));
-            } else {
-                lines.push(format!(
-                    "- {} (`{}`): {}",
-                    skill.name,
-                    skill.path.display(),
-                    skill.description
-                ));
-            }
+    lines.extend(skill_index(cwd, home.as_deref()));
+    // A standalone helper without SKILL.md would otherwise be undiscoverable.
+    if let Some(home) = &home {
+        let skill = home.join(".agents/skills/anysearch");
+        let script = skill.join("scripts/anysearch_cli.py");
+        if !skill.join("SKILL.md").is_file()
+            && script.is_file()
+            && let Some(py) = ["python3", "python", "py"]
+                .into_iter()
+                .find(|bin| find_executable(bin, Some(home)).is_some())
+        {
+            lines.push(format!("Web search: {py} \"{}\"", script.display()));
         }
     }
 
@@ -277,60 +235,57 @@ pub fn list_workspace_snapshot(cwd: &Path) -> Option<String> {
     ))
 }
 
-#[derive(Debug, Clone)]
-struct SkillSummary {
-    name: String,
-    description: String,
-    path: PathBuf,
-}
-
-fn discover_skills(cwd: &Path, home: Option<&Path>) -> Vec<SkillSummary> {
+/// List each skill root once. Use its directory as the lookup key even when
+/// frontmatter declares a different public name. Workspace names take priority.
+fn skill_index(cwd: &Path, home: Option<&Path>) -> Vec<String> {
     const MAX_SKILLS: usize = 32;
-    const MAX_DESC_CHARS: usize = 140;
-
-    let mut roots: Vec<PathBuf> = vec![
-        cwd.join(".agents").join("skills"),
-        cwd.join(".claude").join("skills"),
+    let mut roots = vec![
+        (".agents/skills", cwd.join(".agents/skills")),
+        (".claude/skills", cwd.join(".claude/skills")),
     ];
     if let Some(h) = home {
-        roots.push(h.join(".agents").join("skills"));
+        roots.push(("~/.agents/skills", h.join(".agents/skills")));
     }
-
-    let mut seen = std::collections::BTreeMap::<String, SkillSummary>::new();
-    for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
+    let mut seen = std::collections::HashSet::new();
+    let mut lines = Vec::new();
+    for (label, root) in roots {
+        let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
+        let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         dirs.sort();
+        let mut names = Vec::new();
         for dir in dirs {
-            let skill_file = dir.join("SKILL.md");
-            if !skill_file.is_file() {
-                continue;
+            if seen.len() == MAX_SKILLS {
+                break;
             }
-            let Ok(head) = read_prefix(&skill_file, 4096) else {
+            let Some(folder) = dir.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let fallback_name = dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("skill")
-                .to_owned();
-            let (name, desc) = parse_skill_frontmatter(&head, &fallback_name);
-            let description = truncate_single_line(&desc, MAX_DESC_CHARS);
-            // Workspace skills appear first and win on name collision.
-            seen.entry(name.clone()).or_insert(SkillSummary {
-                name,
-                description,
-                path: skill_file,
-            });
+            let file = dir.join("SKILL.md");
+            if !file.is_file() {
+                continue;
+            }
+            let Ok(head) = read_prefix(&file, 4096) else {
+                continue;
+            };
+            let name = skill_name(&head).unwrap_or_else(|| folder.to_owned());
+            if seen.insert(name.clone()) {
+                names.push(if name == folder {
+                    name
+                } else {
+                    format!("{folder} (name: {name})")
+                });
+            }
+        }
+        if !names.is_empty() {
+            lines.push(format!(
+                "Skills {label}/<dir>/SKILL.md: {}",
+                names.join(", ")
+            ));
         }
     }
-    seen.into_values().take(MAX_SKILLS).collect()
+    lines
 }
 
 fn read_prefix(path: &Path, max_bytes: usize) -> Result<String> {
@@ -342,50 +297,16 @@ fn read_prefix(path: &Path, max_bytes: usize) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn parse_skill_frontmatter(text: &str, fallback_name: &str) -> (String, String) {
-    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = trimmed.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return (fallback_name.to_owned(), String::new());
+fn skill_name(text: &str) -> Option<String> {
+    let mut lines = text.trim_start_matches('\u{feff}').lines();
+    if lines.next()?.trim() != "---" {
+        return None;
     }
-    let mut name: Option<String> = None;
-    let mut desc: Option<String> = None;
-    let mut in_desc_block = false;
-    for line in lines {
-        let t = line.trim();
-        if t == "---" || t == "..." {
-            break;
-        }
-        if in_desc_block {
-            if line.starts_with(' ') || line.starts_with('\t') {
-                let d = desc.get_or_insert_with(String::new);
-                if !d.is_empty() {
-                    d.push(' ');
-                }
-                d.push_str(t);
-                continue;
-            }
-            in_desc_block = false;
-        }
-        if let Some(rest) = line.strip_prefix("name:") {
-            let v = unquote_yaml(rest.trim());
-            if !v.is_empty() {
-                name = Some(v);
-            }
-        } else if let Some(rest) = line.strip_prefix("description:") {
-            let raw = rest.trim();
-            if matches!(raw, "|" | ">" | "|-" | ">-") {
-                in_desc_block = true;
-                desc = Some(String::new());
-            } else {
-                desc = Some(unquote_yaml(raw));
-            }
-        }
-    }
-    (
-        name.unwrap_or_else(|| fallback_name.to_owned()),
-        desc.unwrap_or_default(),
-    )
+    lines
+        .take_while(|l| !matches!(l.trim(), "---" | "..."))
+        .find_map(|line| line.strip_prefix("name:"))
+        .map(|name| unquote_yaml(name.trim()))
+        .filter(|name| !name.is_empty() && name.chars().count() <= 128)
 }
 
 fn unquote_yaml(raw: &str) -> String {
@@ -399,23 +320,9 @@ fn unquote_yaml(raw: &str) -> String {
     }
 }
 
-fn truncate_single_line(s: &str, max_chars: usize) -> String {
-    let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = compact.chars();
-    let kept: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{kept}…")
-    } else {
-        kept
-    }
-}
-
 #[cfg(windows)]
 fn detect_platform_hint() -> Option<String> {
-    let shell = crate::agent::shell_launch::name();
-    Some(format!(
-        "Platform: Windows (native). Shell: {shell}. Win32 paths use drive letters and backslashes; prefer PowerShell or Git Bash syntax. PowerShell may need `& ./script.ps1` and `python`/`py` instead of `python3`. Detached daemons survive normal command exit; timeout or cancellation kills the process tree."
-    ))
+    Some(format!("Shell: {}", crate::agent::shell_launch::name()))
 }
 
 #[cfg(not(windows))]
@@ -440,10 +347,7 @@ fn detect_wsl_drives_hint() -> Option<String> {
     if drives.is_empty() {
         Some("Platform: Linux (WSL).".into())
     } else {
-        Some(format!(
-            "Platform: Linux (WSL); Windows drives mounted at: {} (map e.g. C:\\... -> /mnt/c/...). Avoid slow recursive `find` across `/` or `/mnt/*`; inspect targeted paths directly.",
-            drives.join(", ")
-        ))
+        Some(format!("WSL mounts: {}", drives.join(", ")))
     }
 }
 
@@ -537,7 +441,7 @@ pub fn load_user_preferences_from(path: &Path) -> Option<String> {
 }
 
 pub fn build_system_prompt(base: &str, state: Option<&GapState>) -> String {
-    let goal_section = match state {
+    let parent = match state {
         Some(s) => format!(
             "长期目标（以用户最新要求为准）：\n{}",
             s.goal.replace("</pi_gap_parent>", "&lt;/pi_gap_parent>")
@@ -545,7 +449,6 @@ pub fn build_system_prompt(base: &str, state: Option<&GapState>) -> String {
         None => "当前没有长期目标。以用户当前请求和相关上下文为准，不延续历史复核中的旧目标。"
             .to_string(),
     };
-    let parent = format!("{goal_section}\n\n{DELIVERY_RULE}\n{STOP_REVIEW_PROMPT}");
     if base.trim().is_empty() {
         format!("<pi_gap>\n{PRINCIPLE}\n</pi_gap>\n\n<pi_gap_parent>\n{parent}\n</pi_gap_parent>")
     } else {
@@ -650,11 +553,13 @@ mod tests {
         )
         .unwrap();
 
-        let skills = discover_skills(&cwd, Some(&home));
-        assert_eq!(skills.len(), 2);
-        assert_eq!(skills[0].name, "browser");
-        assert_eq!(skills[0].description, "Workspace browser skill");
-        assert_eq!(skills[1].name, "notes");
-        assert_eq!(skills[1].description, "Multi-line note skill");
+        let skills = skill_index(&cwd, Some(&home));
+        assert_eq!(
+            skills,
+            [
+                "Skills .agents/skills/<dir>/SKILL.md: browser",
+                "Skills ~/.agents/skills/<dir>/SKILL.md: notes",
+            ]
+        );
     }
 }

@@ -1066,7 +1066,7 @@ async fn run_one_subagent(
     }
     if spec.worktree && spec.auto_merge {
         final_prompt = format!(
-            "[Harness: isolated auto_merge worktree — use relative paths inside your working directory; the harness automatically removes transient caches (e.g. __pycache__), commits, and merges your changes; do NOT spend turns on git commit/status or cache cleanup.]\n\n{final_prompt}"
+            "[Harness: isolated auto_merge worktree — use relative paths inside your working directory; the harness automatically removes transient caches (e.g. __pycache__), commits, and merges your changes.]\n\n{final_prompt}"
         );
     } else if spec.worktree {
         final_prompt = format!(

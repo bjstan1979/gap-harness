@@ -10,7 +10,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "read".into(),
-            description: "Read a UTF-8 text file (with 1-based line numbers) or image (jpg/png/gif/webp/bmp). Set mode='outline' to list declarations/headings with line numbers for large files. Safe to call in parallel across multiple files.".into(),
+            description: "Read a UTF-8 text file (with 1-based line numbers) or image (jpg/png/gif/webp/bmp). Set mode='outline' to list declarations/headings with line numbers for large files.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -24,7 +24,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "glob".into(),
-            description: "Fast native file finder respecting .gitignore (no shell startup). Prefer this over bash find/ls. Safe to call in parallel.".into(),
+            description: "Fast native file finder respecting .gitignore (no shell startup). Prefer this over bash find/ls.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -37,7 +37,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "grep".into(),
-            description: "Fast native regex/text search respecting .gitignore (no shell startup). Prefer this over bash rg/grep. Safe to call in parallel.".into(),
+            description: "Fast native regex/text search respecting .gitignore (no shell startup). Prefer this over bash rg/grep.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -55,7 +55,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write".into(),
-            description: "Create or overwrite a UTF-8 file atomically and record its previous state for file-level undo. Distinct files can be written in parallel.".into(),
+            description: "Create or overwrite a UTF-8 file atomically and record its previous state for file-level undo.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -67,7 +67,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit".into(),
-            description: "Batch non-overlapping changes to one file in edits, all against the original content. Applied atomically. Omit unused fields. oldText matches whole lines first (tolerating whitespace/indentation), then exact fragment; must be unique unless nearLine or replaceAll is given. Line-range edits need a fresh read. Send independent edits to different files in the same response.".into(),
+            description: "Batch non-overlapping changes to one file in edits, all against the original content. Applied atomically. Omit unused fields. oldText matches whole lines first (tolerating whitespace/indentation), then exact fragment; must be unique unless nearLine or replaceAll is given. Line-range edits need a fresh read.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -108,7 +108,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: "bash".into(),
             description: format!(
-                "Run {} in the foreground ({}s, max {}s). Multiple independent bash calls in one turn run in parallel. For long-running jobs, use background=true (bg_task) without &. Detached daemons (e.g. browser sessions) survive normal exit; timeout/cancel kills the process tree.",
+                "Run {} in the foreground ({}s, max {}s). For long-running jobs, use background=true (bg_task) without &. Detached daemons (e.g. browser sessions) survive normal exit; timeout/cancel kills the process tree.",
                 crate::agent::shell_launch::name(),
                 crate::agent::shell::DEFAULT_TIMEOUT_SECS,
                 crate::agent::shell::MAX_TIMEOUT_SECS,
@@ -163,7 +163,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "gap_review".into(),
-            description: "Optional pre-delivery review for complex, risky, or escalated turns. Call alone once for objective evidence and review prompts; skip for simple, well-verified turns.".into(),
+            description: "Optional pre-delivery review. Returns evidence and records any declared boundary escalations.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -200,7 +200,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".into(),
-            description: "Run 1..12 tasks or a critical-path DAG (6 concurrent). action: run (default), start (async), status, wait, cancel. mode: explore or worker. Use worktree=true + auto_merge=true for parallel writes, depends_on for dependencies. Inherits active user text and matching parent-read files. Start independent modules together.".into(),
+            description: "Run 1..12 tasks. action: run (default), start (async), status, wait, cancel. mode: explore or worker. Inherits active user text and matching parent-read files.".into(),
             parameters: {
                 let task_item = json!({
                     "type": "object",
@@ -252,7 +252,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "update_plan".into(),
-            description: "Sideband control channel: replace the working plan (at most one in_progress). Runs inline without blocking parallel tool waves; ALWAYS pair with real work calls in the same turn, never spend a solo turn only calling update_plan.".into(),
+            description: "Replace the working plan (at most one in_progress).".into(),
             parameters: json!({
                 "type": "object",
                 "required": ["steps"],

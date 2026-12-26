@@ -123,7 +123,7 @@ def listed_programs_can_be_run(lab):
         (empty / name).symlink_to(f"/usr/bin/{name}")
     lab.run([[bash("gh"), DONE], OK], PATH=str(empty))
     listed = next(line for line in lab.bodies[0]["input"][0]["content"][0]["text"].splitlines()
-                  if line.startswith("Other host CLIs"))
+                  if line.startswith("CLIs:"))
     assert "gh" in listed and "jq" not in listed, listed
     assert "FAKE" in lab.output(), lab.output()
 
@@ -136,7 +136,7 @@ def mcporter_is_advertised_only_when_runnable(lab):
     cli = tools / "mcporter"
     cli.write_text("#!/bin/sh\necho \"$@\" >> invocations\n")
     lab.run([OK], PATH=str(tools))
-    assert "MCP via" not in str(lab.bodies[0])
+    assert "MCP:" not in str(lab.bodies[0])
     cli.chmod(0o755)
     lab.run([[bash("mcporter call demo.echo msg=hello"), DONE], OK],
             sid="with-mcp", PATH=str(tools))

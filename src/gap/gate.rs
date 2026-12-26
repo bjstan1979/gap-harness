@@ -234,7 +234,7 @@ impl GapGate {
         }
         self.budget_noted = true;
         Some(format!(
-            "复核预算剩余 {calls} 次工具调用、约 {} 秒、{tokens_left} 输出 token。优先完成最能区分结论对错的验证，其余如实说明未验证。",
+            "复核预算剩余 {calls} 次工具调用、约 {} 秒、{tokens_left} 输出 token。",
             ms / 1000
         ))
     }

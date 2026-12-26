@@ -143,16 +143,21 @@ def main():
         assert actual == documented, (actual, documented)
         print("PASS headless turn and bash tool")
 
-        # Execute the actual command the model received using this platform's shell.
+        # The shell still exposes the executable without a CLI tutorial in every prompt.
         system = next(m["content"] for m in server.bodies()[0]["messages"] if m["role"] == "system")
-        template = re.search(r"Subagent CLI: `([^`]+)`", system).group(1)
-        command = (template.replace("<dir>", ".").replace("<unique-id>", "smoke-child")
-                   .replace("<task>", "finish").replace(" -C ", " -P custom -m local/m -C "))
+        assert "Subagent CLI:" not in system
+        bash = next(t["function"] for t in server.bodies()[0]["tools"] if t["function"]["name"] == "bash")
+        exe = '"$GAP_HARNESS_EXE"'
+        if "Run cmd.exe " in bash["description"]:
+            exe = '"%GAP_HARNESS_EXE%"'
+        elif "Run PowerShell " in bash["description"]:
+            exe = "& $env:GAP_HARNESS_EXE"
+        command = f'{exe} -P custom -m local/m -C . --session smoke-child --json --result-only -p finish'
         tool_result("parent", tool("bash", command=command))
         child = json.loads(model_tool_output())
         assert child["type"] == "done" and child["sessionId"] == "smoke-child", child
         assert child["status"] == "completed" and child["text"] == "COMPLETE", child
-        print("PASS subagent command from the system prompt")
+        print("PASS subagent CLI via GAP_HARNESS_EXE")
 
         # Timing out a foreground subagent must reach its detached worker
         # through the opt-in cancellation scope, including on Windows.

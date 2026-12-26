@@ -64,20 +64,20 @@ def worker_instructions_survive_workspace_changes(lab):
              [bash("touch added.txt"), DONE], OK, OK], prompt=request)
     parent, first, second, resumed = lab.bodies
     system = parent["input"][0]["content"][0]["text"]
-    assert "model round trip or tool call" in system
-    assert "remaining risk" in system and "evidence supports" in system
+    assert "<pi_gap>" in system and "<pi_gap_parent>" in system
+    assert "回到用户目标" not in system and "交付风险" not in system
     assert resumed["input"][0] == parent["input"][0]
     assert (lab.wd / "added.txt").exists()
     worker = first["input"][0]["content"][0]["text"]
-    assert "longest independent implementation paths" in system
-    assert "Reuse current post-merge" in system
-    assert "model round trip or tool call" not in worker
-    assert "isolated checks" in worker
+    for instructions in (system, worker):
+        assert "Batch known changes to each file in one `edit` call" in instructions
+        for removed in ("model round trip", "remaining risk", "parallel", "Verify within scope",
+                        "Reuse current post-merge", "longest independent", "isolated checks",
+                        "same response", "depends_on", "integration risks", "uncovered risks"):
+            assert removed not in instructions, removed
     user = [part["text"] for item in first["input"] if item.get("role") == "user"
             for part in item["content"] if "text" in part and request in part["text"]]
     assert len(user) == 1 and f"<parent_request>\n{request}\n</parent_request>" in user[0]
     assert "Use JSON lines" in user[0] and "Create added.txt" in user[0]
-    assert "Batch known changes" in worker and "same response" in worker
-    assert "maximize parallel generation throughput" not in worker
     assert "initial.txt" in str(first["input"][0]), "missing worker workspace snapshot"
     assert_extension(first, second)

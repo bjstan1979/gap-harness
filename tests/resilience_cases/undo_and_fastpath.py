@@ -71,13 +71,15 @@ def independent_file_edits_share_one_response(lab):
     ])
     initial, final = lab.bodies
     system = initial["input"][0]["content"][0]["text"]
-    assert "Batch known changes" in system and "Send independent tool calls" in system
-    assert "maximize parallel generation throughput" in system and "3-6 concurrent units" in system
-    assert "`action='start'` to overlap parent work" in system
-    assert "outweighs coordination" not in system
+    assert "Batch known changes" in system
     tools = {t["name"]: t["description"] for t in initial["tools"]}
-    assert "original content" in tools["edit"] and "same response" in tools["edit"]
-    assert "critical-path DAG" in tools["subagent"] and "direct batched tools" not in tools["subagent"]
+    assert "Batch non-overlapping changes" in tools["edit"] and "original content" in tools["edit"]
+    for removed in ("parallel", "same response", "Start independent", "risky", "well-verified",
+                    "depends_on for", "ALWAYS pair", "critical-path DAG"):
+        assert removed not in " ".join(tools.values()), removed
+    subagent = next(t for t in initial["tools"] if t["name"] == "subagent")
+    props = subagent["parameters"]["properties"]
+    assert "verify" in props and "depends_on" in props["tasks"]["items"]["properties"]
     outputs = [x["output"] for x in final["input"] if x.get("type") == "function_call_output"]
     assert len(outputs) == 2 and "a.txt" in outputs[0] and "b.txt" in outputs[1], outputs
     assert a.read_text() == "second\nthird\n"
@@ -114,10 +116,16 @@ def progressive_skill_discovery_lists_workspace_and_home_skills(lab):
     (ws_skill / "SKILL.md").write_text(
         "---\nname: demo-browser\ndescription: Fast browser automation helper\n---\nInstructions.\n"
     )
-    lab.run([OK])
+    other = lab.home / ".agents/skills/local-notes"
+    other.mkdir(parents=True)
+    (other / "SKILL.md").write_text("---\nname: notes\ndescription: Private summary\n---\nNotes helper.")
+    lab.run([[call("read", path="~/.agents/skills/local-notes/SKILL.md"), DONE], OK])
     sys_prompt = lab.bodies[0]["input"][0]["content"][0]["text"]
-    assert "Available local skills" in sys_prompt, sys_prompt
-    assert "demo-browser" in sys_prompt and "Fast browser automation helper" in sys_prompt, sys_prompt
+    assert "Skills .agents/skills/<dir>/SKILL.md: demo-browser" in sys_prompt, sys_prompt
+    assert "Skills ~/.agents/skills/<dir>/SKILL.md: local-notes (name: notes)" in sys_prompt
+    assert "Fast browser automation helper" not in sys_prompt and "Private summary" not in sys_prompt
+    assert "Notes helper." not in sys_prompt and "Notes helper." in lab.output()
+    assert "Subagent CLI:" not in sys_prompt and "Filesystem access:" not in sys_prompt
 
 
 @case
@@ -132,6 +140,7 @@ def in_process_explore_subagent_routes_to_fast_model_and_blocks_writes(lab):
         tools = sorted(t["name"] for t in body.get("tools", []))
         if model == "gpt-fast-lite":
             assert tools == ["glob", "grep", "history_ref", "read"], tools
+            assert "parallel" not in body["input"][0]["content"][0]["text"]
             if "inspect a" in prompt:
                 if "ALPHA_VALUE" not in prompt and "disabled in this subagent mode" not in prompt:
                     return [call("read", path="a.txt"), call("write", path="hacked.txt", content="nope"), DONE]
@@ -346,6 +355,7 @@ def critical_path_dag_context_inheritance_and_auto_verify(lab):
                 return [text("TESTS_READY"), DONE]
 
         if "[delivery]" in prompt and "current passing check" in prompt:
+            assert "before delivery" not in prompt
             seen_delivery_snapshot = True
         if "python3 -m unittest test_core.py" in prompt and "## Observable Evidence" in prompt and "passed" in prompt.lower():
             seen_gap_review_check = True
