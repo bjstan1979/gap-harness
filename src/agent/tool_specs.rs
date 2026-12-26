@@ -67,7 +67,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit".into(),
-            description: "Atomic multi-edit tool. Omit unused optional fields. oldText matches whole lines first (tolerating whitespace/indentation), then exact fragment; must be unique unless nearLine or replaceAll is given. Line-range edits need a fresh read. Distinct files can be edited in parallel.".into(),
+            description: "Batch non-overlapping changes to one file in edits, all against the original content. Applied atomically. Omit unused fields. oldText matches whole lines first (tolerating whitespace/indentation), then exact fragment; must be unique unless nearLine or replaceAll is given. Line-range edits need a fresh read. Send independent edits to different files in the same response.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -200,7 +200,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".into(),
-            description: "Run 1..12 in-process subagents or a critical-path DAG (up to 6 concurrent streams). action: 'run' (default), 'start' (async), 'status', 'wait', 'cancel'. mode: 'explore' or 'worker' (fast adaptive effort). Use worktree=true + auto_merge=true for parallel writes, contract for shared specs, depends_on for staged handoffs, verify for post-merge check. Parent-read files auto-inherit.".into(),
+            description: "Delegate independent work when direct batched tools would be slower. 1..12 tasks, up to 6 concurrent streams. action: 'run' (default), 'start' (async), 'status', 'wait', 'cancel'. mode: 'explore' or 'worker' (fast adaptive effort). Use worktree=true + auto_merge=true for parallel writes, contract for shared specs, depends_on for staged handoffs, verify for post-merge check. Parent-read files auto-inherit.".into(),
             parameters: {
                 let task_item = json!({
                     "type": "object",

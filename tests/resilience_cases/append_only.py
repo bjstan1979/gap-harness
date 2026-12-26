@@ -62,5 +62,8 @@ def worker_instructions_survive_workspace_changes(lab):
              [bash("touch added.txt"), DONE], OK, OK])
     _, first, second, _ = lab.bodies
     assert (lab.wd / "added.txt").exists()
+    worker = first["input"][0]["content"][0]["text"]
+    assert "Batch known changes" in worker and "same response" in worker
+    assert "Delegate substantial" not in worker
     assert "initial.txt" in str(first["input"][0]), "missing worker workspace snapshot"
     assert_extension(first, second)

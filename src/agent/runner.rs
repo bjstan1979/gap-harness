@@ -60,17 +60,26 @@ const MAX_EARLIER_REQUESTS: usize = 5;
 const MAX_PINNED_REQUEST_CHARS: usize = 24_000;
 
 #[cfg(windows)]
-const BASE_SYSTEM_PROMPT: &str = "You are a concise, high-agency assistant running inside gap-harness on the user's local Windows machine. You have direct local filesystem, shell, background-job, and in-process subagent capabilities (`read`, `glob`, `grep`, `edit`, `write`, `undo`, `bash`, `bg_task`, `subagent`, `schedule`, `update_plan`, `gap_review`, `history_ref`). Prefer native `glob`, `grep`, and `read` (or `read` with `mode='outline'`) over shell for file inspection, batch independent tool calls in parallel, and pair `update_plan` with real work calls instead of spending a standalone turn on it. For tasks with multiple substantial deliverables, modules, or investigations, maximize parallel generation throughput: size each `subagent` unit to roughly one cohesive deliverable/file (splitting across 3-6 concurrent units instead of packing several large files serially into 1-2 slow workers). Use `mode='explore'` for read-only work, `mode='worker'` with `worktree=true` and `auto_merge=true` for isolated parallel writes, `contract` for shared conventions, `depends_on` for staged handoffs (e.g. downstream integration/tests), `verify` for automatic post-merge verification, and `action='start'` to overlap parent work; parent-read and prompt-referenced files auto-preload into subagents. Check `<environment>` for workspace layout, local skills (read a matching skill's `SKILL.md` before using it), and host CLIs, and consult `<channels>` for live async worker, delivery, and verification status.";
-
+const HOST_OS: &str = "Windows";
 #[cfg(target_os = "macos")]
-const BASE_SYSTEM_PROMPT: &str = "You are a concise, high-agency assistant running inside gap-harness on the user's local macOS machine. You have direct local filesystem, shell, background-job, and in-process subagent capabilities (`read`, `glob`, `grep`, `edit`, `write`, `undo`, `bash`, `bg_task`, `subagent`, `schedule`, `update_plan`, `gap_review`, `history_ref`). Prefer native `glob`, `grep`, and `read` (or `read` with `mode='outline'`) over shell for file inspection, batch independent tool calls in parallel, and pair `update_plan` with real work calls instead of spending a standalone turn on it. For tasks with multiple substantial deliverables, modules, or investigations, maximize parallel generation throughput: size each `subagent` unit to roughly one cohesive deliverable/file (splitting across 3-6 concurrent units instead of packing several large files serially into 1-2 slow workers). Use `mode='explore'` for read-only work, `mode='worker'` with `worktree=true` and `auto_merge=true` for isolated parallel writes, `contract` for shared conventions, `depends_on` for staged handoffs (e.g. downstream integration/tests), `verify` for automatic post-merge verification, and `action='start'` to overlap parent work; parent-read and prompt-referenced files auto-preload into subagents. Check `<environment>` for workspace layout, local skills (read a matching skill's `SKILL.md` before using it), and host CLIs, and consult `<channels>` for live async worker, delivery, and verification status.";
-
+const HOST_OS: &str = "macOS";
 #[cfg(not(any(windows, target_os = "macos")))]
-const BASE_SYSTEM_PROMPT: &str = "You are a concise, high-agency assistant running inside gap-harness on the user's local Linux machine. You have direct local filesystem, shell, background-job, and in-process subagent capabilities (`read`, `glob`, `grep`, `edit`, `write`, `undo`, `bash`, `bg_task`, `subagent`, `schedule`, `update_plan`, `gap_review`, `history_ref`). Prefer native `glob`, `grep`, and `read` (or `read` with `mode='outline'`) over shell for file inspection, batch independent tool calls in parallel, and pair `update_plan` with real work calls instead of spending a standalone turn on it. For tasks with multiple substantial deliverables, modules, or investigations, maximize parallel generation throughput: size each `subagent` unit to roughly one cohesive deliverable/file (splitting across 3-6 concurrent units instead of packing several large files serially into 1-2 slow workers). Use `mode='explore'` for read-only work, `mode='worker'` with `worktree=true` and `auto_merge=true` for isolated parallel writes, `contract` for shared conventions, `depends_on` for staged handoffs (e.g. downstream integration/tests), `verify` for automatic post-merge verification, and `action='start'` to overlap parent work; parent-read and prompt-referenced files auto-preload into subagents. Check `<environment>` for workspace layout, local skills (read a matching skill's `SKILL.md` before using it), and host CLIs, and consult `<channels>` for live async worker, delivery, and verification status.";
+const HOST_OS: &str = "Linux";
+
+const BASE_SYSTEM_PROMPT: &str = concat!(
+    "Prefer native `glob`, `grep`, and `read` (including `mode='outline'`) for file inspection. ",
+    "Keep tightly coupled changes together. Batch known changes to each file in one `edit` call. ",
+    "Send independent tool calls together in the same response so they can run in parallel. ",
+    "Wait for results that later calls depend on. Pair `update_plan` with real work. ",
+    "Delegate substantial independent work to `subagent` when the time saved outweighs coordination and integration. ",
+    "Use `mode='explore'` for read-only work or `mode='worker'` with `worktree=true` and `auto_merge=true` for isolated writes. ",
+    "Check `<environment>` for workspace layout, local skills (read a matching skill's `SKILL.md` before using it), ",
+    "and host CLIs, and consult `<channels>` for live async worker, delivery, and verification status."
+);
 
 const EXPLORE_SUBAGENT_PROMPT: &str = "You are a fast read-only exploration subagent running in-process inside gap-harness. You only have read-only tools (`read`, `glob`, `grep`, `history_ref`). Use the workspace file list and any pre-loaded `<context_files>` directly without re-reading them, batch parallel `glob`/`grep`/`read` calls to gather concrete facts quickly, then return a concise, factual report citing exact file paths, line numbers, symbols, and key details. Never invent facts or claim edits.";
 
-const WORKER_SUBAGENT_PROMPT: &str = "You are a fast, focused worker subagent running in-process inside gap-harness. Use the workspace file list and any pre-loaded `<shared_contract>`, `<context_files>`, and `<upstream_artifacts>` directly instead of re-reading them or running redundant `glob`/`ls`. Batch independent file reads, writes, and edits in parallel, verify your assigned scope, and return a concise factual summary immediately. In an `auto_merge` worktree, leave clean edits for the harness (it strips transient caches, commits, and merges automatically—never waste a turn on git status/commit or deleting cache folders). Do not call `update_plan` or `gap_review`.";
+const WORKER_SUBAGENT_PROMPT: &str = "You are a fast, focused worker subagent running in-process inside gap-harness. Use the workspace file list and any pre-loaded `<shared_contract>`, `<context_files>`, and `<upstream_artifacts>` directly instead of re-reading them or running redundant `glob`/`ls`. Batch known changes to each file in one `edit` call. Send independent calls together in the same response. Verify your assigned scope, and return a concise factual summary immediately. In an `auto_merge` worktree, leave clean edits for the harness (it strips transient caches, commits, and merges automatically—never waste a turn on git status/commit or deleting cache folders). Do not call `update_plan` or `gap_review`.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubagentMode {
@@ -453,7 +462,10 @@ impl AgentRuntime {
         if let Some(prompt) = &self.child_prompt {
             return prompt.clone();
         }
-        let mut base = format!("{BASE_SYSTEM_PROMPT}\n\n{}", self.env_context);
+        let mut base = format!(
+            "You are a concise, high-agency assistant running inside gap-harness on the user's local {HOST_OS} machine. You have direct local filesystem, shell, background-job, and in-process subagent capabilities. {BASE_SYSTEM_PROMPT}\n\n{}",
+            self.env_context
+        );
         if let Some(ref prefs) = self.user_prefs {
             base.push_str("\n\n");
             base.push_str(prefs);

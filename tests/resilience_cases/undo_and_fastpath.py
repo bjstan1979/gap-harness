@@ -57,6 +57,32 @@ def native_glob_grep_and_read_outline_work_without_shell(lab):
 
 
 @case
+def independent_file_edits_share_one_response(lab):
+    a, b = lab.wd / "a.txt", lab.wd / "b.txt"
+    a.write_text("first\nsecond\n")
+    b.write_text("other\n")
+    # The first replacement creates a duplicate. Both edits must match the original.
+    lab.run([
+        [call("edit", path="a.txt", edits=[
+            {"oldText": "first", "newText": "second"},
+            {"oldText": "second", "newText": "third"},
+        ]), call("edit", path="b.txt", edits=[{"oldText": "other", "newText": "done"}]), DONE],
+        OK,
+    ])
+    initial, final = lab.bodies
+    system = initial["input"][0]["content"][0]["text"]
+    assert system.index("Batch known changes") < system.index("Send independent tool calls") < system.index("Delegate substantial")
+    assert "3-6 concurrent" not in system
+    tools = {t["name"]: t["description"] for t in initial["tools"]}
+    assert "original content" in tools["edit"] and "same response" in tools["edit"]
+    assert "direct batched tools" in tools["subagent"]
+    outputs = [x["output"] for x in final["input"] if x.get("type") == "function_call_output"]
+    assert len(outputs) == 2 and "a.txt" in outputs[0] and "b.txt" in outputs[1], outputs
+    assert a.read_text() == "second\nthird\n"
+    assert b.read_text() == "done\n"
+
+
+@case
 def parallel_bash_wave_executes_concurrently_and_preserves_order(lab):
     t0 = time.monotonic()
     lab.run([
