@@ -75,14 +75,17 @@ impl OAuthEntry {
             })
     }
 
-    fn identity_key(&self) -> Option<String> {
-        if let Some(acc) = self.account_id() {
-            return Some(format!("id:{acc}"));
-        }
-        if let Some(email) = self.email() {
-            return Some(format!("email:{}", email.to_ascii_lowercase()));
-        }
-        None
+    // A Codex account ID may identify the workspace rather than its member.
+    // Never collapse two known principals just because they share a workspace.
+    fn identity_key(&self) -> Option<(Option<String>, Option<String>)> {
+        let account = self.account_id();
+        let member = jwt_str_pointer(
+            &self.access,
+            "/https:~1~1api.openai.com~1auth/chatgpt_user_id",
+        )
+        .or_else(|| jwt_str_field(&self.access, &["sub"]))
+        .or_else(|| self.email().map(|email| email.to_ascii_lowercase()));
+        (account.is_some() || member.is_some()).then_some((account, member))
     }
 
     fn default_profile_name(&self) -> String {
@@ -199,7 +202,7 @@ fn load_provider_accounts(map: &Map<String, Value>, provider: &str) -> ProviderA
             let matched = entry.identity_key().and_then(|id| {
                 pa.profiles
                     .iter()
-                    .find(|(_, e)| e.identity_key().as_deref() == Some(id.as_str()))
+                    .find(|(_, e)| e.identity_key().as_ref() == Some(&id))
                     .map(|(k, _)| k.clone())
             });
             if let Some(name) = matched {
@@ -376,7 +379,7 @@ impl AuthStore {
         } else if let Some(id) = entry.identity_key() {
             pa.profiles
                 .iter()
-                .find(|(_, existing)| existing.identity_key().as_deref() == Some(id.as_str()))
+                .find(|(_, existing)| existing.identity_key().as_ref() == Some(&id))
                 .map(|(k, _)| k.clone())
                 .unwrap_or_else(|| unique_profile_name(&pa.profiles, entry))
         } else {
@@ -757,6 +760,35 @@ mod tests {
 
     fn fake_account(id: &str) -> OAuthEntry {
         serde_json::from_value(json!({"type":"oauth", "accountId":id,"access":id,"refresh":format!("ref-{id}"),"expires":now_epoch_ms()+3600000})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn members_of_one_codex_workspace_keep_separate_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(dir.path().join("auth.json"));
+        let member = |email: &str| {
+            let mut entry = fake_account("shared-workspace");
+            entry.extra.insert("email".into(), json!(email));
+            entry.access = email.into();
+            entry.refresh = format!("ref-{email}");
+            entry
+        };
+        let a = member("alice@example.org");
+        let b = member("bob@example.org");
+        let first = store.save_account("openai-codex", None, &a).await.unwrap();
+        let second = store.save_account("openai-codex", None, &b).await.unwrap();
+        assert_ne!(first, second);
+        assert!(
+            store
+                .replace_oauth("openai-codex", &a, |_| async { panic!("wrong user") })
+                .await
+                .is_err()
+        );
+        store.switch_account("openai-codex", &first).await.unwrap();
+        assert_eq!(
+            store.get_oauth("openai-codex").unwrap().unwrap().access,
+            a.access
+        );
     }
 
     #[tokio::test]
