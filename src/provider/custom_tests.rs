@@ -314,3 +314,26 @@ fn configured_headers_can_replace_the_bearer_token() {
         "{unset}"
     );
 }
+
+#[test]
+fn prompt_cache_key_defaults_to_session_id_and_can_opt_out() {
+    let c = config(json!({
+        "e": {
+            "base_url": "http://e",
+            "models": [
+                { "id": "default_on" },
+                { "id": "opt_out", "prompt_cache_key": false }
+            ]
+        }
+    }))
+    .unwrap();
+    let mut req = request("e/default_on", None);
+    req.session_id = "sess-42".into();
+    let on_body = c.route("e/default_on").unwrap().body(req, None);
+    assert_eq!(on_body["prompt_cache_key"], "sess-42");
+
+    let mut req2 = request("e/opt_out", None);
+    req2.session_id = "sess-42".into();
+    let off_body = c.route("e/opt_out").unwrap().body(req2, None);
+    assert!(off_body.get("prompt_cache_key").is_none());
+}

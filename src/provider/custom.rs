@@ -73,6 +73,7 @@ struct ModelSpec {
     efforts: Option<Efforts>,
     vision: Option<bool>,
     replay_reasoning: Option<bool>,
+    prompt_cache_key: Option<bool>,
     extra_body: Option<Fields>,
 }
 
@@ -427,6 +428,9 @@ impl Route<'_> {
         req.model = self.id.to_owned();
 
         let mut body = build_openai_completions_body(&req, replay);
+        if self.pick(|s| s.prompt_cache_key).unwrap_or(true) && !req.session_id.trim().is_empty() {
+            body["prompt_cache_key"] = json!(req.session_id);
+        }
         if let Some(n) = max_tokens {
             let field = self.pick(|s| s.max_tokens_field.clone());
             body[field.as_deref().unwrap_or("max_tokens")] = json!(n);

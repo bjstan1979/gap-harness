@@ -11,6 +11,8 @@ Durations use a monotonic clock, in microseconds. `toolId` is `null` for shared 
 | Phase | Measured interval |
 | --- | --- |
 | `model_wait` | Normal provider stream from request dispatch until it completes, fails, or is dropped; includes provider-side retries and excludes draining buffered events afterward. |
+| `model_ttft` | Time from request dispatch until the first streamed delta (`TextDelta`, `ThinkingDelta`, or `ToolCallReady`). |
+| `model_stream` | Streaming/decode interval from the first streamed delta until `model_wait` completes or is dropped. |
 | `schedule_wait` | From tool-batch entry to that call's admission decision. Includes time spent behind earlier waves, but not the following budget journal or evidence work. Blocked and skipped calls can have this event without a body event. |
 | `tool_body` | The tool executor call. For shell this includes process launch and command execution; for synchronous subagents it includes time waiting on the child. |
 | `early_tool_body` / `speculative_join_wait` | Background execution of a speculative tool, and the dispatcher's wait to claim its result, respectively. A speculative call may be discarded and never produce `tool_end`. |

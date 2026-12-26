@@ -31,18 +31,29 @@ fn rel_display(path: &Path, cwd: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// Spawn non-blocking background read-only syntax probes for recently modified files.
+/// Spawn non-blocking background read-only syntax probes (and Rust LSP diagnostics)
+/// for recently modified files.
 pub fn spawn_for_paths(paths: Vec<PathBuf>, cwd: PathBuf, channels: ChannelHub) {
     if paths.is_empty() || !shadow_verify_enabled() {
         return;
     }
     let mut targets: Vec<(PathBuf, String, u64)> = Vec::new();
+    let mut rust_targets: Vec<(PathBuf, String, u64)> = Vec::new();
     for path in paths.into_iter().take(MAX_FILES_PER_WAVE) {
         let rel = rel_display(&path, &cwd);
         let generation = channels.clear_verify_alert(&rel);
-        if supports_probe(&path) {
+        if is_rust_file(&path) {
+            rust_targets.push((path, rel, generation));
+        } else if supports_probe(&path) {
             targets.push((path, rel, generation));
         }
+    }
+    if !rust_targets.is_empty() {
+        crate::agent::lsp_verify::spawn_for_rust_paths(
+            rust_targets,
+            cwd.clone(),
+            channels.clone(),
+        );
     }
     if targets.is_empty() {
         return;
@@ -60,6 +71,12 @@ pub fn spawn_for_paths(paths: Vec<PathBuf>, cwd: PathBuf, channels: ChannelHub) 
             }
         }
     });
+}
+
+fn is_rust_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
 }
 
 fn supports_probe(path: &Path) -> bool {

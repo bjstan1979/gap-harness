@@ -67,7 +67,7 @@ const HOST_OS: &str = "macOS";
 #[cfg(not(any(windows, target_os = "macos")))]
 const HOST_OS: &str = "Linux";
 
-const BATCH_EDIT_GUIDANCE: &str = "Batch known changes to each file in one `edit` call.";
+const BATCH_EDIT_GUIDANCE: &str = "Batch known changes to each file in one `edit` call, and batch independent multi-file reads/edits/writes in the same turn. For >=2 large independent modules or tests with clear interfaces, prefer parallel `subagent` workers (`worktree=true, auto_merge=true`).";
 
 const BASE_SYSTEM_PROMPT: &str = concat!(
     "Prefer native `glob`, `grep`, and `read` (including `mode='outline'`) for file inspection. ",
@@ -149,15 +149,38 @@ pub enum AgentEvent {
 /// cancellation or steering). Buffered events may still need to be drained.
 struct ModelWait<'a> {
     started: Instant,
+    first_event_us: Option<u64>,
     events: &'a mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl ModelWait<'_> {
+    fn mark_first_event(&mut self) {
+        if self.first_event_us.is_none() {
+            let ttft_us = self.started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.first_event_us = Some(ttft_us);
+            let _ = self.events.send(AgentEvent::ExecutionTiming {
+                phase: "model_ttft",
+                tool_id: None,
+                elapsed_us: ttft_us,
+            });
+        }
+    }
 }
 
 impl Drop for ModelWait<'_> {
     fn drop(&mut self) {
+        let total_us = self.started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        if let Some(ttft_us) = self.first_event_us {
+            let _ = self.events.send(AgentEvent::ExecutionTiming {
+                phase: "model_stream",
+                tool_id: None,
+                elapsed_us: total_us.saturating_sub(ttft_us),
+            });
+        }
         let _ = self.events.send(AgentEvent::ExecutionTiming {
             phase: "model_wait",
             tool_id: None,
-            elapsed_us: self.started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            elapsed_us: total_us,
         });
     }
 }
@@ -786,7 +809,14 @@ impl AgentRuntime {
 
             budget.final_only = final_only;
             budget.requests = budget.requests.saturating_add(1);
-            budget.save(&mut self.session)?;
+            let budget_started = Instant::now();
+            let budget_saved = budget.save(&mut self.session);
+            let _ = event_tx.send(AgentEvent::ExecutionTiming {
+                phase: "persistence",
+                tool_id: None,
+                elapsed_us: budget_started.elapsed().as_micros() as u64,
+            });
+            budget_saved?;
             let allow_early = !final_only && !self.gate.reviewing && !budget.spent();
             let (output, end, early_tasks) = self
                 .stream_step(
@@ -1308,6 +1338,7 @@ impl AgentRuntime {
         let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
         let mut model_wait = Some(ModelWait {
             started: Instant::now(),
+            first_event_us: None,
             events: event_tx,
         });
         let stream_fut = provider.stream_chat(req, stream_tx);
@@ -1344,16 +1375,25 @@ impl AgentRuntime {
                 maybe_ev = stream_rx.recv() => match maybe_ev {
                     Some(StreamEvent::TextDelta(t)) => {
                         span.mark_first_event();
+                        if let Some(mw) = model_wait.as_mut() {
+                            mw.mark_first_event();
+                        }
                         out.text.push_str(&t);
                         let _ = event_tx.send(AgentEvent::TextDelta(t));
                     }
                     Some(StreamEvent::ThinkingDelta(t)) => {
                         span.mark_first_event();
+                        if let Some(mw) = model_wait.as_mut() {
+                            mw.mark_first_event();
+                        }
                         out.thinking.push_str(&t);
                         let _ = event_tx.send(AgentEvent::ThinkingDelta(t));
                     }
                     Some(StreamEvent::ToolCallReady(raw_tc)) => {
                         span.mark_first_event();
+                        if let Some(mw) = model_wait.as_mut() {
+                            mw.mark_first_event();
+                        }
                         let tc = dispatch::canonical_call(raw_tc);
                         if allow_early
                             && early_tasks.len() < MAX_EARLY_TASKS

@@ -7,6 +7,7 @@ pub mod execution_graph;
 pub mod fs_tools;
 pub mod image;
 pub mod jobs;
+pub mod lsp_verify;
 pub mod plan;
 pub mod runner;
 pub mod schedule;

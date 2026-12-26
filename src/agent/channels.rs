@@ -254,10 +254,38 @@ impl ChannelHub {
     /// Record a background read-only shadow-verification alert keyed by relative file path.
     /// Ignores stale results whose generation no longer matches the latest probe for `rel_path`.
     pub fn set_verify_alert(&self, rel_path: String, generation: u64, detail: String) {
+        self.set_verify_alert_formatted(
+            rel_path.clone(),
+            generation,
+            format!("syntax issue in {rel_path}: {detail}"),
+        );
+    }
+
+    /// Record a background Rust LSP diagnostic alert keyed by relative file path.
+    /// Ignores stale results whose generation no longer matches the latest edit for `rel_path`.
+    pub fn set_verify_diagnostic(&self, rel_path: String, generation: u64, detail: String) {
+        self.set_verify_alert_formatted(
+            rel_path.clone(),
+            generation,
+            format!("rust-lsp in {rel_path}: {detail}"),
+        );
+    }
+
+    fn set_verify_alert_formatted(&self, rel_path: String, generation: u64, formatted: String) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let current = g.verify_generations.get(&rel_path).copied().unwrap_or(0);
         if generation == current {
-            g.verify_alerts.insert(rel_path, detail);
+            g.verify_alerts.insert(rel_path, formatted);
+        }
+    }
+
+    /// Clear any prior verification alert for `rel_path` only when `generation` still
+    /// matches the latest edit, without bumping the generation token.
+    pub fn clear_verify_alert_for_generation(&self, rel_path: &str, generation: u64) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let current = g.verify_generations.get(rel_path).copied().unwrap_or(0);
+        if generation == current {
+            g.verify_alerts.remove(rel_path);
         }
     }
 
@@ -554,7 +582,7 @@ impl ChannelHub {
                 if remaining == 0 {
                     continue;
                 }
-                lines.push(format!("[verify] syntax issue in {path}: {detail}"));
+                lines.push(format!("[verify] {detail}"));
                 remaining -= 1;
             }
             snapshot.alerts.insert(path.clone(), detail.clone());

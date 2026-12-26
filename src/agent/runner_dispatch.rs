@@ -423,6 +423,8 @@ impl AgentRuntime {
         next_persist: &mut usize,
         events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<()> {
+        let mut batch: Vec<SessionPayload> = Vec::new();
+        let mut single_id: Option<String> = None;
         while *next_persist < slots.len() {
             let Some(msg) = slots[*next_persist].take() else {
                 break;
@@ -430,11 +432,18 @@ impl AgentRuntime {
             let ChatMessage::Tool { tool_call_id, .. } = &msg else {
                 unreachable!("only tool messages enter ordered slots");
             };
-            let id = tool_call_id.clone();
-            timed(events, "persistence", Some(&id), || {
-                session.append(SessionPayload::Message { message: msg })
-            })?;
+            if batch.is_empty() {
+                single_id = Some(tool_call_id.clone());
+            } else {
+                single_id = None;
+            }
+            batch.push(SessionPayload::Message { message: msg });
             *next_persist += 1;
+        }
+        if !batch.is_empty() {
+            timed(events, "persistence", single_id.as_deref(), || {
+                session.append_all(batch)
+            })?;
         }
         Ok(())
     }
@@ -899,8 +908,7 @@ impl AgentRuntime {
                 reason: "Blocked: turn resource limit reached; not executed".into(),
             }
         } else {
-            let decision = self.gate.on_tool_call(&item.tc.name);
-            decision
+            self.gate.on_tool_call(&item.tc.name)
         };
         emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
         if decision == GateDecision::Allow {
@@ -1329,7 +1337,6 @@ mod tests {
             ("schedule_wait", ["slow", "fast"]),
             ("tool_body", ["fast", "slow"]),
             ("evidence", ["slow", "fast"]),
-            ("persistence", ["slow", "fast"]),
         ] {
             let ids: Vec<_> = events
                 .iter()
@@ -1344,6 +1351,23 @@ mod tests {
                 .collect();
             assert_eq!(ids, expected, "timing order for {phase}");
         }
+        let shared_persist_count = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    AgentEvent::ExecutionTiming {
+                        phase: "persistence",
+                        tool_id: None,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(
+            shared_persist_count >= 1,
+            "batched slot flush should emit shared persistence timing"
+        );
 
         let reopened = SessionStore::open_at(session_path).unwrap();
         let persisted: Vec<_> = reopened
