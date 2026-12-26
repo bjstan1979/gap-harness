@@ -856,17 +856,8 @@ impl AgentRuntime {
                 }
                 StepEnd::Steered(next_msg) => {
                     dispatch::abort_early_tasks(early_tasks);
-                    if !output.text.is_empty() || !output.thinking.is_empty() {
-                        self.session.append(SessionPayload::Message {
-                            message: ChatMessage::Assistant {
-                                content: output.text,
-                                thinking: output.thinking,
-                                tool_calls: Vec::new(),
-                            },
-                        })?;
-                    }
                     budget = self.reload_turn_budget(None)?;
-                    turn = self.begin_user_request(next_msg, &event_tx, true)?;
+                    turn = self.begin_steered_request(next_msg, &event_tx, output)?;
                     step_index = 0;
                     last_wave_had_error = false;
                     continue;
@@ -1473,11 +1464,37 @@ impl AgentRuntime {
         }
     }
 
+    fn begin_steered_request(
+        &mut self,
+        next_msg: String,
+        event_tx: &mpsc::UnboundedSender<AgentEvent>,
+        output: StepOutput,
+    ) -> Result<Turn> {
+        let partial = (!output.text.is_empty() || !output.thinking.is_empty()).then_some(
+            ChatMessage::Assistant {
+                content: output.text,
+                thinking: output.thinking,
+                tool_calls: Vec::new(),
+            },
+        );
+        self.persist_request(next_msg, event_tx, true, partial)
+    }
+
     fn begin_user_request(
         &mut self,
         user_input: String,
         event_tx: &mpsc::UnboundedSender<AgentEvent>,
         emit_steered: bool,
+    ) -> Result<Turn> {
+        self.persist_request(user_input, event_tx, emit_steered, None)
+    }
+
+    fn persist_request(
+        &mut self,
+        user_input: String,
+        event_tx: &mpsc::UnboundedSender<AgentEvent>,
+        emit_steered: bool,
+        partial: Option<ChatMessage>,
     ) -> Result<Turn> {
         if emit_steered {
             self.gate.begin_interjection();
@@ -1495,6 +1512,11 @@ impl AgentRuntime {
             .map(|wake| wake.receipts)
             .unwrap_or_default();
         let rang = !records.is_empty();
+        // A standalone tool-free assistant row is a final answer to recovery.
+        // Only expose interrupted output together with its steering message.
+        if let Some(message) = partial {
+            records.insert(0, SessionPayload::Message { message });
+        }
         records.push(SessionPayload::Message {
             message: ChatMessage::User {
                 content: user_input.clone(),

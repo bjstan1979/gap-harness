@@ -12,6 +12,41 @@ fn test_runtime(dir: &std::path::Path) -> AgentRuntime {
 }
 
 #[test]
+fn torn_steer_never_promotes_partial_output_to_a_final_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    rt.record_run(ProviderKind::Codex, RunStatus::Running)
+        .unwrap();
+    rt.begin_user_request("original".into(), &tx, false)
+        .unwrap();
+    rt.begin_steered_request(
+        "new instruction".into(),
+        &tx,
+        StepOutput {
+            text: "partial answer".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let path = rt.session.path.clone();
+    drop(rt);
+    let log = fs::read_to_string(&path).unwrap();
+    let boundary = log.trim_end().rfind('\n').unwrap() + 1;
+    assert!(log[..boundary].contains("partial answer"));
+    for (contents, expected) in [
+        (&log[..boundary], "original"),
+        (log.as_str(), "new instruction"),
+    ] {
+        fs::write(&path, contents).unwrap();
+        let mut restored = test_runtime(dir.path());
+        assert!(
+            matches!(restored.recovery_prompt(ProviderKind::Codex).unwrap(),Recovery::Continue(prompt) if prompt==expected)
+        );
+    }
+}
+
+#[test]
 fn shared_slash_commands_stay_consistent() {
     let dir = tempfile::tempdir().unwrap();
     let mut rt = test_runtime(dir.path());
