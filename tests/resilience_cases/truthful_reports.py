@@ -391,6 +391,101 @@ def acp_effort_command_updates_session_and_persists(lab):
 
 
 @case
+def acp_user_constraints_are_scoped_and_survive_compaction_and_restart(lab):
+    header = "[Active user constraints]"
+    values = ("中文", "English", "root-specific", "all-turn", "worker-old",
+              "worker-latest", "worker-session", "explore-specific")
+
+    def user_messages(body):
+        return ["".join(part.get("text", "") for part in item["content"])
+                for item in body["input"] if item.get("role") == "user"]
+
+    def check(body, expected):
+        assert "@constraint " not in json.dumps(body, ensure_ascii=False), body
+        active = [msg for msg in user_messages(body) if header in msg]
+        if expected is None:
+            assert not active, active
+        else:
+            assert len(active) == 1 and "lang" in active[0], active
+            assert [value for value in values if value in active[0]] == [expected], active
+
+    def prompt(acp, words, steps):
+        start = len(lab.bodies)
+        lab.steps[:] = steps
+        reply = acp.reply(acp.prompt(words))
+        assert reply.get("result", {}).get("stopReason") == "end_turn", reply
+        assert not lab.steps, lab.steps
+        return lab.bodies[start:]
+
+    def root_turn(acp, message, expected, directives=()):
+        body, = prompt(acp, "\n".join((*directives, message)), [OK])
+        assert message in user_messages(body), body
+        check(body, expected)
+        return body
+
+    summary = "Constraints test compaction marker"
+    first = "Begin the language constraints test."
+    with Acp(lab) as acp:
+        sid = acp.sid
+        root_turn(acp, first, "English", (
+            "@constraint session all lang 中文",
+            "@constraint turn root lang English",
+        ))
+        root_turn(acp, "Continue in the next turn.", "中文")
+
+        jobs = [
+            {"name": "constraint-worker", "mode": "worker", "worktree": False,
+             "prompt": "Report the worker fixture."},
+            {"name": "constraint-explore", "mode": "explore", "prompt": "Inspect the explorer fixture."},
+        ]
+        scoped = "Delegate the language constraints test."
+        root_before, *children, root_after = prompt(acp, "\n".join((
+            "@constraint session root lang root-specific",
+            "@constraint turn all lang all-turn",
+            "@constraint turn worker lang worker-old",
+            "@constraint turn worker lang worker-latest",
+            # A later session directive must not beat a turn directive at the same scope.
+            "@constraint session worker lang worker-session",
+            "@constraint turn explore lang explore-specific",
+            scoped,
+        )), [[call("subagent", tasks=jobs), DONE], OK, OK, OK])
+        for body in (root_before, root_after):
+            assert scoped in user_messages(body), body
+            # Specificity beats lifetime: session/root wins over turn/all.
+            check(body, "root-specific")
+        for job, expected in zip(jobs, ("worker-latest", "explore-specific")):
+            child, = [body for body in children
+                      if any(job["prompt"] in msg for msg in user_messages(body))]
+            check(child, expected)
+
+        root_turn(acp, "Clear the role-specific session overrides.", "中文", (
+            "@constraint session root lang -",
+            "@constraint session worker lang -",
+        ))
+        for i in range(4):
+            root_turn(acp, f"Keep fixture {i} in recent history.", "中文")
+        compact_body, = prompt(acp, "/compact", [[text(f"## Progress\n- {summary}"), DONE]])
+        assert "@constraint " not in json.dumps(compact_body, ensure_ascii=False), compact_body
+        assert any(first in msg for msg in user_messages(compact_body)), compact_body
+        body = root_turn(acp, "Continue after manual compaction.", "中文")
+        compacted, = [msg for msg in user_messages(body) if summary in msg]
+        assert not any(value in compacted for value in values), compacted
+        assert first not in user_messages(body), body
+
+    with Acp(lab) as acp:
+        assert "result" in acp.ask("session/load", sessionId=sid, cwd=str(lab.wd))
+        acp.sid = sid
+        root_turn(acp, "Continue after restarting ACP.", "中文")
+        root_turn(acp, "Remove the session language constraint.", None, ("@constraint session all lang -",))
+        root_turn(acp, "Continue without a language constraint.", None)
+
+    with Acp(lab) as acp:
+        assert "result" in acp.ask("session/load", sessionId=sid, cwd=str(lab.wd))
+        acp.sid = sid
+        root_turn(acp, "Confirm the removal survived another restart.", None)
+
+
+@case
 def default_auth_is_isolated_from_pi(lab):
     own = lab.home / ".gap-harness/auth.json"
     pi_dir = lab.home / ".pi/agent"
