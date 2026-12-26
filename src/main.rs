@@ -380,8 +380,12 @@ fn recorded_model(cli: &Cli, cwd: &std::path::Path) -> Option<(ProviderKind, Str
         .map(|(kind, model)| (kind, model.to_owned()))
 }
 
-async fn run_cli_login(target: &str, auth_store: AuthStore) -> Result<()> {
-    let msg = provider::login_target(target, auth_store, |line| println!("{line}")).await?;
+async fn run_cli_login(raw: &str, auth_store: AuthStore) -> Result<()> {
+    let mut parts = raw.trim().splitn(2, char::is_whitespace);
+    let target = parts.next().unwrap_or("");
+    let account_name = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let msg =
+        provider::login_target(target, account_name, auth_store, |line| println!("{line}")).await?;
     println!("{msg}");
     Ok(())
 }

@@ -201,9 +201,30 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         ],
     },
     SlashCommandSpec {
+        name: "/account",
+        usage: "[name|list|rename|remove]",
+        description: "Switch or manage saved accounts for the active provider",
+        takes_arg: true,
+        requires_arg: false,
+        subcommands: &[
+            SlashSubcommand {
+                name: "list",
+                description: "List saved accounts for the active provider",
+            },
+            SlashSubcommand {
+                name: "rename",
+                description: "Rename a saved account (/account rename <old> <new>)",
+            },
+            SlashSubcommand {
+                name: "remove",
+                description: "Delete a saved account (/account remove <name>)",
+            },
+        ],
+    },
+    SlashCommandSpec {
         name: "/login",
-        usage: "[codebuddy|codex|codex-device]",
-        description: "Authenticate provider OAuth credentials",
+        usage: "[codebuddy|codex|codex-device] [name]",
+        description: "Authenticate and save an OAuth account (supports multiple accounts)",
         takes_arg: true,
         requires_arg: false,
         subcommands: &[

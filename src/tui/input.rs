@@ -1,6 +1,8 @@
 //! Keyboard handling: a key changes the view state or yields an action.
 use super::KeyAction;
-use super::app::{AppState, ModelPickerTarget, Overlay, filter_models, filter_sessions};
+use super::app::{
+    AppState, ModelPickerTarget, Overlay, filter_accounts, filter_models, filter_sessions,
+};
 use super::theme::ThemeId;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::time::{Duration, Instant};
@@ -287,6 +289,29 @@ fn overlay_key(app: &mut AppState, key: KeyEvent) -> Option<KeyAction> {
                     }
                 }
                 _ => picker_key(key, selected, filter, |q| filter_models(models, q).len()),
+            }
+            None
+        }
+        Overlay::AccountPicker {
+            accounts,
+            selected,
+            filter,
+        } => {
+            let remove =
+                key.code == KeyCode::Char('x') && key.modifiers == KeyModifiers::CONTROL;
+            match key.code {
+                KeyCode::Esc => app.overlay = None,
+                KeyCode::Enter => {
+                    if let Some(acc) = filter_accounts(accounts, filter).get(*selected) {
+                        return Some(KeyAction::SelectAccount(acc.name.clone()));
+                    }
+                }
+                _ if remove => {
+                    if let Some(acc) = filter_accounts(accounts, filter).get(*selected) {
+                        return Some(KeyAction::RemoveAccount(acc.name.clone()));
+                    }
+                }
+                _ => picker_key(key, selected, filter, |q| filter_accounts(accounts, q).len()),
             }
             None
         }

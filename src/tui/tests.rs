@@ -1253,6 +1253,59 @@ fn subagent_model_picker_cycles_roles_and_supports_save_and_clear() {
 }
 
 #[test]
+fn account_picker_filters_selects_and_removes() {
+    use crate::provider::auth_store::AccountSummary;
+
+    let mut app = AppState::new(
+        PathBuf::new(),
+        ProviderKind::Codex,
+        "gpt-6.2-sol".into(),
+        "OFF".into(),
+    );
+    app.overlay = Some(Overlay::AccountPicker {
+        accounts: vec![
+            AccountSummary {
+                provider_key: "openai-codex".into(),
+                name: "work".into(),
+                active: true,
+                email: Some("alice@work.com".into()),
+                account_id: Some("acct_1".into()),
+                plan_type: Some("team".into()),
+                expires: 0,
+            },
+            AccountSummary {
+                provider_key: "openai-codex".into(),
+                name: "personal".into(),
+                active: false,
+                email: Some("alice@home.com".into()),
+                account_id: Some("acct_2".into()),
+                plan_type: Some("plus".into()),
+                expires: 0,
+            },
+        ],
+        selected: 0,
+        filter: String::new(),
+    });
+    // Down selects second account, Enter returns SelectAccount("personal").
+    handle_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Some(KeyAction::SelectAccount(name)) if name == "personal"
+    ));
+    // Filter by plan type "team" narrows to "work", Ctrl+X returns RemoveAccount("work").
+    for ch in "team".chars() {
+        handle_key(&mut app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)
+        ),
+        Some(KeyAction::RemoveAccount(name)) if name == "work"
+    ));
+}
+
+#[test]
 fn transcript_copy_rejoins_soft_wrapped_paths_and_preserves_hard_breaks() {
     use ratatui::backend::TestBackend;
 

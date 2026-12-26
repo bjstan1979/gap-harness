@@ -1,7 +1,7 @@
 //! Mouse selection, scrolling and the clipboard.
 use super::app::{
     AppState, ClickTarget, Overlay, SelectionTarget, TextSelection, extract_editor_selection,
-    extract_transcript_selection_with_wraps, filter_models, filter_sessions,
+    extract_transcript_selection_with_wraps, filter_accounts, filter_models, filter_sessions,
 };
 use super::theme::ThemeId;
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -30,6 +30,15 @@ pub(super) fn handle_mouse(app: &mut AppState, mouse: MouseEvent) {
                 ..
             }) => {
                 if !filter_models(models, filter).is_empty() {
+                    *selected = selected.saturating_sub(1);
+                }
+            }
+            Some(Overlay::AccountPicker {
+                accounts,
+                selected,
+                filter,
+            }) => {
+                if !filter_accounts(accounts, filter).is_empty() {
                     *selected = selected.saturating_sub(1);
                 }
             }
@@ -75,6 +84,16 @@ pub(super) fn handle_mouse(app: &mut AppState, mouse: MouseEvent) {
                 ..
             }) => {
                 let len = filter_models(models, filter).len();
+                if len > 0 {
+                    *selected = (*selected + 1).min(len - 1);
+                }
+            }
+            Some(Overlay::AccountPicker {
+                accounts,
+                selected,
+                filter,
+            }) => {
+                let len = filter_accounts(accounts, filter).len();
                 if len > 0 {
                     *selected = (*selected + 1).min(len - 1);
                 }

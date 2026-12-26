@@ -80,6 +80,7 @@ enum UiAsyncMsg {
     },
     FilesListed(PathBuf, Vec<String>),
     Pager(String, Vec<String>),
+    LoginCompleted(String),
 }
 
 enum KeyAction {
@@ -98,6 +99,8 @@ enum KeyAction {
         persist: bool,
     },
     ClearSubagentModel(ModelPickerTarget),
+    SelectAccount(String),
+    RemoveAccount(String),
     SelectSession(PathBuf),
     SelectTheme(ThemeId),
     CycleThinkingEffort,
@@ -180,6 +183,9 @@ pub async fn run_tui(
     let provider = Arc::new(ProviderClient::new(initial_provider, auth_store.clone())?);
 
     let mut app = AppState::new(cwd.clone(), provider.kind(), initial_model, gap_label);
+    app.active_account = crate::provider::auth_store::provider_auth_key(app.provider)
+        .and_then(|k| auth_store.active_account(k))
+        .map(|a| a.name);
     app.context_window = ModelDefault::context_window_for(saved.as_ref(), app.provider, &app.model);
     app.effort = crate::model_default::ModelThinkingLevels::resolve(app.provider, &app.model);
     let saved_subagents = crate::model_default::SubagentModelDefaults::load_for(app.provider);
@@ -550,7 +556,10 @@ impl Frontend {
         matches!(
             self.app.overlay,
             None | Some(
-                Overlay::ModelPicker { .. } | Overlay::SessionPicker { .. } | Overlay::List(_)
+                Overlay::ModelPicker { .. }
+                    | Overlay::AccountPicker { .. }
+                    | Overlay::SessionPicker { .. }
+                    | Overlay::List(_)
             )
         )
     }
@@ -669,6 +678,12 @@ impl Frontend {
             }
             KeyAction::ClearSubagentModel(target) => {
                 self.clear_subagent_model(target).await;
+            }
+            KeyAction::SelectAccount(name) => {
+                self.select_account(&name).await;
+            }
+            KeyAction::RemoveAccount(name) => {
+                self.remove_account(&name).await;
             }
             KeyAction::SelectSession(path) => {
                 self.app.overlay = None;
@@ -960,6 +975,83 @@ impl Frontend {
             .push_system(format!("Cleared {} model (now inheriting).", role.label()));
     }
 
+    pub(super) fn refresh_active_account(&mut self) {
+        self.app.active_account = crate::provider::auth_store::provider_auth_key(self.app.provider)
+            .and_then(|k| self.auth_store.active_account(k))
+            .map(|a| a.name);
+    }
+
+    pub(super) async fn select_account(&mut self, name: &str) {
+        self.app.overlay = None;
+        let Some(key) = crate::provider::auth_store::provider_auth_key(self.app.provider) else {
+            self.app.push_system(
+                "Custom endpoints use providers.json API keys rather than OAuth accounts.",
+            );
+            return;
+        };
+        match self.auth_store.switch_account(key, name).await {
+            Ok(acc) => {
+                // Rebuild provider client so any per-account model cache is dropped immediately.
+                if let Ok(client) = ProviderClient::new(self.app.provider, self.auth_store.clone())
+                {
+                    self.provider = Arc::new(client);
+                }
+                self.app.active_account = Some(acc.name.clone());
+                let meta = [acc.email.as_deref(), acc.plan_type.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| *s != acc.name)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let suffix = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({meta})")
+                };
+                self.app.push_system(format!(
+                    "Switched {} account to '{}'{suffix}. Run /model to refresh this account's models.",
+                    self.app.provider.as_str(),
+                    acc.name
+                ));
+            }
+            Err(e) => self.app.push_system(format!("{e:#}")),
+        }
+    }
+
+    pub(super) async fn remove_account(&mut self, name: &str) {
+        let Some(key) = crate::provider::auth_store::provider_auth_key(self.app.provider) else {
+            return;
+        };
+        match self.auth_store.remove_account(key, name).await {
+            Ok(next_active) => {
+                if let Ok(client) = ProviderClient::new(self.app.provider, self.auth_store.clone())
+                {
+                    self.provider = Arc::new(client);
+                }
+                self.app.active_account = next_active.as_ref().map(|a| a.name.clone());
+                if let Some(Overlay::AccountPicker {
+                    accounts,
+                    selected,
+                    ..
+                }) = &mut self.app.overlay
+                {
+                    *accounts = self.auth_store.list_accounts(key).unwrap_or_default();
+                    if accounts.is_empty() {
+                        self.app.overlay = None;
+                    } else {
+                        *selected = (*selected).min(accounts.len().saturating_sub(1));
+                    }
+                }
+                let next_note = next_active
+                    .map(|a| format!("; active account is now '{}'", a.name))
+                    .unwrap_or_else(|| "; no remaining accounts".into());
+                self.app
+                    .push_system(format!("Removed account '{name}'{next_note}."));
+            }
+            Err(e) => self.app.push_system(format!("{e:#}")),
+        }
+    }
+
     fn select_theme(&mut self, theme: ThemeId) {
         self.app.overlay = None;
         self.app.theme = theme;
@@ -1080,6 +1172,9 @@ impl Frontend {
             Some(Overlay::ModelPicker {
                 filter, selected, ..
             })
+            | Some(Overlay::AccountPicker {
+                filter, selected, ..
+            })
             | Some(Overlay::SessionPicker {
                 filter, selected, ..
             }) => {
@@ -1144,6 +1239,15 @@ impl Frontend {
     async fn on_message(&mut self, msg: UiAsyncMsg) -> bool {
         match msg {
             UiAsyncMsg::Notice(s) => {
+                self.app.push_system(s);
+                true
+            }
+            UiAsyncMsg::LoginCompleted(s) => {
+                if let Ok(client) = ProviderClient::new(self.app.provider, self.auth_store.clone())
+                {
+                    self.provider = Arc::new(client);
+                }
+                self.refresh_active_account();
                 self.app.push_system(s);
                 true
             }

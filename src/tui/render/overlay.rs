@@ -145,16 +145,27 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
             frame.render_widget(Clear, popup);
 
             let title = match target {
-                ModelPickerTarget::Main if popup.width < 58 => " Ctrl+S default · Enter select ",
-                ModelPickerTarget::Main => " Select model · ↑/↓ · Enter · Ctrl+S default · Esc ",
-                ModelPickerTarget::Compaction => " Compaction model · ↑/↓ · Enter · Esc ",
+                ModelPickerTarget::Main if popup.width < 58 => {
+                    " Ctrl+S default · Enter select ".to_owned()
+                }
+                ModelPickerTarget::Main => match app.active_account.as_deref() {
+                    Some(acc) => {
+                        let short: String = acc.chars().take(24).collect();
+                        format!(" Select model ({short}) · ↑/↓ · Enter · Ctrl+S default · Esc ")
+                    }
+                    None => " Select model · ↑/↓ · Enter · Ctrl+S default · Esc ".to_owned(),
+                },
+                ModelPickerTarget::Compaction => {
+                    " Compaction model · ↑/↓ · Enter · Esc ".to_owned()
+                }
                 t_sub if t_sub.is_subagent() && popup.width < 72 => {
-                    " Subagent · Tab role · Enter · Ctrl+S save · Ctrl+R clear "
+                    " Subagent · Tab role · Enter · Ctrl+S save · Ctrl+R clear ".to_owned()
                 }
                 t_sub if t_sub.is_subagent() => {
                     " Subagent models · Tab role · ↑/↓ · Enter · Ctrl+S save · Ctrl+R clear · Esc "
+                        .to_owned()
                 }
-                _ => " Select model ",
+                _ => " Select model ".to_owned(),
             };
             let inner = picker_frame(frame, popup, title, &t);
 
@@ -275,6 +286,78 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
                                 .bg(t.active_bg)
                                 .add_modifier(Modifier::BOLD)
                         } else if is_cur {
+                            Style::default().fg(t.success)
+                        } else {
+                            Style::default().fg(t.text)
+                        };
+                        ListItem::new(text).style(style)
+                    })
+                    .collect()
+            };
+            frame.render_widget(
+                List::new(items).style(Style::default().bg(t.overlay_bg)),
+                list,
+            );
+        }
+        Overlay::AccountPicker {
+            accounts,
+            selected,
+            filter,
+        } => {
+            let popup = centered_rect(86, 70, area);
+            frame.render_widget(Clear, popup);
+            let title = if popup.width < 60 {
+                format!(" Accounts ({}) · Enter · Ctrl+X rm ", app.provider.as_str())
+            } else {
+                format!(
+                    " Accounts ({}) · ↑/↓ · Enter switch · Ctrl+X remove · Esc ",
+                    app.provider.as_str()
+                )
+            };
+            let inner = picker_frame(frame, popup, title, &t);
+            let list = draw_search(frame, inner, filter, "Account name or email…", false, &t);
+            let filtered = crate::tui::app::filter_accounts(accounts, filter);
+            let (sel, start, end) = picker_window(*selected, filtered.len(), list.height);
+            let items: Vec<ListItem> = if filtered.is_empty() {
+                vec![ListItem::new(Span::styled(
+                    "  No matching accounts. Use /login to add one.",
+                    Style::default().fg(t.muted),
+                ))]
+            } else {
+                filtered[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, acc)| {
+                        let idx = start + offset;
+                        let is_sel = idx == sel;
+                        let cursor = if is_sel { "▸" } else { " " };
+                        let active = if acc.active { "●" } else { " " };
+                        let mut detail = Vec::new();
+                        if let Some(email) = acc.email.as_deref()
+                            && email != acc.name
+                        {
+                            detail.push(email.to_owned());
+                        }
+                        if let Some(plan) = acc.plan_type.as_deref() {
+                            detail.push(plan.to_owned());
+                        }
+                        if detail.is_empty()
+                            && let Some(id) = acc.account_id.as_deref()
+                            && id != acc.name
+                        {
+                            detail.push(id.chars().take(18).collect());
+                        }
+                        let text = if detail.is_empty() {
+                            format!("{cursor}{active} {}", acc.name)
+                        } else {
+                            format!("{cursor}{active} {:<26} {}", acc.name, detail.join(" · "))
+                        };
+                        let style = if is_sel {
+                            Style::default()
+                                .fg(t.active_fg)
+                                .bg(t.active_bg)
+                                .add_modifier(Modifier::BOLD)
+                        } else if acc.active {
                             Style::default().fg(t.success)
                         } else {
                             Style::default().fg(t.text)

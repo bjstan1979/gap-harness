@@ -336,7 +336,11 @@ impl CodeBuddyProvider {
             .unwrap_or(false)
     }
 
-    pub async fn login_oauth<F>(&self, on_url: F) -> Result<OAuthEntry>
+    pub async fn login_oauth<F>(
+        &self,
+        account_name: Option<&str>,
+        on_url: F,
+    ) -> Result<(String, OAuthEntry)>
     where
         F: FnOnce(&str),
     {
@@ -413,15 +417,32 @@ impl CodeBuddyProvider {
                                 .and_then(|v| v.as_i64())
                                 .map(|s| s * 1000)
                                 .unwrap_or(24 * 60 * 60 * 1000);
+                            let identity = resolve_jwt_identity(access, &self.cfg);
+                            let mut extra = serde_json::Map::new();
+                            if !identity.user_id.is_empty() {
+                                extra.insert("userId".into(), Value::String(identity.user_id));
+                            }
+                            if !identity.tenant_id.is_empty() {
+                                extra.insert("tenantId".into(), Value::String(identity.tenant_id));
+                            }
+                            if !identity.enterprise_id.is_empty() {
+                                extra.insert(
+                                    "enterpriseId".into(),
+                                    Value::String(identity.enterprise_id),
+                                );
+                            }
                             let entry = OAuthEntry {
                                 auth_type: "oauth".into(),
                                 access: access.to_string(),
                                 refresh,
                                 expires: now_epoch_ms() + expires_in_ms,
-                                extra: Default::default(),
+                                extra,
                             };
-                            self.auth_store.upsert_oauth(PROVIDER_ID, &entry).await?;
-                            return Ok(entry);
+                            let saved_name = self
+                                .auth_store
+                                .save_account(PROVIDER_ID, account_name, &entry)
+                                .await?;
+                            return Ok((saved_name, entry));
                         }
                     }
                 }

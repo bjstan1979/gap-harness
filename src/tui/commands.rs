@@ -39,6 +39,7 @@ impl Frontend {
                 | "/diff"
                 | "/copy"
                 | "/login"
+                | "/account"
                 | "/model"
                 | "/effort"
                 | "/session"
@@ -97,6 +98,7 @@ impl Frontend {
             }
             "/theme" => self.theme(arg),
             "/model" => self.model(arg).await,
+            "/account" => self.account(arg).await,
             "/login" => self.login(arg),
             _ => self
                 .app
@@ -517,6 +519,11 @@ impl Frontend {
                 hud::fmt_tokens(app.context_window as u64)
             )
         };
+        let account_line = app
+            .active_account
+            .as_deref()
+            .map(|a| format!("\n  Account:    {a}"))
+            .unwrap_or_default();
         let subagents_line = format!(
             "\n  Subagents:  all={} · worker={} · explore={}",
             app.subagent_model.as_deref().unwrap_or("inherit"),
@@ -524,7 +531,7 @@ impl Frontend {
             app.fast_model.as_deref().unwrap_or("inherit"),
         );
         app.push_system(format!(
-            "Session Info:\n  ID:         {sid}\n  File:       {file_path}\n  Workspace:  {}{branch_disp}\n  Model:      {}/{} (compact: {eff_compact} via {compact_src}){subagents_line}\n  History:    {active_msgs} active msgs · {total_entries} entries · {cps} checkpoints · {compactions} compactions\n  Tokens:     in={} out={} cache={} (est ctx ~{} · {ctx_desc})\n  Resume cmd: gap-harness --session {sid}",
+            "Session Info:\n  ID:         {sid}\n  File:       {file_path}\n  Workspace:  {}{branch_disp}\n  Model:      {}/{} (compact: {eff_compact} via {compact_src}){account_line}{subagents_line}\n  History:    {active_msgs} active msgs · {total_entries} entries · {cps} checkpoints · {compactions} compactions\n  Tokens:     in={} out={} cache={} (est ctx ~{} · {ctx_desc})\n  Resume cmd: gap-harness --session {sid}",
             app.cwd.display(),
             app.provider.as_str(),
             app.model,
@@ -627,6 +634,7 @@ impl Frontend {
                         ModelDefault::for_provider(self.app.saved_model.as_ref(), kind);
                     self.provider = Arc::new(client);
                     self.app.provider = kind;
+                    self.refresh_active_account();
                     self.app.model = default_model.clone();
                     let next_window = ModelDefault::context_window_for(
                         self.app.saved_model.as_ref(),
@@ -761,6 +769,7 @@ impl Frontend {
             let defaults = crate::model_default::SubagentModelDefaults::load_for(kind);
             self.provider = Arc::new(ProviderClient::new(kind, self.auth_store.clone())?);
             self.app.provider = kind;
+            self.refresh_active_account();
             // It names a model of the provider left behind.
             if self.app.compaction_model.take().is_some() {
                 self.app
@@ -794,6 +803,109 @@ impl Frontend {
         Ok(())
     }
 
+    async fn account(&mut self, arg: &str) {
+        let Some(key) = crate::provider::auth_store::provider_auth_key(self.app.provider) else {
+            self.app.push_system(
+                "Custom endpoints use providers.json API keys rather than saved OAuth accounts.",
+            );
+            return;
+        };
+        let arg = arg.trim();
+        if arg.is_empty() {
+            match self.auth_store.list_accounts(key) {
+                Ok(accounts) if accounts.is_empty() => {
+                    self.app.push_system(format!(
+                        "No saved {} accounts. Run /login {} [name] to sign in.",
+                        self.app.provider.as_str(),
+                        self.app.provider.as_str()
+                    ));
+                }
+                Ok(accounts) => {
+                    let selected = accounts.iter().position(|a| a.active).unwrap_or(0);
+                    self.app.overlay = Some(Overlay::AccountPicker {
+                        accounts,
+                        selected,
+                        filter: String::new(),
+                    });
+                }
+                Err(e) => self.app.push_system(format!("{e:#}")),
+            }
+            return;
+        }
+        let mut parts = arg.split_whitespace();
+        let sub = parts.next().unwrap_or("");
+        match sub {
+            "list" | "status" => match self.auth_store.list_accounts(key) {
+                Ok(accounts) if accounts.is_empty() => {
+                    self.app.push_system(format!(
+                        "No saved {} accounts. Run /login {} [name] to sign in.",
+                        self.app.provider.as_str(),
+                        self.app.provider.as_str()
+                    ));
+                }
+                Ok(accounts) => {
+                    let mut lines = vec![format!("Saved {} accounts:", self.app.provider.as_str())];
+                    for acc in accounts {
+                        let mark = if acc.active { "●" } else { " " };
+                        let mut meta = Vec::new();
+                        if let Some(email) = acc.email.as_deref()
+                            && email != acc.name
+                        {
+                            meta.push(email.to_owned());
+                        }
+                        if let Some(plan) = acc.plan_type.as_deref() {
+                            meta.push(plan.to_owned());
+                        }
+                        if meta.is_empty() {
+                            lines.push(format!("  {mark} {}", acc.name));
+                        } else {
+                            lines.push(format!("  {mark} {} ({})", acc.name, meta.join(" · ")));
+                        }
+                    }
+                    self.app.push_system(lines.join("\n"));
+                }
+                Err(e) => self.app.push_system(format!("{e:#}")),
+            },
+            "use" | "switch" => {
+                let target = arg[sub.len()..].trim();
+                if target.is_empty() {
+                    self.app.push_system("Usage: /account use <name>");
+                } else {
+                    self.select_account(target).await;
+                }
+            }
+            "rename" => {
+                let Some(old_name) = parts.next() else {
+                    self.app.push_system("Usage: /account rename <old> <new>");
+                    return;
+                };
+                let Some(new_name) = parts.next() else {
+                    self.app.push_system("Usage: /account rename <old> <new>");
+                    return;
+                };
+                match self.auth_store.rename_account(key, old_name, new_name).await {
+                    Ok(acc) => {
+                        self.refresh_active_account();
+                        self.app
+                            .push_system(format!("Renamed account '{old_name}' to '{}'.", acc.name));
+                    }
+                    Err(e) => self.app.push_system(format!("{e:#}")),
+                }
+            }
+            "remove" | "rm" | "delete" => {
+                let target = arg[sub.len()..].trim();
+                if target.is_empty() {
+                    self.app.push_system("Usage: /account remove <name>");
+                } else {
+                    self.remove_account(target).await;
+                }
+            }
+            _ => {
+                self.select_account(arg).await;
+            }
+        }
+    }
+
     fn login(&mut self, arg: &str) {
         let Self {
             app,
@@ -801,12 +913,23 @@ impl Frontend {
             ui_tx,
             ..
         } = self;
-        let target = if arg.is_empty() {
-            app.provider.as_str()
+        let trimmed = arg.trim();
+        let (target_raw, account_name) = if trimmed.is_empty() {
+            (app.provider.as_str(), None)
         } else {
-            arg
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or("");
+            let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+            if matches!(first, "codebuddy" | "codex" | "codex-device" | "custom") {
+                (first, rest)
+            } else if app.provider != ProviderKind::Custom {
+                // Allow `/login work` shorthand when already on codex or codebuddy.
+                (app.provider.as_str(), Some(trimmed))
+            } else {
+                (first, rest)
+            }
         };
-        let target = match target {
+        let target = match target_raw {
             "codebuddy" => "codebuddy",
             "codex" => "codex",
             "codex-device" => "codex-device",
@@ -820,23 +943,32 @@ impl Frontend {
                 return;
             }
             _ => {
-                app.push_system("Usage: /login codebuddy | codex | codex-device");
+                app.push_system("Usage: /login [codebuddy|codex|codex-device] [account_name]");
                 return;
             }
         };
         let store = auth_store.clone();
         let tx = ui_tx.clone();
-        app.push_system(format!("Starting {target} OAuth login…"));
+        let label = account_name
+            .map(|n| format!(" as '{n}'"))
+            .unwrap_or_default();
+        app.push_system(format!("Starting {target} OAuth login{label}…"));
         let target_owned = target.to_string();
+        let account_owned = account_name.map(str::to_owned);
         tokio::spawn(async move {
             let tx2 = tx.clone();
-            match crate::provider::login_target(&target_owned, store, move |notice| {
-                let _ = tx2.send(UiAsyncMsg::Notice(notice));
-            })
+            match crate::provider::login_target(
+                &target_owned,
+                account_owned.as_deref(),
+                store,
+                move |notice| {
+                    let _ = tx2.send(UiAsyncMsg::Notice(notice));
+                },
+            )
             .await
             {
                 Ok(done) => {
-                    let _ = tx.send(UiAsyncMsg::Notice(done));
+                    let _ = tx.send(UiAsyncMsg::LoginCompleted(done));
                 }
                 Err(e) => {
                     let _ = tx.send(UiAsyncMsg::Notice(format!(

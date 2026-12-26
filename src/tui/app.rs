@@ -105,6 +105,11 @@ pub enum Overlay {
         filter: String,
         target: ModelPickerTarget,
     },
+    AccountPicker {
+        accounts: Vec<crate::provider::auth_store::AccountSummary>,
+        selected: usize,
+        filter: String,
+    },
     SessionPicker {
         sessions: Vec<SessionSummary>,
         selected: usize,
@@ -183,6 +188,31 @@ pub fn filter_models<'a>(models: &'a [ModelInfo], filter: &str) -> Vec<&'a Model
         .collect()
 }
 
+pub fn filter_accounts<'a>(
+    accounts: &'a [crate::provider::auth_store::AccountSummary],
+    filter: &str,
+) -> Vec<&'a crate::provider::auth_store::AccountSummary> {
+    let q = filter.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return accounts.iter().collect();
+    }
+    accounts
+        .iter()
+        .filter(|a| {
+            a.name.to_ascii_lowercase().contains(&q)
+                || a.email
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+                || a.plan_type
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(&q))
+                || a.account_id
+                    .as_deref()
+                    .is_some_and(|id| id.to_ascii_lowercase().contains(&q))
+        })
+        .collect()
+}
+
 impl AppState {
     /// Opens the picker for the first models of a request. Later ones join it
     /// under an unmoved cursor, and never reopen a picker that was closed.
@@ -255,6 +285,7 @@ pub struct AppState {
     /// Latest working plan from `update_plan` (widget is shown only while incomplete).
     pub plan: Option<PlanState>,
     pub provider: ProviderKind,
+    pub active_account: Option<String>,
     pub model: String,
     pub compaction_model: Option<String>,
     pub subagent_model: Option<String>,
@@ -376,6 +407,7 @@ impl AppState {
             alarm_cancels: UserCancels::default(),
             plan: None,
             provider,
+            active_account: None,
             model,
             compaction_model: None,
             subagent_model: None,

@@ -72,7 +72,7 @@ impl ProviderClient {
             .map(|(slot, (client, endpoint))| async move {
                 let list = match client {
                     Self::CodeBuddy(p) => p.list_models().await.map_err(|e| e.to_string()),
-                    Self::Codex(p) => Ok(p.list_models()),
+                    Self::Codex(p) => Ok(p.list_models().await),
                     Self::Custom(p) => p
                         .list_endpoint(&endpoint)
                         .await
@@ -326,7 +326,12 @@ pub(crate) fn rejected_for_test(reason: impl Into<String>) -> anyhow::Error {
 }
 
 /// Shared OAuth login dispatcher for CLI and TUI surfaces.
-pub async fn login_target<F>(target: &str, auth_store: AuthStore, mut notify: F) -> Result<String>
+pub async fn login_target<F>(
+    target: &str,
+    account_name: Option<&str>,
+    auth_store: AuthStore,
+    mut notify: F,
+) -> Result<String>
 where
     F: FnMut(String) + Send,
 {
@@ -334,21 +339,30 @@ where
     match target {
         "codebuddy" => {
             let p = CodeBuddyProvider::new(auth_store)?;
-            p.login_oauth(|url| notify(format!("Open in browser to login CodeBuddy:\n{url}")))
+            let (name, _) = p
+                .login_oauth(account_name, |url| {
+                    notify(format!("Open in browser to login CodeBuddy:\n{url}"))
+                })
                 .await?;
-            Ok(format!("CodeBuddy OAuth saved to {dest}"))
+            Ok(format!("CodeBuddy account '{name}' saved & activated ({dest})"))
         }
         "codex" => {
             let p = CodexProvider::new(auth_store)?;
-            p.login_browser(|url| notify(format!("Open in browser to login Codex:\n{url}")))
+            let (name, _) = p
+                .login_browser(account_name, |url| {
+                    notify(format!("Open in browser to login Codex:\n{url}"))
+                })
                 .await?;
-            Ok(format!("Codex OAuth saved to {dest}"))
+            Ok(format!("Codex account '{name}' saved & activated ({dest})"))
         }
         "codex-device" => {
             let p = CodexProvider::new(auth_store)?;
-            p.login_device_code(|url, code| notify(format!("Visit {url} and enter code: {code}")))
+            let (name, _) = p
+                .login_device_code(account_name, |url, code| {
+                    notify(format!("Visit {url} and enter code: {code}"))
+                })
                 .await?;
-            Ok(format!("Codex OAuth saved to {dest}"))
+            Ok(format!("Codex account '{name}' saved & activated ({dest})"))
         }
         "custom" => {
             let path = custom::config_path()?;

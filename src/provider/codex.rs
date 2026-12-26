@@ -59,8 +59,105 @@ impl CodexProvider {
         })
     }
 
-    pub fn list_models(&self) -> Vec<ModelInfo> {
+    pub async fn list_models(&self) -> Vec<ModelInfo> {
+        if let Ok(live) = self.fetch_live_models().await
+            && !live.is_empty()
+        {
+            return live;
+        }
         list_codex_models()
+    }
+
+    async fn fetch_live_models(&self) -> Result<Vec<ModelInfo>> {
+        let (_key, cred) = self.ensure_fresh_cred().await?;
+        let account_id = extract_chatgpt_account_id(&cred.access)
+            .or_else(|| {
+                cred.extra
+                    .get("accountId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
+            .ok_or_else(|| anyhow!("Missing chatgpt_account_id"))?;
+        let norm = self.base_url.trim_end_matches('/');
+        let models_url = if let Some(prefix) = norm.strip_suffix("/codex/responses") {
+            format!("{prefix}/codex/models?client_version=0.100.0")
+        } else if norm.ends_with("/codex") {
+            format!("{norm}/models?client_version=0.100.0")
+        } else {
+            format!("{norm}/codex/models?client_version=0.100.0")
+        };
+        let resp = self
+            .http
+            .get(&models_url)
+            .header("authorization", format!("Bearer {}", cred.access))
+            .header("chatgpt-account-id", account_id)
+            .header("originator", "pi")
+            .header("accept", "application/json")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("Codex models HTTP {}", resp.status());
+        }
+        let body: Value = resp.json().await?;
+        let arr = body
+            .get("models")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow!("Missing models array"))?;
+        let mut out = Vec::new();
+        for item in arr {
+            let Some(slug) = item
+                .get("slug")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if item
+                .get("visibility")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.eq_ignore_ascii_case("hide"))
+                || item
+                    .get("supported_in_api")
+                    .and_then(Value::as_bool)
+                    == Some(false)
+            {
+                continue;
+            }
+            let name = item
+                .get("display_name")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(slug)
+                .to_owned();
+            let context_window = item
+                .get("context_window")
+                .or_else(|| item.get("max_context_tokens"))
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .map(|v| v as usize)
+                .or_else(|| context_window_for(slug))
+                .unwrap_or(272_000);
+            let max_output_tokens = item
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .filter(|&v| v > 0)
+                .map(|v| v as usize)
+                .unwrap_or(128_000);
+            out.push(ModelInfo {
+                id: slug.to_owned(),
+                name,
+                provider: crate::provider::types::ProviderKind::Codex,
+                context_window,
+                max_output_tokens,
+                supports_reasoning: true,
+            });
+        }
+        Ok(out)
     }
 
     fn resolve_url(&self) -> String {
@@ -89,7 +186,11 @@ impl CodexProvider {
         Ok((key, entry))
     }
 
-    pub async fn login_browser<F>(&self, on_url: F) -> Result<OAuthEntry>
+    pub async fn login_browser<F>(
+        &self,
+        account_name: Option<&str>,
+        on_url: F,
+    ) -> Result<(String, OAuthEntry)>
     where
         F: FnOnce(&str),
     {
@@ -116,16 +217,18 @@ impl CodexProvider {
         }
 
         let entry = exchange_codex_code(&self.http, &code, &verifier, REDIRECT_URI).await?;
-        let key = self
+        let saved_name = self
             .auth_store
-            .get_codex_oauth()
-            .map(|(k, _)| k)
-            .unwrap_or_else(|| "openai-codex".into());
-        self.auth_store.upsert_oauth(&key, &entry).await?;
-        Ok(entry)
+            .save_account("openai-codex", account_name, &entry)
+            .await?;
+        Ok((saved_name, entry))
     }
 
-    pub async fn login_device_code<F>(&self, on_prompt: F) -> Result<OAuthEntry>
+    pub async fn login_device_code<F>(
+        &self,
+        account_name: Option<&str>,
+        on_prompt: F,
+    ) -> Result<(String, OAuthEntry)>
     where
         F: FnOnce(&str, &str),
     {
@@ -179,13 +282,11 @@ impl CodexProvider {
                     .ok_or_else(|| anyhow!("Missing code_verifier"))?;
                 let entry =
                     exchange_codex_code(&self.http, code, verifier, DEVICE_REDIRECT_URI).await?;
-                let key = self
+                let saved_name = self
                     .auth_store
-                    .get_codex_oauth()
-                    .map(|(k, _)| k)
-                    .unwrap_or_else(|| "openai-codex".into());
-                self.auth_store.upsert_oauth(&key, &entry).await?;
-                return Ok(entry);
+                    .save_account("openai-codex", account_name, &entry)
+                    .await?;
+                return Ok((saved_name, entry));
             }
             let status = r.status().as_u16();
             if status != 403 && status != 404 {
@@ -337,13 +438,17 @@ fn retry_after_secs(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u
     })
 }
 
-pub fn extract_chatgpt_account_id(access_token: &str) -> Option<String> {
-    let part = access_token.split('.').nth(1)?;
+fn decode_jwt_payload(token: &str) -> Option<Value> {
+    let part = token.split('.').nth(1)?;
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(part)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(part))
         .ok()?;
-    let payload: Value = serde_json::from_slice(&decoded).ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
+
+pub fn extract_chatgpt_account_id(access_token: &str) -> Option<String> {
+    let payload = decode_jwt_payload(access_token)?;
     payload
         .get(JWT_CLAIM_PATH)
         .and_then(|v| v.get("chatgpt_account_id"))
@@ -479,6 +584,32 @@ async fn read_codex_token_response(
     let mut extra = previous.map(|old| old.extra).unwrap_or_default();
     if let Some(acc) = extract_chatgpt_account_id(&access) {
         extra.insert("accountId".into(), json!(acc));
+    }
+    if let Some(payload) = decode_jwt_payload(&access) {
+        if let Some(plan) = payload
+            .get(JWT_CLAIM_PATH)
+            .and_then(|v| v.get("chatgpt_plan_type"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("planType".into(), json!(plan));
+        }
+        if let Some(email) = payload
+            .get("https://api.openai.com/profile")
+            .and_then(|v| v.get("email"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            extra.insert("email".into(), json!(email));
+        }
+    }
+    if !extra.contains_key("email")
+        && let Some(id_tok) = j.get("id_token").and_then(Value::as_str)
+        && let Some(email) = decode_jwt_payload(id_tok)
+            .and_then(|p| p.get("email").and_then(Value::as_str).map(str::to_owned))
+            .filter(|s| !s.is_empty())
+    {
+        extra.insert("email".into(), json!(email));
     }
     Ok(OAuthEntry {
         auth_type: "oauth".into(),

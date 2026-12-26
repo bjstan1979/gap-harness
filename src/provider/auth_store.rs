@@ -1,12 +1,17 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
+
+/// Reserved top-level key in `auth.json` storing named multi-account profiles per provider.
+const ACCOUNTS_KEY: &str = "_accounts";
 
 /// 5-minute skew before expiration (matching Pi's resolveStoredOAuth).
 pub const REFRESH_SKEW_MS: i64 = 5 * 60 * 1000;
@@ -25,6 +30,249 @@ pub struct OAuthEntry {
 impl OAuthEntry {
     pub fn is_expiring(&self, now_ms: i64) -> bool {
         self.expires <= now_ms + REFRESH_SKEW_MS
+    }
+
+    pub fn email(&self) -> Option<String> {
+        self.extra
+            .get("email")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| jwt_str_pointer(&self.access, "/https:~1~1api.openai.com~1profile/email"))
+            .or_else(|| jwt_str_field(&self.access, &["email"]))
+    }
+
+    pub fn account_id(&self) -> Option<String> {
+        self.extra
+            .get("accountId")
+            .or_else(|| self.extra.get("userId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                jwt_str_pointer(
+                    &self.access,
+                    "/https:~1~1api.openai.com~1auth/chatgpt_account_id",
+                )
+            })
+            .or_else(|| jwt_str_field(&self.access, &["user_id", "userId", "uid", "sub"]))
+    }
+
+    pub fn plan_type(&self) -> Option<String> {
+        self.extra
+            .get("planType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                jwt_str_pointer(
+                    &self.access,
+                    "/https:~1~1api.openai.com~1auth/chatgpt_plan_type",
+                )
+            })
+    }
+
+    fn identity_key(&self) -> Option<String> {
+        if let Some(acc) = self.account_id() {
+            return Some(format!("id:{acc}"));
+        }
+        if let Some(email) = self.email() {
+            return Some(format!("email:{}", email.to_ascii_lowercase()));
+        }
+        None
+    }
+
+    fn default_profile_name(&self) -> String {
+        if let Some(email) = self.email() {
+            return email;
+        }
+        if let Some(acc) = self.account_id() {
+            return acc.chars().take(24).collect();
+        }
+        "default".into()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSummary {
+    pub provider_key: String,
+    pub name: String,
+    pub active: bool,
+    pub email: Option<String>,
+    pub account_id: Option<String>,
+    pub plan_type: Option<String>,
+    pub expires: i64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct ProviderAccounts {
+    #[serde(default)]
+    active: String,
+    #[serde(default)]
+    profiles: BTreeMap<String, OAuthEntry>,
+}
+
+pub fn provider_auth_key(kind: crate::provider::types::ProviderKind) -> Option<&'static str> {
+    match kind {
+        crate::provider::types::ProviderKind::Codex => Some("openai-codex"),
+        crate::provider::types::ProviderKind::CodeBuddy => Some("codebuddy"),
+        crate::provider::types::ProviderKind::Custom => None,
+    }
+}
+
+fn decode_jwt_payload(token: &str) -> Option<Value> {
+    let part = token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(part)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(part))
+        .ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
+
+fn jwt_str_pointer(token: &str, pointer: &str) -> Option<String> {
+    decode_jwt_payload(token)?
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn jwt_str_field(token: &str, keys: &[&str]) -> Option<String> {
+    let payload = decode_jwt_payload(token)?;
+    for key in keys {
+        if let Some(s) = payload
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+fn canonical_provider_key(provider: &str) -> &str {
+    if provider == "openai" {
+        "openai-codex"
+    } else {
+        provider
+    }
+}
+
+fn load_provider_accounts(map: &Map<String, Value>, provider: &str) -> ProviderAccounts {
+    let canonical = canonical_provider_key(provider);
+    let mut pa: ProviderAccounts = map
+        .get(ACCOUNTS_KEY)
+        .and_then(|v| v.get(canonical))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+
+    // Seed any existing top-level single-account credential so it is never lost.
+    let top_keys: &[&str] = if canonical == "openai-codex" {
+        &["openai-codex", "openai"]
+    } else {
+        &[canonical]
+    };
+    let top_entry = top_keys.iter().find_map(|k| {
+        map.get(*k)
+            .and_then(|v| serde_json::from_value::<OAuthEntry>(v.clone()).ok())
+    });
+    if let Some(entry) = top_entry {
+        if pa.profiles.is_empty() {
+            let name = entry.default_profile_name();
+            pa.active = name.clone();
+            pa.profiles.insert(name, entry);
+        } else if !pa.active.is_empty() && pa.profiles.contains_key(&pa.active) {
+            // Keep active profile synced with latest top-level token.
+            if let Some(slot) = pa.profiles.get_mut(&pa.active) {
+                if slot.identity_key().is_none() || slot.identity_key() == entry.identity_key() {
+                    *slot = entry;
+                }
+            }
+        } else {
+            // Active pointer missing or invalid: match by identity or insert.
+            let matched = entry.identity_key().and_then(|id| {
+                pa.profiles
+                    .iter()
+                    .find(|(_, e)| e.identity_key().as_deref() == Some(id.as_str()))
+                    .map(|(k, _)| k.clone())
+            });
+            if let Some(name) = matched {
+                pa.active = name.clone();
+                pa.profiles.insert(name, entry);
+            } else {
+                let name = unique_profile_name(&pa.profiles, &entry);
+                pa.active = name.clone();
+                pa.profiles.insert(name, entry);
+            }
+        }
+    }
+    pa
+}
+
+fn unique_profile_name(existing: &BTreeMap<String, OAuthEntry>, entry: &OAuthEntry) -> String {
+    let base = entry.default_profile_name();
+    if !existing.contains_key(&base) {
+        return base;
+    }
+    if let Some(plan) = entry.plan_type() {
+        let with_plan = format!("{base} ({plan})");
+        if !existing.contains_key(&with_plan) {
+            return with_plan;
+        }
+    }
+    if let Some(acc) = entry.account_id() {
+        let suffix: String = acc.chars().rev().take(6).collect::<String>().chars().rev().collect();
+        let with_id = format!("{base}#{suffix}");
+        if !existing.contains_key(&with_id) {
+            return with_id;
+        }
+    }
+    for n in 2..=999 {
+        let candidate = format!("{base}-{n}");
+        if !existing.contains_key(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn store_provider_accounts(
+    map: &mut Map<String, Value>,
+    provider: &str,
+    pa: &ProviderAccounts,
+) -> Result<()> {
+    let canonical = canonical_provider_key(provider);
+    let root = map
+        .entry(ACCOUNTS_KEY.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !root.is_object() {
+        *root = Value::Object(Map::new());
+    }
+    if let Some(obj) = root.as_object_mut() {
+        if pa.profiles.is_empty() {
+            obj.remove(canonical);
+        } else {
+            obj.insert(canonical.to_owned(), serde_json::to_value(pa)?);
+        }
+    }
+    Ok(())
+}
+
+fn to_summary(provider_key: &str, name: &str, active: bool, entry: &OAuthEntry) -> AccountSummary {
+    AccountSummary {
+        provider_key: provider_key.to_owned(),
+        name: name.to_owned(),
+        active,
+        email: entry.email(),
+        account_id: entry.account_id(),
+        plan_type: entry.plan_type(),
+        expires: entry.expires,
     }
 }
 
@@ -101,6 +349,194 @@ impl AuthStore {
         write_json_atomic_0600(&self.path, &Value::Object(map))
     }
 
+    /// Saves a login as a named account profile (auto-preserving any existing
+    /// single-account entry) and makes it the active credential for `provider`.
+    pub async fn save_account(
+        &self,
+        provider: &str,
+        explicit_name: Option<&str>,
+        entry: &OAuthEntry,
+    ) -> Result<String> {
+        let _guard = self.lock.lock().await;
+        let _file = self.lock_file().await?;
+        let mut map = self.read_raw()?;
+        let canonical = canonical_provider_key(provider);
+        let mut pa = load_provider_accounts(&map, canonical);
+
+        let name = if let Some(raw) = explicit_name.map(str::trim).filter(|s| !s.is_empty()) {
+            raw.to_owned()
+        } else if let Some(id) = entry.identity_key() {
+            pa.profiles
+                .iter()
+                .find(|(_, existing)| existing.identity_key().as_deref() == Some(id.as_str()))
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| unique_profile_name(&pa.profiles, entry))
+        } else {
+            unique_profile_name(&pa.profiles, entry)
+        };
+
+        pa.profiles.insert(name.clone(), entry.clone());
+        pa.active = name.clone();
+        store_provider_accounts(&mut map, canonical, &pa)?;
+        map.insert(canonical.to_owned(), serde_json::to_value(entry)?);
+        write_json_atomic_0600(&self.path, &Value::Object(map))?;
+        Ok(name)
+    }
+
+    /// Lists all saved account profiles for `provider`, active account first.
+    pub fn list_accounts(&self, provider: &str) -> Result<Vec<AccountSummary>> {
+        let map = self.read_raw()?;
+        let canonical = canonical_provider_key(provider);
+        let pa = load_provider_accounts(&map, canonical);
+        let mut out: Vec<AccountSummary> = pa
+            .profiles
+            .iter()
+            .map(|(name, entry)| to_summary(canonical, name, name == &pa.active, entry))
+            .collect();
+        out.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    /// Returns the currently active account summary for `provider`, if any.
+    pub fn active_account(&self, provider: &str) -> Option<AccountSummary> {
+        self.list_accounts(provider)
+            .ok()?
+            .into_iter()
+            .find(|a| a.active)
+    }
+
+    /// Switches the active account for `provider` to `name`, updating top-level credentials.
+    pub async fn switch_account(&self, provider: &str, name: &str) -> Result<AccountSummary> {
+        let target = name.trim();
+        if target.is_empty() {
+            bail!("Account name cannot be empty");
+        }
+        let _guard = self.lock.lock().await;
+        let _file = self.lock_file().await?;
+        let mut map = self.read_raw()?;
+        let canonical = canonical_provider_key(provider);
+        let mut pa = load_provider_accounts(&map, canonical);
+        let resolved = pa
+            .profiles
+            .keys()
+            .find(|k| k.as_str() == target)
+            .or_else(|| {
+                pa.profiles
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(target))
+            })
+            .cloned()
+            .ok_or_else(|| anyhow!("Account '{target}' not found for {canonical}"))?;
+        let entry = pa
+            .profiles
+            .get(&resolved)
+            .cloned()
+            .ok_or_else(|| anyhow!("Account '{resolved}' missing"))?;
+        pa.active = resolved.clone();
+        store_provider_accounts(&mut map, canonical, &pa)?;
+        map.insert(canonical.to_owned(), serde_json::to_value(&entry)?);
+        write_json_atomic_0600(&self.path, &Value::Object(map))?;
+        Ok(to_summary(canonical, &resolved, true, &entry))
+    }
+
+    /// Renames a saved account profile for `provider`.
+    pub async fn rename_account(
+        &self,
+        provider: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<AccountSummary> {
+        let old_trimmed = old_name.trim();
+        let new_trimmed = new_name.trim();
+        if old_trimmed.is_empty() || new_trimmed.is_empty() {
+            bail!("Account names cannot be empty");
+        }
+        let _guard = self.lock.lock().await;
+        let _file = self.lock_file().await?;
+        let mut map = self.read_raw()?;
+        let canonical = canonical_provider_key(provider);
+        let mut pa = load_provider_accounts(&map, canonical);
+        let resolved_old = pa
+            .profiles
+            .keys()
+            .find(|k| k.as_str() == old_trimmed)
+            .or_else(|| {
+                pa.profiles
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(old_trimmed))
+            })
+            .cloned()
+            .ok_or_else(|| anyhow!("Account '{old_trimmed}' not found for {canonical}"))?;
+        if resolved_old != new_trimmed && pa.profiles.contains_key(new_trimmed) {
+            bail!("Account '{new_trimmed}' already exists for {canonical}");
+        }
+        let entry = pa
+            .profiles
+            .remove(&resolved_old)
+            .ok_or_else(|| anyhow!("Account '{resolved_old}' missing"))?;
+        pa.profiles.insert(new_trimmed.to_owned(), entry.clone());
+        let is_active = pa.active == resolved_old;
+        if is_active {
+            pa.active = new_trimmed.to_owned();
+        }
+        store_provider_accounts(&mut map, canonical, &pa)?;
+        write_json_atomic_0600(&self.path, &Value::Object(map))?;
+        Ok(to_summary(canonical, new_trimmed, is_active, &entry))
+    }
+
+    /// Removes a saved account profile for `provider`. If it was active, switches to
+    /// another remaining profile (returning the new active summary, or `None` if empty).
+    pub async fn remove_account(
+        &self,
+        provider: &str,
+        name: &str,
+    ) -> Result<Option<AccountSummary>> {
+        let target = name.trim();
+        if target.is_empty() {
+            bail!("Account name cannot be empty");
+        }
+        let _guard = self.lock.lock().await;
+        let _file = self.lock_file().await?;
+        let mut map = self.read_raw()?;
+        let canonical = canonical_provider_key(provider);
+        let mut pa = load_provider_accounts(&map, canonical);
+        let resolved = pa
+            .profiles
+            .keys()
+            .find(|k| k.as_str() == target)
+            .or_else(|| {
+                pa.profiles
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case(target))
+            })
+            .cloned()
+            .ok_or_else(|| anyhow!("Account '{target}' not found for {canonical}"))?;
+        pa.profiles.remove(&resolved);
+        let next_active = if pa.active == resolved {
+            if let Some((next_name, next_entry)) = pa.profiles.iter().next() {
+                let next_name = next_name.clone();
+                let next_entry = next_entry.clone();
+                pa.active = next_name.clone();
+                map.insert(canonical.to_owned(), serde_json::to_value(&next_entry)?);
+                Some(to_summary(canonical, &next_name, true, &next_entry))
+            } else {
+                pa.active.clear();
+                map.remove(canonical);
+                if canonical == "openai-codex" {
+                    map.remove("openai");
+                }
+                None
+            }
+        } else {
+            pa.profiles
+                .get(&pa.active)
+                .map(|e| to_summary(canonical, &pa.active, true, e))
+        };
+        store_provider_accounts(&mut map, canonical, &pa)?;
+        write_json_atomic_0600(&self.path, &Value::Object(map))?;
+        Ok(next_active)
+    }
+
     /// Double-checked locked refresh helper: if another task already refreshed on disk,
     /// returns the fresh entry without invoking `refresh_fn`.
     pub async fn ensure_fresh_oauth<F, Fut>(
@@ -165,6 +601,18 @@ impl AuthStore {
         };
         let mut map = self.read_raw()?;
         map.insert(provider.to_string(), serde_json::to_value(&refreshed)?);
+        let canonical = canonical_provider_key(provider);
+        if map
+            .get(ACCOUNTS_KEY)
+            .and_then(|v| v.get(canonical))
+            .is_some()
+        {
+            let mut pa = load_provider_accounts(&map, canonical);
+            if !pa.active.is_empty() && pa.profiles.contains_key(&pa.active) {
+                pa.profiles.insert(pa.active.clone(), refreshed.clone());
+                store_provider_accounts(&mut map, canonical, &pa)?;
+            }
+        }
         write_json_atomic_0600(&self.path, &Value::Object(map))?;
         Ok(refreshed)
     }
@@ -395,5 +843,81 @@ mod tests {
                 & 0o777;
             assert_eq!(lock_mode, 0o600);
         }
+    }
+
+    #[tokio::test]
+    async fn multi_account_migrates_switches_syncs_refresh_and_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(dir.path().join("auth.json"));
+        let make_entry = |acc: &str, email: &str, tok: &str, exp: i64| {
+            let mut extra = Map::new();
+            extra.insert("accountId".into(), json!(acc));
+            extra.insert("email".into(), json!(email));
+            OAuthEntry {
+                auth_type: "oauth".into(),
+                access: tok.into(),
+                refresh: format!("ref-{tok}"),
+                expires: exp,
+                extra,
+            }
+        };
+        let future = now_epoch_ms() + 3_600_000;
+
+        // Seed legacy single-account entry first.
+        let first = make_entry("acct_1", "one@work.com", "tok1", future);
+        store.upsert_oauth("openai-codex", &first).await.unwrap();
+
+        // Saving a second account preserves the first via auto-migration.
+        let second = make_entry("acct_2", "two@home.com", "tok2", future);
+        let saved_name = store
+            .save_account("openai-codex", Some("personal"), &second)
+            .await
+            .unwrap();
+        assert_eq!(saved_name, "personal");
+
+        let list = store.list_accounts("openai-codex").unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "personal");
+        assert!(list[0].active);
+        assert_eq!(list[1].name, "one@work.com");
+        assert!(!list[1].active);
+        assert_eq!(store.get_oauth("openai-codex").unwrap().unwrap().access, "tok2");
+
+        // Refreshing the active account keeps its stored profile in sync.
+        let refreshed = store
+            .replace_oauth("openai-codex", "tok2", |mut old| async move {
+                old.access = "tok2-refreshed".into();
+                old.refresh = "ref-tok2-new".into();
+                Ok(old)
+            })
+            .await
+            .unwrap();
+        assert_eq!(refreshed.access, "tok2-refreshed");
+
+        // Switch to first account, then back to personal — refreshed token survives!
+        let switched = store
+            .switch_account("openai-codex", "one@work.com")
+            .await
+            .unwrap();
+        assert_eq!(switched.name, "one@work.com");
+        assert_eq!(store.get_oauth("openai-codex").unwrap().unwrap().access, "tok1");
+
+        store.switch_account("openai-codex", "personal").await.unwrap();
+        let back = store.get_oauth("openai-codex").unwrap().unwrap();
+        assert_eq!(back.access, "tok2-refreshed");
+        assert_eq!(back.refresh, "ref-tok2-new");
+
+        // Rename and remove.
+        store
+            .rename_account("openai-codex", "one@work.com", "work")
+            .await
+            .unwrap();
+        let next = store
+            .remove_account("openai-codex", "personal")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.name, "work");
+        assert_eq!(store.get_oauth("openai-codex").unwrap().unwrap().access, "tok1");
     }
 }
