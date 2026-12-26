@@ -1,10 +1,12 @@
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{Read as _, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 const MAX_EDIT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -26,7 +28,7 @@ pub struct FileViewTracker {
 impl FileViewTracker {
     pub fn record(&mut self, path: &Path, content: &[u8]) {
         self.views.insert(
-            normalize_key(path),
+            file_key(path),
             FileView {
                 hash: sha256_hex(content),
                 full: true,
@@ -48,7 +50,7 @@ impl FileViewTracker {
             return;
         }
         let hash = sha256_hex(content);
-        let key = normalize_key(path);
+        let key = file_key(path);
         let entry = self.views.entry(key).or_insert_with(|| FileView {
             hash: hash.clone(),
             full: total_lines == 0,
@@ -89,7 +91,7 @@ impl FileViewTracker {
 
     /// Why the current bytes are not what the model last saw, if they differ.
     pub fn mismatch(&self, path: &Path, current_bytes: &[u8]) -> Option<&'static str> {
-        match self.views.get(&normalize_key(path)) {
+        match self.views.get(&file_key(path)) {
             None => Some("had not been read in the current context"),
             Some(seen) if seen.hash != sha256_hex(current_bytes) => {
                 Some("had changed since you last saw it")
@@ -105,7 +107,7 @@ impl FileViewTracker {
     }
 
     pub(super) fn snapshot(&self, path: &Path) -> Option<FileView> {
-        self.views.get(&normalize_key(path)).cloned()
+        self.views.get(&file_key(path)).cloned()
     }
 
     pub fn clear(&mut self) {
@@ -113,8 +115,67 @@ impl FileViewTracker {
     }
 }
 
-fn normalize_key(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// Canonicalize the longest existing prefix, so a path uses the same key
+/// before creation and after removal, including through parent symlinks.
+pub(super) fn file_key(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        let prefix = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        if let Ok(mut key) = fs::canonicalize(prefix) {
+            let suffix = path.strip_prefix(ancestor).expect("ancestor is a prefix");
+            for component in suffix.components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        key.pop();
+                    }
+                    _ => key.push(component),
+                }
+            }
+            return key;
+        }
+    }
+    path.to_path_buf()
+}
+
+// Atomic rename prevents torn reads but does not make a check followed by
+// rename atomic. These process-wide locks coordinate independent runtimes
+// whose undo stacks are not shared. Shell/user/other process writes do not
+// participate. Fixed stripes avoid unbounded lock storage; collisions only
+// serialize unrelated files.
+const FILE_LOCK_STRIPES: usize = 256;
+static FILE_LOCKS: [Mutex<()>; FILE_LOCK_STRIPES] = [const { Mutex::new(()) }; FILE_LOCK_STRIPES];
+
+fn file_lock_index(path: &Path) -> usize {
+    let key = file_key(path);
+    let mut hasher = DefaultHasher::new();
+    #[cfg(not(windows))]
+    key.hash(&mut hasher);
+    #[cfg(windows)]
+    key.to_string_lossy().to_lowercase().hash(&mut hasher);
+    hasher.finish() as usize % FILE_LOCK_STRIPES
+}
+
+pub(super) fn lock_file(path: &Path) -> MutexGuard<'static, ()> {
+    FILE_LOCKS[file_lock_index(path)]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn lock_files<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Vec<MutexGuard<'static, ()>> {
+    let mut indices: Vec<_> = paths.into_iter().map(file_lock_index).collect();
+    // Acquiring in stripe order avoids ABBA deadlocks between undo batches.
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+        .into_iter()
+        .map(|i| FILE_LOCKS[i].lock().unwrap_or_else(|e| e.into_inner()))
+        .collect()
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
