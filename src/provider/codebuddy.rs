@@ -567,7 +567,7 @@ impl CodeBuddyProvider {
                     let server_url = self.cfg.server_url.clone();
                     let renewed = self
                         .auth_store
-                        .replace_oauth(PROVIDER_ID, &entry.access, move |old| async move {
+                        .replace_oauth(PROVIDER_ID, entry, move |old| async move {
                             refresh_codebuddy_token(&http, &server_url, old).await
                         })
                         .await;

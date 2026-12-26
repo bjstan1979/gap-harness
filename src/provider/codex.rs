@@ -250,13 +250,11 @@ impl CodexProvider {
         name: &str,
         mut entry: OAuthEntry,
     ) -> Result<Option<AccountQuota>> {
-        if entry.is_expiring(60_000) && !entry.refresh.is_empty() {
-            if let Ok(refreshed) = refresh_codex_token(&self.http, entry.clone()).await {
-                let _ = store
-                    .update_account_entry("openai-codex", name, &refreshed)
-                    .await;
-                entry = refreshed;
-            }
+        let rotate = |old| refresh_codex_token(&self.http, old);
+        if entry.is_expiring(now_epoch_ms()) && !entry.refresh.is_empty() {
+            entry = store
+                .refresh_profile("openai-codex", name, &entry, false, rotate)
+                .await?;
         }
         let account_id = extract_chatgpt_account_id(&entry.access)
             .or_else(|| {
@@ -279,10 +277,10 @@ impl CodexProvider {
             .send()
             .await?;
         if matches!(resp.status().as_u16(), 401 | 403) && !entry.refresh.is_empty() {
-            if let Ok(refreshed) = refresh_codex_token(&self.http, entry.clone()).await {
-                let _ = store
-                    .update_account_entry("openai-codex", name, &refreshed)
-                    .await;
+            if let Ok(refreshed) = store
+                .refresh_profile("openai-codex", name, &entry, true, rotate)
+                .await
+            {
                 let next_acc = extract_chatgpt_account_id(&refreshed.access).unwrap_or(account_id);
                 resp = self
                     .http
@@ -587,7 +585,7 @@ impl CodexProvider {
             let http = self.http.clone();
             match self
                 .auth_store
-                .replace_oauth(&cred_key, &cred.access, move |old| async move {
+                .replace_oauth(&cred_key, &cred, move |old| async move {
                     refresh_codex_token(&http, old).await
                 })
                 .await

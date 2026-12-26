@@ -413,28 +413,21 @@ impl AuthStore {
         Ok(pa.profiles.into_iter().collect())
     }
 
-    /// Updates a specific saved account profile's tokens without changing which
-    /// account is active (also syncing top-level credentials if it IS active).
-    pub async fn update_account_entry(
+    /// Quota requests and chat share the same cross-process rotation lock.
+    pub async fn refresh_profile<F, Fut>(
         &self,
         provider: &str,
         name: &str,
-        entry: &OAuthEntry,
-    ) -> Result<()> {
-        let _guard = self.lock.lock().await;
-        let _file = self.lock_file().await?;
-        let mut map = self.read_raw()?;
-        let canonical = canonical_provider_key(provider);
-        let mut pa = load_provider_accounts(&map, canonical);
-        if !pa.profiles.contains_key(name) {
-            return Ok(());
-        }
-        pa.profiles.insert(name.to_owned(), entry.clone());
-        store_provider_accounts(&mut map, canonical, &pa)?;
-        if pa.active == name {
-            map.insert(canonical.to_owned(), serde_json::to_value(entry)?);
-        }
-        write_json_atomic_0600(&self.path, &Value::Object(map))
+        expected: &OAuthEntry,
+        refused: bool,
+        refresh_fn: F,
+    ) -> Result<OAuthEntry>
+    where
+        F: FnOnce(OAuthEntry) -> Fut,
+        Fut: std::future::Future<Output = Result<OAuthEntry>>,
+    {
+        self.renew(provider, Some(name), expected, refused, refresh_fn)
+            .await
     }
 
     /// Returns the currently active account summary for `provider`, if any.
@@ -580,13 +573,13 @@ impl AuthStore {
         F: FnOnce(OAuthEntry) -> Fut,
         Fut: std::future::Future<Output = Result<OAuthEntry>>,
     {
-        let now = now_epoch_ms();
-        if let Some(entry) = self.get_oauth(provider)? {
-            if !entry.is_expiring(now) {
-                return Ok(entry);
-            }
+        let entry = self
+            .get_oauth(provider)?
+            .context("Missing OAuth credentials")?;
+        if !entry.is_expiring(now_epoch_ms()) {
+            return Ok(entry);
         }
-        self.renew(provider, None, refresh_fn).await
+        self.renew(provider, None, &entry, false, refresh_fn).await
     }
 
     /// Replace a token the server refused although it had not expired. If
@@ -594,20 +587,22 @@ impl AuthStore {
     pub async fn replace_oauth<F, Fut>(
         &self,
         provider: &str,
-        refused_access: &str,
+        expected: &OAuthEntry,
         refresh_fn: F,
     ) -> Result<OAuthEntry>
     where
         F: FnOnce(OAuthEntry) -> Fut,
         Fut: std::future::Future<Output = Result<OAuthEntry>>,
     {
-        self.renew(provider, Some(refused_access), refresh_fn).await
+        self.renew(provider, None, expected, true, refresh_fn).await
     }
 
     async fn renew<F, Fut>(
         &self,
         provider: &str,
-        refused_access: Option<&str>,
+        name: Option<&str>,
+        expected: &OAuthEntry,
+        refused: bool,
         refresh_fn: F,
     ) -> Result<OAuthEntry>
     where
@@ -617,33 +612,63 @@ impl AuthStore {
         let _guard = self.lock.lock().await;
         // Refresh tokens may be single use. Parallel agents must not spend the same one.
         let _file = self.lock_file().await?;
-        let current = self
-            .get_oauth(provider)?
-            .ok_or_else(|| anyhow!("No OAuth credentials found for '{provider}'"))?;
-        let usable = !current.is_expiring(now_epoch_ms());
-        if usable && refused_access.is_none_or(|refused| refused != current.access) {
+        let mut map = self.read_raw()?;
+        let canonical = canonical_provider_key(provider);
+        let mut pa = load_provider_accounts(&map, canonical);
+        let target = name.unwrap_or(&pa.active).to_owned();
+        let current = pa
+            .profiles
+            .get(&target)
+            .context("OAuth profile no longer exists")?
+            .clone();
+        // A rotation may change both tokens, but a switch must never reroute a retry.
+        if current.access != expected.access || current.refresh != expected.refresh {
+            // Legacy single-account files may have opaque tokens. Only an initial
+            // lookup (never a refused request or named quota query) may follow
+            // such a rotation without a stable identity.
+            let legacy_lookup = !refused
+                && name.is_none()
+                && expected.identity_key().is_none()
+                && map
+                    .get(ACCOUNTS_KEY)
+                    .and_then(|v| v.get(canonical))
+                    .is_none();
+            if !legacy_lookup
+                && (current.identity_key().is_none()
+                    || current.identity_key() != expected.identity_key())
+            {
+                bail!("OAuth account changed during request; retry explicitly");
+            }
+            if current.expires > now_epoch_ms() && current.access != expected.access {
+                return Ok(current);
+            }
+        }
+        if !refused && !current.is_expiring(now_epoch_ms()) {
             return Ok(current);
         }
-        let still_valid = refused_access.is_none() && current.expires > now_epoch_ms();
         let refreshed = match refresh_fn(current.clone()).await {
             Ok(entry) => entry,
-            // Refreshing starts minutes early; until then a failure costs nothing.
-            Err(_) if still_valid => return Ok(current),
+            Err(_) if !refused && current.expires > now_epoch_ms() => return Ok(current),
             Err(e) => return Err(e),
         };
-        let mut map = self.read_raw()?;
-        map.insert(provider.to_string(), serde_json::to_value(&refreshed)?);
-        let canonical = canonical_provider_key(provider);
+        if target == pa.active {
+            let key = if canonical == "openai-codex"
+                && !map.contains_key(canonical)
+                && map.contains_key("openai")
+            {
+                "openai"
+            } else {
+                canonical
+            };
+            map.insert(key.to_string(), serde_json::to_value(&refreshed)?);
+        }
         if map
             .get(ACCOUNTS_KEY)
             .and_then(|v| v.get(canonical))
             .is_some()
         {
-            let mut pa = load_provider_accounts(&map, canonical);
-            if !pa.active.is_empty() && pa.profiles.contains_key(&pa.active) {
-                pa.profiles.insert(pa.active.clone(), refreshed.clone());
-                store_provider_accounts(&mut map, canonical, &pa)?;
-            }
+            pa.profiles.insert(target, refreshed.clone());
+            store_provider_accounts(&mut map, canonical, &pa)?;
         }
         write_json_atomic_0600(&self.path, &Value::Object(map))?;
         Ok(refreshed)
@@ -729,6 +754,115 @@ fn write_json_atomic_0600(target: &Path, value: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn fake_account(id: &str) -> OAuthEntry {
+        serde_json::from_value(json!({"type":"oauth", "accountId":id,"access":id,"refresh":format!("ref-{id}"),"expires":now_epoch_ms()+3600000})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn quota_and_chat_spend_rotating_token_once_across_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(dir.path().join("auth.json"));
+        let peer = AuthStore::new(dir.path().join("auth.json"));
+        let mut old = fake_account("one");
+        old.expires = now_epoch_ms() - 1;
+        store
+            .save_account("openai-codex", Some("work"), &old)
+            .await
+            .unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let rotate = |mut e: OAuthEntry| async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            e.access = "fresh".into();
+            e.refresh = "rotated".into();
+            e.expires = now_epoch_ms() + 3600000;
+            Ok(e)
+        };
+        let (a, b) = tokio::join!(
+            store.refresh_profile("openai-codex", "work", &old, false, rotate),
+            peer.replace_oauth("openai-codex", &old, rotate)
+        );
+        assert_eq!(a.unwrap().access, "fresh");
+        assert_eq!(b.unwrap().refresh, "rotated");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        store
+            .save_account("openai-codex", Some("home"), &fake_account("two"))
+            .await
+            .unwrap();
+        let current = store
+            .list_account_entries("openai-codex")
+            .unwrap()
+            .into_iter()
+            .find(|(name, _)| name == "work")
+            .unwrap()
+            .1;
+        peer.refresh_profile("openai-codex", "work", &current, true, |mut e| async move {
+            e.access = "inactive".into();
+            Ok(e)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            store.get_oauth("openai-codex").unwrap().unwrap().access,
+            "two"
+        );
+        store.switch_account("openai-codex", "work").await.unwrap();
+        assert_eq!(
+            store.get_oauth("openai-codex").unwrap().unwrap().access,
+            "inactive"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_quota_refresh_must_not_overwrite_reused_profile_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(dir.path().join("auth.json"));
+        let old = fake_account("old");
+        store
+            .save_account("openai-codex", Some("work"), &old)
+            .await
+            .unwrap();
+        store
+            .save_account("openai-codex", Some("work"), &fake_account("new"))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .refresh_profile("openai-codex", "work", &old, true, |_| async {
+                    panic!("wrong profile")
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store.get_oauth("openai-codex").unwrap().unwrap().access,
+            "new"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_request_cannot_retry_as_a_different_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(dir.path().join("auth.json"));
+        let old = fake_account("old");
+        store
+            .save_account("openai-codex", Some("work"), &old)
+            .await
+            .unwrap();
+        store
+            .save_account("openai-codex", Some("home"), &fake_account("new"))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .replace_oauth("openai-codex", &old, |_| async {
+                    panic!("must not spend other token")
+                })
+                .await
+                .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn lock_open_failure_prevents_refresh_and_writes() {
@@ -832,13 +966,23 @@ mod tests {
             access: "new".into(),
             refresh: "r".into(),
             expires: now_epoch_ms() + 10 * REFRESH_SKEW_MS,
-            extra: Map::new(),
+            extra: fake_account("same").extra,
         };
         store.upsert_oauth("p", &entry).await.unwrap();
         let unexpected = |_| async { Err(anyhow!("must not refresh")) };
-        let got = store.replace_oauth("p", "old", unexpected).await.unwrap();
+        let got = store
+            .replace_oauth(
+                "p",
+                &OAuthEntry {
+                    access: "old".into(),
+                    ..entry.clone()
+                },
+                unexpected,
+            )
+            .await
+            .unwrap();
         assert_eq!(got.access, "new");
-        assert!(store.replace_oauth("p", "new", unexpected).await.is_err());
+        assert!(store.replace_oauth("p", &entry, unexpected).await.is_err());
     }
 
     #[tokio::test]
@@ -920,7 +1064,7 @@ mod tests {
 
         // Refreshing the active account keeps its stored profile in sync.
         let refreshed = store
-            .replace_oauth("openai-codex", "tok2", |mut old| async move {
+            .replace_oauth("openai-codex", &second, |mut old| async move {
                 old.access = "tok2-refreshed".into();
                 old.refresh = "ref-tok2-new".into();
                 Ok(old)
