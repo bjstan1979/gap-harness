@@ -929,7 +929,10 @@ mod tests {
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
             let row = top_row(&terminal);
             assert!(row.contains(expected), "expected {expected} in {row:?}");
-            assert!(!row.contains("/ commands"), "unexpected fallback in {row:?}");
+            assert!(
+                !row.contains("/ commands"),
+                "unexpected fallback in {row:?}"
+            );
         }
     }
 

@@ -227,7 +227,14 @@ fn unique_profile_name(existing: &BTreeMap<String, OAuthEntry>, entry: &OAuthEnt
         }
     }
     if let Some(acc) = entry.account_id() {
-        let suffix: String = acc.chars().rev().take(6).collect::<String>().chars().rev().collect();
+        let suffix: String = acc
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
         let with_id = format!("{base}#{suffix}");
         if !existing.contains_key(&with_id) {
             return with_id;
@@ -453,11 +460,7 @@ impl AuthStore {
             .profiles
             .keys()
             .find(|k| k.as_str() == target)
-            .or_else(|| {
-                pa.profiles
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(target))
-            })
+            .or_else(|| pa.profiles.keys().find(|k| k.eq_ignore_ascii_case(target)))
             .cloned()
             .ok_or_else(|| anyhow!("Account '{target}' not found for {canonical}"))?;
         let entry = pa
@@ -537,11 +540,7 @@ impl AuthStore {
             .profiles
             .keys()
             .find(|k| k.as_str() == target)
-            .or_else(|| {
-                pa.profiles
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case(target))
-            })
+            .or_else(|| pa.profiles.keys().find(|k| k.eq_ignore_ascii_case(target)))
             .cloned()
             .ok_or_else(|| anyhow!("Account '{target}' not found for {canonical}"))?;
         pa.profiles.remove(&resolved);
@@ -914,7 +913,10 @@ mod tests {
         assert!(list[0].active);
         assert_eq!(list[1].name, "one@work.com");
         assert!(!list[1].active);
-        assert_eq!(store.get_oauth("openai-codex").unwrap().unwrap().access, "tok2");
+        assert_eq!(
+            store.get_oauth("openai-codex").unwrap().unwrap().access,
+            "tok2"
+        );
 
         // Refreshing the active account keeps its stored profile in sync.
         let refreshed = store
@@ -933,9 +935,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(switched.name, "one@work.com");
-        assert_eq!(store.get_oauth("openai-codex").unwrap().unwrap().access, "tok1");
+        assert_eq!(
+            store.get_oauth("openai-codex").unwrap().unwrap().access,
+            "tok1"
+        );
 
-        store.switch_account("openai-codex", "personal").await.unwrap();
+        store
+            .switch_account("openai-codex", "personal")
+            .await
+            .unwrap();
         let back = store.get_oauth("openai-codex").unwrap().unwrap();
         assert_eq!(back.access, "tok2-refreshed");
         assert_eq!(back.refresh, "ref-tok2-new");
@@ -951,6 +959,9 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(next.name, "work");
-        assert_eq!(store.get_oauth("openai-codex").unwrap().unwrap().access, "tok1");
+        assert_eq!(
+            store.get_oauth("openai-codex").unwrap().unwrap().access,
+            "tok1"
+        );
     }
 }

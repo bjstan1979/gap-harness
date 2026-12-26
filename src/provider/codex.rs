@@ -95,11 +95,11 @@ pub fn format_quota_window_label(seconds: u64) -> String {
     if seconds == 0 {
         return "win".into();
     }
-    if seconds % 86_400 == 0 {
+    if seconds.is_multiple_of(86_400) {
         format!("{}d", seconds / 86_400)
-    } else if seconds % 3_600 == 0 {
+    } else if seconds.is_multiple_of(3_600) {
         format!("{}h", seconds / 3_600)
-    } else if seconds % 60 == 0 {
+    } else if seconds.is_multiple_of(60) {
         format!("{}m", seconds / 60)
     } else {
         format!("{seconds}s")
@@ -218,7 +218,11 @@ impl CodexProvider {
             let p = provider.clone();
             let store = auth_store.clone();
             async move {
-                let quota = p.fetch_account_quota(&store, &name, entry).await.ok().flatten();
+                let quota = p
+                    .fetch_account_quota(&store, &name, entry)
+                    .await
+                    .ok()
+                    .flatten();
                 (name, quota)
             }
         });
@@ -248,7 +252,9 @@ impl CodexProvider {
     ) -> Result<Option<AccountQuota>> {
         if entry.is_expiring(60_000) && !entry.refresh.is_empty() {
             if let Ok(refreshed) = refresh_codex_token(&self.http, entry.clone()).await {
-                let _ = store.update_account_entry("openai-codex", name, &refreshed).await;
+                let _ = store
+                    .update_account_entry("openai-codex", name, &refreshed)
+                    .await;
                 entry = refreshed;
             }
         }
@@ -274,7 +280,9 @@ impl CodexProvider {
             .await?;
         if matches!(resp.status().as_u16(), 401 | 403) && !entry.refresh.is_empty() {
             if let Ok(refreshed) = refresh_codex_token(&self.http, entry.clone()).await {
-                let _ = store.update_account_entry("openai-codex", name, &refreshed).await;
+                let _ = store
+                    .update_account_entry("openai-codex", name, &refreshed)
+                    .await;
                 let next_acc = extract_chatgpt_account_id(&refreshed.access).unwrap_or(account_id);
                 resp = self
                     .http
@@ -346,10 +354,7 @@ impl CodexProvider {
                 .get("visibility")
                 .and_then(Value::as_str)
                 .is_some_and(|v| v.eq_ignore_ascii_case("hide"))
-                || item
-                    .get("supported_in_api")
-                    .and_then(Value::as_bool)
-                    == Some(false)
+                || item.get("supported_in_api").and_then(Value::as_bool) == Some(false)
             {
                 continue;
             }

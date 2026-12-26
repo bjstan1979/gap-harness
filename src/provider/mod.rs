@@ -344,7 +344,9 @@ where
                     notify(format!("Open in browser to login CodeBuddy:\n{url}"))
                 })
                 .await?;
-            Ok(format!("CodeBuddy account '{name}' saved & activated ({dest})"))
+            Ok(format!(
+                "CodeBuddy account '{name}' saved & activated ({dest})"
+            ))
         }
         "codex" => {
             let p = CodexProvider::new(auth_store)?;

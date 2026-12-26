@@ -191,13 +191,20 @@ fn is_readonly_shell_stage(stage: &str) -> bool {
         | "tail" | "wc" | "stat" | "file" | "tree" | "du" | "df" | "realpath" | "readlink"
         | "basename" | "dirname" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "fd" | "cut"
         | "tr" | "uniq" | "nl" => true,
-        "sort" => !rest
-            .iter()
-            .any(|t| *t == "-o" || t.starts_with("-o") || *t == "--output" || t.starts_with("--output=")),
+        "sort" => !rest.iter().any(|t| {
+            *t == "-o" || t.starts_with("-o") || *t == "--output" || t.starts_with("--output=")
+        }),
         "find" => !rest.iter().any(|t| {
             matches!(
                 *t,
-                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls"
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprintf"
+                    | "-fls"
             )
         }),
         "git" => is_readonly_git(rest),

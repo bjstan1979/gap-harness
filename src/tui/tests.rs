@@ -1242,7 +1242,10 @@ fn subagent_model_picker_cycles_roles_and_supports_save_and_clear() {
         Some(KeyAction::ClearSubagentModel(ModelPickerTarget::Fast))
     ));
     // BackTab returns to Worker.
-    handle_key(&mut app, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+    );
     assert!(matches!(
         app.overlay,
         Some(Overlay::ModelPicker {
@@ -1294,7 +1297,10 @@ fn account_picker_filters_selects_and_removes() {
     ));
     // Filter by plan type "team" narrows to "work", Ctrl+X returns RemoveAccount("work").
     for ch in "team".chars() {
-        handle_key(&mut app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
     }
     assert!(matches!(
         handle_key(

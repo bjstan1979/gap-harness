@@ -532,15 +532,9 @@ pub(crate) fn path_to_file_uri(path: &Path) -> String {
     }
     for b in raw.bytes() {
         match b {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'/'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'~'
-            | b':' => encoded.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                encoded.push(b as char)
+            }
             _ => encoded.push_str(&format!("%{b:02X}")),
         }
     }
@@ -752,7 +746,10 @@ while True:
         hub.commit_ingress_frame();
 
         // 2. Identical error on next turn -> deduplicated across turns (silent).
-        assert!(hub.build_ingress_frame(None, RuntimeStatus::Empty).is_none());
+        assert!(
+            hub.build_ingress_frame(None, RuntimeStatus::Empty)
+                .is_none()
+        );
 
         // 3. Stale version diagnostic + clean current version -> stale dropped, clean silent.
         std::fs::write(&lib_rs, "// STALE_TEST\npub fn ok() -> i32 { 1 }\n").unwrap();
@@ -762,7 +759,10 @@ while True:
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(hub.build_ingress_frame(None, RuntimeStatus::Empty).is_none());
+        assert!(
+            hub.build_ingress_frame(None, RuntimeStatus::Empty)
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -810,10 +810,17 @@ while True:
         hub.commit_ingress_frame();
 
         // 2. Identical state on next turn -> deduplicated, silent.
-        assert!(hub.build_ingress_frame(None, RuntimeStatus::Empty).is_none());
+        assert!(
+            hub.build_ingress_frame(None, RuntimeStatus::Empty)
+                .is_none()
+        );
 
         // 3. Fix the code -> didChange + didSave -> clean diagnostics -> completely silent.
-        std::fs::write(&lib_rs, "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n").unwrap();
+        std::fs::write(
+            &lib_rs,
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        )
+        .unwrap();
         let g2 = hub.clear_verify_alert("src/lib.rs");
         client
             .notify_file_changed(&lib_rs, "src/lib.rs".into(), g2, &hub)

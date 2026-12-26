@@ -297,8 +297,7 @@ fn overlay_key(app: &mut AppState, key: KeyEvent) -> Option<KeyAction> {
             selected,
             filter,
         } => {
-            let remove =
-                key.code == KeyCode::Char('x') && key.modifiers == KeyModifiers::CONTROL;
+            let remove = key.code == KeyCode::Char('x') && key.modifiers == KeyModifiers::CONTROL;
             match key.code {
                 KeyCode::Esc => app.overlay = None,
                 KeyCode::Enter => {
@@ -311,7 +310,9 @@ fn overlay_key(app: &mut AppState, key: KeyEvent) -> Option<KeyAction> {
                         return Some(KeyAction::RemoveAccount(acc.name.clone()));
                     }
                 }
-                _ => picker_key(key, selected, filter, |q| filter_accounts(accounts, q).len()),
+                _ => picker_key(key, selected, filter, |q| {
+                    filter_accounts(accounts, q).len()
+                }),
             }
             None
         }

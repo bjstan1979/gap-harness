@@ -170,7 +170,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
             let inner = picker_frame(frame, popup, title, &t);
 
             let search_area = if target.is_subagent() && inner.height > 4 {
-                let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(inner);
+                let rows =
+                    Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(inner);
                 let tabs = [
                     (
                         ModelPickerTarget::Subagent,
@@ -444,8 +445,11 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
                                     .bg(row_bg),
                             ))
                         };
-                        ListItem::new(vec![Line::from(Span::styled(header, header_style)), quota_line])
-                            .style(Style::default().bg(row_bg))
+                        ListItem::new(vec![
+                            Line::from(Span::styled(header, header_style)),
+                            quota_line,
+                        ])
+                        .style(Style::default().bg(row_bg))
                     })
                     .collect()
             };

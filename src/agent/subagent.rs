@@ -2112,7 +2112,10 @@ mod tests {
         );
         // Explicit spec.model overrides all runtime defaults.
         assert_eq!(
-            pick_model(&make_spec(SubagentMode::Worker, Some("explicit-m")), &parent),
+            pick_model(
+                &make_spec(SubagentMode::Worker, Some("explicit-m")),
+                &parent
+            ),
             "explicit-m"
         );
         // Clearing all overrides falls back to parent_model.

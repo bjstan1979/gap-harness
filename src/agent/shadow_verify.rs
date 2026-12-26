@@ -49,11 +49,7 @@ pub fn spawn_for_paths(paths: Vec<PathBuf>, cwd: PathBuf, channels: ChannelHub) 
         }
     }
     if !rust_targets.is_empty() {
-        crate::agent::lsp_verify::spawn_for_rust_paths(
-            rust_targets,
-            cwd.clone(),
-            channels.clone(),
-        );
+        crate::agent::lsp_verify::spawn_for_rust_paths(rust_targets, cwd.clone(), channels.clone());
     }
     if targets.is_empty() {
         return;

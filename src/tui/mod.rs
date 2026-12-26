@@ -903,9 +903,7 @@ impl Frontend {
                     model.id
                 ));
             }
-            ModelPickerTarget::Subagent
-            | ModelPickerTarget::Worker
-            | ModelPickerTarget::Fast => {
+            ModelPickerTarget::Subagent | ModelPickerTarget::Worker | ModelPickerTarget::Fast => {
                 let role = target.subagent_role().expect("subagent target has role");
                 if persist {
                     match crate::model_default::SubagentModelDefaults::set(
@@ -1034,9 +1032,7 @@ impl Frontend {
                 }
                 self.app.active_account = next_active.as_ref().map(|a| a.name.clone());
                 if let Some(Overlay::AccountPicker {
-                    accounts,
-                    selected,
-                    ..
+                    accounts, selected, ..
                 }) = &mut self.app.overlay
                 {
                     *accounts = self.auth_store.list_accounts(key).unwrap_or_default();
@@ -1263,9 +1259,8 @@ impl Frontend {
                 if let Some(Overlay::AccountPicker { accounts, .. }) = &mut self.app.overlay {
                     for acc in accounts.iter_mut() {
                         if acc.plan_type.is_none()
-                            && let Some(plan) = quotas
-                                .get(&acc.name)
-                                .and_then(|q| q.plan_type.as_deref())
+                            && let Some(plan) =
+                                quotas.get(&acc.name).and_then(|q| q.plan_type.as_deref())
                         {
                             acc.plan_type = Some(plan.to_owned());
                         }

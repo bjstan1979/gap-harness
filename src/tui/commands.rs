@@ -313,7 +313,8 @@ impl Frontend {
             ));
         } else if matches!(arg, "clear" | "reset" | "default" | "off") {
             self.configure(|rt| rt.worker_model = None).await;
-            self.app.push_system("Cleared custom worker subagent model.");
+            self.app
+                .push_system("Cleared custom worker subagent model.");
         } else {
             let next = arg.to_string();
             let shown = next.clone();
@@ -878,9 +879,11 @@ impl Frontend {
                         {
                             meta.push(email.to_owned());
                         }
-                        if let Some(plan) = acc.plan_type.as_deref().or_else(|| {
-                            quotas.get(&acc.name).and_then(|q| q.plan_type.as_deref())
-                        }) {
+                        if let Some(plan) = acc
+                            .plan_type
+                            .as_deref()
+                            .or_else(|| quotas.get(&acc.name).and_then(|q| q.plan_type.as_deref()))
+                        {
                             meta.push(plan.to_owned());
                         }
                         let quota_suffix = quotas
@@ -918,11 +921,17 @@ impl Frontend {
                     self.app.push_system("Usage: /account rename <old> <new>");
                     return;
                 };
-                match self.auth_store.rename_account(key, old_name, new_name).await {
+                match self
+                    .auth_store
+                    .rename_account(key, old_name, new_name)
+                    .await
+                {
                     Ok(acc) => {
                         self.refresh_active_account();
-                        self.app
-                            .push_system(format!("Renamed account '{old_name}' to '{}'.", acc.name));
+                        self.app.push_system(format!(
+                            "Renamed account '{old_name}' to '{}'.",
+                            acc.name
+                        ));
                     }
                     Err(e) => self.app.push_system(format!("{e:#}")),
                 }

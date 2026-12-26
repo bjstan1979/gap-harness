@@ -524,9 +524,7 @@ impl ProviderSubagentModels {
     }
 
     pub fn set_role(&mut self, role: SubagentRole, value: Option<String>) {
-        let cleaned = value
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let cleaned = value.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         match role {
             SubagentRole::Subagent => self.subagent = cleaned,
             SubagentRole::Worker => self.worker = cleaned,
@@ -848,8 +846,7 @@ mod tests {
             Some("sudocode/gpt-6.2-mini")
         );
 
-        let after_all =
-            SubagentModelDefaults::clear_all_at(&path, ProviderKind::Custom).unwrap();
+        let after_all = SubagentModelDefaults::clear_all_at(&path, ProviderKind::Custom).unwrap();
         assert!(after_all.is_empty());
         assert_eq!(
             SubagentModelDefaults::load_for_from(&path, ProviderKind::Codex)
