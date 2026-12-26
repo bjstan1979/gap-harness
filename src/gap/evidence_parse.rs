@@ -46,21 +46,25 @@ fn trailing_redirection_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?:\s+[12]?>&[12]|\s+(?:[12]?>>?|&>>?)\s*(?:"[^"$`\\;&|<>]*"|'[^']*'|[A-Za-z0-9_./:@%+=,-]+))$"#,
+            r#"(?:[ \t]+[12]?>&[12]|[ \t]+(?:[12]?>>?|&>>?)[ \t]*(?:"[^"$`\\;&|<>\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9_./:@%+=,-]+))$"#,
         )
         .unwrap()
     })
 }
 
 /// Strip benign trailing output redirections (`> out.log`, `>> out.log`, `2>&1`, `&> out.log`)
-/// without ever stripping pipes (`|`), command chains (`&&`, `||`, `;`), or input redirection (`<`).
+/// without stripping pipes, command separators (including newlines), or input redirection.
 pub(super) fn strip_benign_redirections(mut cmd: &str) -> &str {
     loop {
         cmd = cmd.trim();
         let Some(m) = trailing_redirection_re().find(cmd) else {
             return cmd;
         };
-        cmd = &cmd[..m.start()];
+        let before = &cmd[..m.start()];
+        if before.ends_with(['\n', '\r']) {
+            return cmd;
+        }
+        cmd = before;
     }
 }
 
@@ -294,7 +298,15 @@ fn ansi_re() -> &'static Regex {
 fn fail_summary_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?im)^(?:ℹ\s+fail\s+[1-9]\d*|(?:Tests?:\s*)?[1-9]\d* failed\b|# fail [1-9]\d*|FAILED \(failures=|Command exited with code [1-9]|=+ [1-9]\d* failed|FAIL\s+\S)").unwrap()
+        Regex::new(concat!(
+            r"(?im)^[ \t]*(?:",
+            r"ℹ\s+fail\s+[1-9]\d*|# fail [1-9]\d*",
+            r"|(?:Tests?(?: Suites)?:[ \t]*|=+[ \t]+)?(?:\d+ (?:passed|skipped|deselected),[ \t]*)*[1-9]\d* failed\b",
+            r"|FAILED \((?:failures|errors)=[1-9]",
+            r"|test result: FAILED\.",
+            r"|Command exited with code [1-9]|FAIL\s+\S)",
+        ))
+        .unwrap()
     })
 }
 
@@ -397,7 +409,18 @@ pub fn infer_test_outcome(is_error: bool, content: &str, cmd: &str) -> Outcome {
         .map(|step| unwrap_check(step).1)
         .filter(|core| is_direct_check(core))
         .collect();
-    if checks.is_empty() || checks.iter().any(|step| non_exec_flags_re().is_match(step)) {
+    if checks.is_empty()
+        || checks.iter().any(|step| {
+            non_exec_flags_re().is_match(step)
+                || (step.starts_with("make ")
+                    && step.split_whitespace().any(|arg| {
+                        arg == "--ignore-errors"
+                            || arg.strip_prefix('-').is_some_and(|flags| {
+                                !flags.starts_with('-') && flags.contains(['i', 'n', 'q', 't'])
+                            })
+                    }))
+        })
+    {
         return Outcome::Unknown;
     }
     if is_error {

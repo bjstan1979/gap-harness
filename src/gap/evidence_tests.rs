@@ -24,6 +24,48 @@ fn rejects_compound_and_dry_run_checks() {
 }
 
 #[test]
+fn a_redirection_only_command_on_the_next_line_can_mask_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let mut tracker = EvidenceTracker::default();
+    for (index, cmd) in [
+        "python3 -B test_fails.py\n> check.log",
+        "python3 -B test_fails.py\n> check.log && echo done",
+        "python3 -B test_fails.py\r\n\t> check.log",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Bash exits 0 after opening the log even if the preceding check failed.
+        assert!(has_compound_shell_ops(cmd), "{cmd:?}");
+        assert_eq!(infer_test_outcome(false, "", cmd), Outcome::Unknown);
+        check(&mut tracker, cwd, json!({"command": cmd}), false);
+        let snap = tracker.snapshot(cwd, Some(GitSnapshot::default()), None);
+        assert_eq!(snap.checks.len(), index + 1);
+        assert_eq!(snap.checks[0].passed, None, "{cmd:?}");
+        assert_eq!(snap.last_passed_test_seq, 0);
+    }
+}
+
+#[test]
+fn negative_runner_summaries_do_not_turn_into_passes_on_exit_zero() {
+    for (cmd, output) in [
+        (
+            "python3 -B test_fails.py",
+            "Ran 1 test\n\nFAILED (errors=1)",
+        ),
+        ("cargo test", "test result: FAILED. 0 passed; 1 failed"),
+        ("jest", "\x1b[31m  Tests: 1 failed, 2 passed\x1b[0m"),
+    ] {
+        assert_eq!(infer_test_outcome(false, output, cmd), Outcome::Unknown);
+    }
+    assert_eq!(
+        infer_test_outcome(false, "test result: ok. 1 passed; 0 failed", "cargo test"),
+        Outcome::Passed
+    );
+}
+
+#[test]
 fn recognizes_wrapped_checks_without_trusting_masked_exit_codes() {
     for cmd in [
         "cd sub && cargo test 2>&1",
