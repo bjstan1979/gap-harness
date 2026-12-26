@@ -157,6 +157,7 @@ pub struct SessionStore {
     pub path: PathBuf,
     pub entries: Vec<SessionEntry>,
     // Keep a separate lock across renames, including the file restoration phase of rollback.
+    // Do not unlink the sidecar or share its handle with spawned commands.
     writer: Option<fs::File>,
     pub(super) turn_id: uuid::Uuid,
     opened_digest: [u8; 32],
@@ -1120,6 +1121,74 @@ mod tests {
             .find(|p| p.to_string_lossy().contains(".torn-"))
             .unwrap();
         assert_eq!(fs::read_to_string(saved)?, &log[prefix.len()..boundary]);
+        Ok(())
+    }
+
+    #[test]
+    fn killed_session_writer_releases_lock_with_live_descendant() -> Result<()> {
+        use crate::agent::edit::lock_test::{self, TestChild, command, mark, until_mark};
+
+        const TEST: &str = concat!(
+            module_path!(),
+            "::killed_session_writer_releases_lock_with_live_descendant"
+        );
+        if let Some(role) = lock_test::role() {
+            let cwd = std::env::current_dir()?;
+            let path = cwd.join("crash.jsonl");
+            match role.as_str() {
+                "descendant" => return lock_test::descendant(&cwd),
+                "holder" => {
+                    let mut writer = SessionStore::open_at(path)?;
+                    assert_eq!(writer.append(checkpoint())?.id, "e_1");
+                    let _descendant = TestChild::spawn(&mut command(&cwd, TEST, "descendant")?)?;
+                    mark(&cwd, "holder-ready")?;
+                    until_mark(&cwd, "holder-stop")?;
+                    drop(writer);
+                }
+                "contender" => {
+                    let mut store = SessionStore::open_at(path)?;
+                    assert_eq!(store.entries.len(), 1);
+                    let error = store.append(checkpoint()).unwrap_err();
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<fs::TryLockError>(),
+                            Some(fs::TryLockError::WouldBlock)
+                        ),
+                        "{error:#}"
+                    );
+                }
+                "recovery" => {
+                    let mut store = SessionStore::open_at(path)?;
+                    assert_eq!(store.entries.len(), 1);
+                    assert_eq!(store.append(checkpoint())?.id, "e_2");
+                }
+                _ => anyhow::bail!("unknown crash-lock role: {role}"),
+            }
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let cwd = dir.path();
+        let mut holder = TestChild::spawn(&mut command(cwd, TEST, "holder")?)?;
+        until_mark(cwd, "holder-ready")?;
+        until_mark(cwd, "descendant-ready")?;
+        assert!(
+            TestChild::spawn(&mut command(cwd, TEST, "contender")?)?
+                .wait()?
+                .success()
+        );
+        let path = cwd.join("crash.jsonl");
+        let original = fs::read(&path)?;
+        holder.kill_holder()?;
+        assert!(
+            TestChild::spawn(&mut command(cwd, TEST, "recovery")?)?
+                .wait()?
+                .success()
+        );
+        assert_eq!(SessionStore::open_at(path.clone())?.entries.len(), 2);
+        assert!(fs::read(path)?.starts_with(&original));
+        mark(cwd, "descendant-stop")?;
+        until_mark(cwd, "descendant-done")?;
         Ok(())
     }
 

@@ -1039,6 +1039,105 @@ mod tests {
     }
 
     #[test]
+    fn killed_workspace_writer_unblocks_tools_with_live_descendant() -> anyhow::Result<()> {
+        use crate::agent::edit::lock_test::{self, TestChild, command, mark, until_mark};
+
+        const TEST: &str = concat!(
+            module_path!(),
+            "::killed_workspace_writer_unblocks_tools_with_live_descendant"
+        );
+        if let Some(role) = lock_test::role() {
+            let cwd = std::env::current_dir()?;
+            let path = cwd.join("shared.txt");
+            let views = Default::default();
+            let undo = Default::default();
+            match role.as_str() {
+                "descendant" => return lock_test::descendant(&cwd),
+                "holder" => {
+                    let guard = lock_file(&path)?;
+                    let _descendant = TestChild::spawn(&mut command(&cwd, TEST, "descendant")?)?;
+                    mark(&cwd, "holder-ready")?;
+                    until_mark(&cwd, "holder-stop")?;
+                    drop(guard);
+                }
+                "write" | "edit" | "undo" => {
+                    if role == "undo" {
+                        exec_write(
+                            &json!({"path":"other.txt", "content":"also saved\n"}),
+                            &cwd,
+                            &views,
+                            &undo,
+                        )?;
+                        exec_write(
+                            &json!({"path":"shared.txt", "content":"saved\n"}),
+                            &cwd,
+                            &views,
+                            &undo,
+                        )?;
+                    }
+                    mark(&cwd, "waiter-ready")?;
+                    until_mark(&cwd, "waiter-go")?;
+                    mark(&cwd, "waiter-attempt")?;
+                    match role.as_str() {
+                        "write" => exec_write(
+                            &json!({"path":"shared.txt", "content":"written\n"}),
+                            &cwd,
+                            &views,
+                            &undo,
+                        )?,
+                        "edit" => exec_edit(
+                            &json!({"path":"shared.txt", "edits":[{"oldText":"original", "newText":"edited"}]}),
+                            &cwd,
+                            &views,
+                            &undo,
+                        )?,
+                        "undo" => {
+                            exec_undo(&json!({"steps":2}), &cwd, &views, &undo, &mut Vec::new())?
+                        }
+                        _ => unreachable!(),
+                    };
+                    mark(&cwd, "waiter-done")?;
+                }
+                _ => anyhow::bail!("unknown crash-lock role: {role}"),
+            }
+            return Ok(());
+        }
+
+        for (tool, blocked, final_text) in [
+            ("write", "original\n", "written\n"),
+            ("edit", "original\n", "edited\n"),
+            ("undo", "saved\n", "original\n"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let cwd = dir.path();
+            let path = cwd.join("shared.txt");
+            fs::write(&path, "original\n")?;
+            let mut waiter = TestChild::spawn(&mut command(cwd, TEST, tool)?)?;
+            until_mark(cwd, "waiter-ready")?;
+            let mut holder = TestChild::spawn(&mut command(cwd, TEST, "holder")?)?;
+            until_mark(cwd, "holder-ready")?;
+            until_mark(cwd, "descendant-ready")?;
+            mark(cwd, "waiter-go")?;
+            until_mark(cwd, "waiter-attempt")?;
+            waiter.remains_running()?;
+            assert!(!cwd.join("waiter-done").try_exists()?, "{tool}");
+            assert_eq!(fs::read_to_string(&path)?, blocked, "{tool}");
+            let other = cwd.join("other.txt");
+            if tool == "undo" {
+                assert_eq!(fs::read_to_string(&other)?, "also saved\n");
+            }
+            holder.kill_holder()?;
+            assert!(waiter.wait()?.success(), "{tool}");
+            assert!(cwd.join("waiter-done").try_exists()?, "{tool}");
+            assert_eq!(fs::read_to_string(&path)?, final_text, "{tool}");
+            assert!(!other.try_exists()?);
+            mark(cwd, "descendant-stop")?;
+            until_mark(cwd, "descendant-done")?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn parallel_cli_edits_preserve_every_committed_line() -> anyhow::Result<()> {
         const CHILD: &str = "GAP_TEST_EDIT_PROCESS_INDEX";
         if let Ok(i) = std::env::var(CHILD) {

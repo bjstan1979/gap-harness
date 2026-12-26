@@ -144,6 +144,8 @@ pub(super) fn file_key(path: &Path) -> PathBuf {
 // rename atomic. Runtimes share local stripes; cooperating writers with the
 // same harness home also lock stable sidecars, not the replaced file inode.
 // Never unlink a sidecar: other processes may already have it open.
+// Keep the std file handle private and non-inheritable across exec, so process
+// termination releases the OS lock even if a launched command stays alive.
 static FILE_LOCKS: [Mutex<()>; 256] = [const { Mutex::new(()) }; 256];
 
 fn file_lock_index(path: &Path) -> usize {
@@ -198,6 +200,118 @@ pub(super) fn lock_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Resul
     indices.sort_unstable();
     indices.dedup();
     indices.into_iter().map(lock_stripe).collect()
+}
+
+#[cfg(test)]
+pub(super) mod lock_test {
+    use anyhow::{Context, Result, ensure};
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const ROLE: &str = "GAP_TEST_CRASH_LOCK_ROLE";
+    const DEADLINE: Duration = Duration::from_secs(10);
+    const POLL: Duration = Duration::from_millis(5);
+
+    pub fn role() -> Option<String> {
+        std::env::var(ROLE).ok()
+    }
+
+    pub fn command(dir: &Path, test: &str, role: &str) -> Result<Command> {
+        // module_path!() includes the crate name, but libtest's --exact names don't.
+        let (_, test) = test
+            .split_once("::")
+            .context("expected a test module path")?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", test, "--nocapture"])
+            .current_dir(dir)
+            .env("GAP_HOME", dir)
+            .env(ROLE, role);
+        Ok(command)
+    }
+
+    pub fn mark(dir: &Path, name: &str) -> Result<()> {
+        fs::write(dir.join(name), [])?;
+        Ok(())
+    }
+
+    pub fn until_mark(dir: &Path, name: &str) -> Result<()> {
+        let end = Instant::now() + DEADLINE;
+        while !dir.join(name).try_exists()? {
+            ensure!(Instant::now() < end, "timed out waiting for {name}");
+            thread::sleep(POLL);
+        }
+        Ok(())
+    }
+
+    // An already exec'ed descendant stays alive until the supervisor releases it.
+    // It also has a deadline if the holder is killed but the supervisor fails.
+    pub fn descendant(dir: &Path) -> Result<()> {
+        mark(dir, "descendant-ready")?;
+        until_mark(dir, "descendant-stop")?;
+        mark(dir, "descendant-done")
+    }
+
+    pub struct TestChild(Child);
+
+    impl TestChild {
+        pub fn spawn(command: &mut Command) -> Result<Self> {
+            Ok(Self(command.spawn()?))
+        }
+
+        pub fn remains_running(&mut self) -> Result<()> {
+            let end = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < end {
+                let status = self.0.try_wait()?;
+                ensure!(status.is_none(), "child exited unexpectedly: {status:?}");
+                thread::sleep(POLL);
+            }
+            Ok(())
+        }
+
+        pub fn wait(&mut self) -> Result<ExitStatus> {
+            let end = Instant::now() + DEADLINE;
+            loop {
+                if let Some(status) = self.0.try_wait()? {
+                    return Ok(status);
+                }
+                ensure!(Instant::now() < end, "timed out waiting for child exit");
+                thread::sleep(POLL);
+            }
+        }
+
+        pub fn kill_holder(&mut self) -> Result<()> {
+            ensure!(self.0.try_wait()?.is_none(), "holder already exited");
+            self.0.kill()?;
+            let status = self.wait()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                ensure!(
+                    status.signal() == Some(libc::SIGKILL),
+                    "holder was not killed: {status}"
+                );
+            }
+            #[cfg(not(unix))]
+            ensure!(!status.success(), "holder exited normally");
+            Ok(())
+        }
+    }
+
+    impl Drop for TestChild {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let end = Instant::now() + Duration::from_secs(1);
+                while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < end {
+                    thread::sleep(POLL);
+                }
+            }
+        }
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
