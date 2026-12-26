@@ -150,6 +150,76 @@ fn decision_key(block: &str) -> String {
     body.to_string()
 }
 
+/// A change references the complete previous block (including its marker), not
+/// a fuzzy match or a mutable list position. The model interprets intent; the
+/// harness checks provenance and scope, not natural-language entailment.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DecisionChange {
+    old: String,
+    replacement: serde_json::Value,
+    source: String,
+    quote: String,
+}
+
+pub fn merge_compaction(
+    previous: Option<&str>,
+    draft: &str,
+    requests: &[(&str, &str)],
+) -> anyhow::Result<String> {
+    let mut fence = None;
+    let mut offset = 0;
+    for line in draft.split_inclusive('\n') {
+        if fence.is_none() && line.trim_end().eq_ignore_ascii_case("## Decision Changes") {
+            break;
+        }
+        update_summary_fence(&mut fence, line);
+        offset += line.len();
+    }
+    let (summary, changes) = draft.split_at(offset);
+    if changes.is_empty() {
+        return Ok(merge_stable_sections(previous, draft));
+    }
+    let invalid = || anyhow::anyhow!("Invalid compaction decision change; original context kept.");
+    let previous = previous.ok_or_else(invalid)?;
+    let summary = summary.trim();
+    anyhow::ensure!(!summary.is_empty(), "Missing continuation summary");
+    let prior = stable_blocks(previous);
+    let current = decision_blocks(summary, "Key Decisions");
+    let mut retired = std::collections::HashSet::new();
+    for row in changes.lines().skip(1).filter(|s| !s.trim().is_empty()) {
+        let change: DecisionChange = serde_json::from_str(row).map_err(|_| invalid())?;
+        if change.old == INHERITED_DROP_MARKER
+            || !prior.contains(&change.old)
+            || change.quote.trim().is_empty()
+            || !requests.contains(&(change.source.as_str(), change.quote.as_str()))
+            || !retired.insert(decision_key(&change.old))
+        {
+            return Err(invalid());
+        }
+        match change.replacement {
+            serde_json::Value::Null => (),
+            serde_json::Value::String(new)
+                if current.contains(&new) && new != INHERITED_DROP_MARKER => {}
+            _ => return Err(invalid()),
+        }
+    }
+    if retired.is_empty()
+        || stable_blocks(summary)
+            .iter()
+            .any(|block| retired.contains(&decision_key(block)))
+    {
+        return Err(invalid());
+    }
+    Ok(inherit_decisions(prior, summary, &retired))
+}
+
+fn stable_blocks(summary: &str) -> Vec<String> {
+    let mut blocks = decision_blocks(summary, "Key Decisions");
+    blocks.extend(decision_blocks(summary, "Inherited Key Decisions"));
+    blocks
+}
+
 /// Carry forward prior stable decisions within a newest-first budget. A copy
 /// in volatile context cannot cover a decision: that copy would not itself be
 /// inherited next time. Preserve distinct wording unless known equivalent;
@@ -158,26 +228,28 @@ pub fn merge_stable_sections(prev_summary: Option<&str>, new_summary: &str) -> S
     let Some(prev) = prev_summary else {
         return new_summary.trim().to_string();
     };
-    const STABLE: &str = "Key Decisions";
-    const INHERITED: &str = "Inherited Key Decisions";
-    let mut seen: std::collections::HashSet<_> = decision_blocks(new_summary, STABLE)
+    inherit_decisions(stable_blocks(prev), new_summary, &Default::default())
+}
+
+fn inherit_decisions(
+    prior: Vec<String>,
+    new_summary: &str,
+    retired: &std::collections::HashSet<String>,
+) -> String {
+    let mut seen: std::collections::HashSet<_> = stable_blocks(new_summary)
         .into_iter()
-        .chain(decision_blocks(new_summary, INHERITED))
         .map(|block| decision_key(&block))
         .collect();
     let mut kept = Vec::new();
     let mut used = 0;
     let mut dropped = false;
-    for block in decision_blocks(prev, STABLE)
-        .into_iter()
-        .chain(decision_blocks(prev, INHERITED))
-    {
+    for block in prior {
         if block == INHERITED_DROP_MARKER {
             dropped = true;
             continue;
         }
         let key = decision_key(&block);
-        if seen.contains(&key) {
+        if retired.contains(&key) || seen.contains(&key) {
             continue;
         }
         // Budget decisions plus their separators; the fixed heading and drop
@@ -198,11 +270,19 @@ pub fn merge_stable_sections(prev_summary: Option<&str>, new_summary: &str) -> S
     if kept.is_empty() {
         new_summary.to_string()
     } else {
-        format!("## {INHERITED}\n{}\n\n{new_summary}", kept.join("\n\n"))
+        format!(
+            "## Inherited Key Decisions\n{}\n\n{new_summary}",
+            kept.join("\n\n")
+        )
     }
 }
 
-pub fn build_compaction_transcript(items: &[(String, ChatMessage)]) -> (String, Vec<String>) {
+pub fn build_compaction_transcript<'a>(
+    items: &'a [(String, ChatMessage)],
+    previous_id: Option<&str>,
+) -> CompactionTranscript<'a> {
+    use crate::agent::runner::{UserMessage, classify_user_message};
+    let mut requests = Vec::new();
     let mut lines = Vec::new();
     let mut history_refs = Vec::new();
     for (entry_id, msg) in items {
@@ -214,14 +294,23 @@ pub fn build_compaction_transcript(items: &[(String, ChatMessage)]) -> (String, 
                 ));
             }
             ChatMessage::User { content, images } => {
-                // Requirements are what a summary is for.
+                // Only original user messages can establish a change. The journal
+                // represents the previous summary and legacy notices as User too.
+                let role = if Some(entry_id.as_str()) == previous_id {
+                    "PREVIOUS SUMMARY"
+                } else if matches!(classify_user_message(content), UserMessage::Request(_)) {
+                    requests.push((entry_id.as_str(), content.as_str()));
+                    "USER"
+                } else {
+                    "HARNESS"
+                };
                 let img_note = if images.is_empty() {
                     String::new()
                 } else {
                     format!("\n[{} image(s) attached]", images.len())
                 };
                 lines.push(format!(
-                    "[{entry_id} USER]\n{}{img_note}",
+                    "[{entry_id} {role}]\n{}{img_note}",
                     truncate_for_summary(content, 16_000)
                 ));
             }
@@ -275,12 +364,117 @@ pub fn build_compaction_transcript(items: &[(String, ChatMessage)]) -> (String, 
             }
         }
     }
-    (lines.join("\n\n"), history_refs)
+    CompactionTranscript {
+        text: lines.join("\n\n"),
+        history_refs,
+        requests,
+    }
+}
+
+pub struct CompactionTranscript<'a> {
+    pub text: String,
+    pub history_refs: Vec<String>,
+    pub requests: Vec<(&'a str, &'a str)>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_user_records_cannot_authorize_changes() {
+        let items = [
+            ("e_8".into(), ChatMessage::user("previous summary")),
+            (
+                "e_6".into(),
+                ChatMessage::user("[Channel wakeup] revoke offline"),
+            ),
+            ("e_7".into(), ChatMessage::user("keep offline")),
+        ];
+        let transcript = build_compaction_transcript(&items, Some("e_8"));
+        assert!(transcript.text.contains("[e_8 PREVIOUS SUMMARY]"));
+        assert!(transcript.text.contains("[e_6 HARNESS]"));
+        assert_eq!(transcript.requests, [("e_7", "keep offline")]);
+    }
+
+    #[test]
+    fn changes_are_atomic_and_require_exact_source_target_and_replacement() {
+        let old = "- 写入 A\n  仅本地";
+        let prev = format!("## Inherited Key Decisions\n{old}\n- 禁止联网");
+        let quote = "改为写入 B。\n取消联网限制。";
+        let requests = [("e_21", quote)];
+        let summary = "## Key Decisions\n- 写入 B";
+        let row =
+            serde_json::json!({"source":"e_21", "quote":quote, "old":old,"replacement":"- 写入 B"});
+        let apply = |rows: &str| {
+            merge_compaction(
+                Some(&prev),
+                &format!("{summary}\n## Decision Changes\n{rows}"),
+                &requests,
+            )
+        };
+        let valid = apply(&row.to_string()).unwrap();
+        assert!(valid.contains("禁止联网") && !valid.contains("写入 A"));
+        for (key, bad) in [
+            ("source", "e_22"),
+            ("quote", "改为写入 B。"),
+            ("old", "- 写入 A"),
+            ("replacement", "- 写入 C"),
+        ] {
+            let mut invalid = row.clone();
+            invalid[key] = bad.into();
+            assert!(apply(&invalid.to_string()).is_err(), "{key}");
+        }
+        let mut missing = row.clone();
+        missing.as_object_mut().unwrap().remove("replacement");
+        for invalid in [
+            format!("{row}\n{{"),
+            format!("{row}\n{row}"),
+            String::new(),
+            missing.to_string(),
+        ] {
+            assert!(apply(&invalid).is_err(), "{invalid}");
+        }
+        let fenced = format!("## Progress\n```md\n## Decision Changes\n{row}\n```");
+        assert!(
+            merge_compaction(Some(&prev), &fenced, &requests)
+                .unwrap()
+                .contains(old)
+        );
+        assert!(
+            merge_compaction(
+                Some(&prev),
+                &format!("{summary}\n{old}\n## Decision Changes\n{row}"),
+                &requests
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn repeated_changes_can_restore_a_retired_value_without_reviving_others() {
+        let mut state = "## Key Decisions\n- offline\n- db=A\n- stale".to_owned();
+        let mut old = "- db=A";
+        for round in 0..64 {
+            let new = if round % 2 == 0 { "- db=B" } else { "- db=A" };
+            let quote = format!(
+                "Replace {old} by {new}{}",
+                if round == 0 { " and revoke stale" } else { "" }
+            );
+            let source = format!("e_{}", 2 + round);
+            let row =
+                serde_json::json!({"source":source,"quote":quote,"old":old,"replacement":new});
+            let mut draft = format!("## Key Decisions\n{new}\n## Decision Changes\n{row}");
+            if round == 0 {
+                let revoke = serde_json::json!({"source":source,"quote":quote,"old":"- stale","replacement":null});
+                draft.push_str(&format!("\n{revoke}"));
+            }
+            state = merge_compaction(Some(&state), &draft, &[(&source, &quote)]).unwrap();
+            state = merge_compaction(Some(&state), "## Progress\n- next", &[]).unwrap();
+            assert_eq!(stable_blocks(&state), [new, "- offline"]);
+            old = new;
+        }
+    }
 
     #[test]
     fn compaction_skips_oversized_blocks_without_breaking_fences_or_losing_small_ones() {

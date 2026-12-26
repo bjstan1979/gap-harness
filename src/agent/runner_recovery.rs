@@ -8,8 +8,8 @@ pub(crate) const ROLLED_BACK: &str = "[checkpoint rollback completed] ";
 /// Prefix for reactive 0-token async channel wakeups so they are never mistaken for user requests.
 pub(crate) const CHANNEL_WAKEUP_NOTICE: &str = "[Channel wakeup]";
 use crate::agent::context::{
-    build_compaction_transcript, estimate_request_tokens, has_unclosed_fence,
-    merge_stable_sections, safe_split,
+    build_compaction_transcript, estimate_request_tokens, has_unclosed_fence, merge_compaction,
+    safe_split,
 };
 use crate::agent::jobs;
 use crate::agent::schedule;
@@ -91,12 +91,16 @@ impl AgentRuntime {
             "No complete message group available to compact"
         );
         let to_summarize = &active[..split_at];
-        let (transcript, history_refs) = build_compaction_transcript(to_summarize);
         let (first_id, last_id, span_len, previous_id) = compaction_sources(
             to_summarize,
             self.session.latest_compaction_summary().is_some(),
         );
 
+        let crate::agent::context::CompactionTranscript {
+            text: transcript,
+            history_refs,
+            requests,
+        } = build_compaction_transcript(to_summarize, previous_id);
         let (raw_model, _) = self.effective_compaction_model();
         let (override_provider, model) =
             match crate::provider::types::ProviderKind::split_qualified(&raw_model) {
@@ -155,7 +159,7 @@ impl AgentRuntime {
             );
         }
 
-        let merged = merge_stable_sections(self.session.latest_compaction_summary(), draft);
+        let merged = merge_compaction(self.session.latest_compaction_summary(), draft, &requests)?;
         let mut source_map = format!(
             "## Source Map\n- Summarized span: {first_id}..{last_id} ({} messages, {} pruned tool stubs)",
             span_len,

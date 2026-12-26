@@ -252,8 +252,8 @@ mod tests {
         // The same bytes ever after, so that the prompt cache holds.
         assert_eq!(pruner.prepare_messages(&items)[0], sent[0]);
         assert!(
-            build_compaction_transcript(&items)
-                .0
+            build_compaction_transcript(&items, None)
+                .text
                 .contains("look\n[2 image(s) attached]")
         );
     }
@@ -438,7 +438,11 @@ mod tests {
                 },
             ),
         ];
-        let (text, refs) = build_compaction_transcript(&items);
+        let CompactionTranscript {
+            text,
+            history_refs: refs,
+            ..
+        } = build_compaction_transcript(&items, None);
         assert!(text.contains("cargo test") && text.contains("test result: FAILED"));
         assert!(text.len() < 2500 && refs.len() == 1);
     }
@@ -791,7 +795,7 @@ mod tests {
                 images: Vec::new(),
             },
         )];
-        let (_, refs) = build_compaction_transcript(&items);
+        let refs = build_compaction_transcript(&items, None).history_refs;
         assert!(
             refs.is_empty(),
             "300 CJK chars (900 bytes) should not exceed 800-char threshold"
@@ -808,7 +812,7 @@ mod tests {
             estimate_tokens(&"notice".repeat(1000)) + 4
         );
         let items = [("e1".into(), notice)];
-        let (text, _) = build_compaction_transcript(&items);
+        let text = build_compaction_transcript(&items, None).text;
         assert!(text.starts_with("[e1 HARNESS]\nnotice"));
         assert!(
             matches!(&recovery_context_at_level(&items, 3)[0], ChatMessage::Harness { content } if content.len() < 6000)

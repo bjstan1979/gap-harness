@@ -590,3 +590,43 @@ def final_only_preserves_prefix_and_rejects_raw_tool_markup(lab):
     assert verdict['text'] == '' and 'attempted another tool call' in verdict.get('error', ''), verdict
     assert raw_markup not in lab.log().read_text()
     assert 'Turn tool or time limit reached' not in lab.log().read_text()
+
+
+@case
+def compacted_user_changes_survive_reopen_and_omission(lab):
+    def compact(acp, request, summary):
+        lab.steps[:] = [OK] * 4
+        for msg in (request, "progress one", "progress two", "progress three"):
+            assert acp.reply(acp.prompt(msg))["result"]["stopReason"] == "end_turn"
+        rows = [json.loads(line) for line in lab.log(acp.sid).read_text().splitlines()]
+        source = next(row["id"] for row in rows if row.get("message", {}).get("content") == request)
+        before = sum(row["type"] == "compaction" for row in rows)
+        if "$SOURCE" in summary:
+            # Bad provenance in the second change must not commit even the first.
+            forged = summary.replace("$SOURCE", source, 1).replace("$SOURCE", "e_999999")
+            lab.steps[:] = [[text(forged), DONE]]
+            assert acp.reply(acp.prompt("/compact"))["result"]["stopReason"] == "end_turn"
+            assert [json.loads(line) for line in lab.log(acp.sid).read_text().splitlines()] == rows
+        lab.steps[:] = [[text(summary.replace("$SOURCE", source)), DONE]]
+        assert acp.reply(acp.prompt("/compact"))["result"]["stopReason"] == "end_turn"
+        after = [json.loads(line) for line in lab.log(acp.sid).read_text().splitlines()]
+        assert sum(row["type"] == "compaction" for row in after) == before + 1
+
+    with Acp(lab) as acp:
+        sid = acp.sid
+        compact(acp, "Use db-A. Require token-X. Keep offline.",
+                "## Key Decisions\n- Use db-A.\n- Require token-X.\n- Keep offline.")
+        change = "Replace db-A with db-B and revoke the token-X requirement."
+        changes = [json.dumps(dict(old=old, replacement=new, source="$SOURCE", quote=change))
+                   for old, new in [("- Use db-A.", "- Use db-B."), ("- Require token-X.", None)]]
+        compact(acp, change, "## Key Decisions\n- Use db-B.\n## Decision Changes\n" + "\n".join(changes))
+    with Acp(lab) as acp:
+        assert "result" in acp.ask("session/load", sessionId=sid, cwd=str(lab.wd))
+        acp.sid = sid
+        compact(acp, "continue", "## Progress & Next Steps\n- more work")
+        lab.steps[:] = [OK]
+        assert acp.reply(acp.prompt("check state"))["result"]["stopReason"] == "end_turn"
+    current = str(lab.bodies[-1]["input"])
+    assert "db-B" in current and "Keep offline" in current, current
+    assert "db-A" not in current and "token-X" not in current, current
+    assert "Decision Changes" not in current
