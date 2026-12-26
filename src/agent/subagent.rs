@@ -308,32 +308,6 @@ fn parse_batch(args: &Value) -> Result<ParsedBatch> {
     })
 }
 
-/// Whether a `subagent` tool call is safe for speculative mid-stream early dispatch
-/// (strictly read-only `explore` subagents with zero git/worktree or working-tree mutations
-/// before the parent stream commits).
-pub fn is_early_dispatch_safe(args: &Value) -> bool {
-    let action = args
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("run")
-        .trim()
-        .to_ascii_lowercase();
-    if action != "run" {
-        return false;
-    }
-    let Ok(batch) = parse_batch(args) else {
-        return false;
-    };
-    if batch.plan.has_dependencies || batch.verify.is_some() {
-        return false;
-    }
-    !batch.specs.is_empty()
-        && batch
-            .specs
-            .iter()
-            .all(|s| s.mode == SubagentMode::Explore && !s.worktree)
-}
-
 pub fn resolve_fast_model(runtime_fast: Option<&str>) -> Option<String> {
     if let Some(m) = runtime_fast.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(m.to_owned());
@@ -1552,25 +1526,7 @@ async fn execute_batch_graph(
     }
 }
 
-/// Execute synchronous subagents WITHOUT merging worktrees yet (used by speculative
-/// streaming early dispatch so uncommitted/failed streams never touch the main repo).
-pub fn execute_deferred_merge(
-    args: Value,
-    cwd: PathBuf,
-    parent: ParentSubagentCtx,
-    cancel_rx: watch::Receiver<bool>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<AsyncWorkerOutcome>>> + Send>> {
-    Box::pin(async move {
-        ensure!(
-            parent.depth < 1,
-            "Nested subagent calls are disabled; execute the assigned task directly."
-        );
-        let batch = parse_batch(&args)?;
-        let res = execute_batch_graph(batch, cwd, parent, cancel_rx, false, None).await;
-        Ok(res.outcomes)
-    })
-}
-
+#[cfg(test)]
 /// Finalize deferred outcomes (running serialized `auto_merge` if requested) and format JSON.
 pub fn finalize_outcomes(
     mut outcomes: Vec<AsyncWorkerOutcome>,
@@ -1973,28 +1929,6 @@ mod tests {
         assert!(!batch.specs[1].auto_merge);
         assert_eq!(batch.plan.priorities[0], 2);
         assert_eq!(batch.plan.priorities[1], 1);
-        assert!(!is_early_dispatch_safe(&json!({
-            "mode": "worker",
-            "worktree": true,
-            "tasks": [
-                {"name": "a", "prompt": "a"},
-                {"name": "b", "prompt": "b", "depends_on": ["a"]}
-            ]
-        })));
-        // Speculative early dispatch is restricted strictly to read-only explore subagents.
-        assert!(is_early_dispatch_safe(&json!({
-            "mode": "explore",
-            "prompt": "inspect src/main.rs"
-        })));
-        assert!(!is_early_dispatch_safe(&json!({
-            "mode": "worker",
-            "worktree": true,
-            "prompt": "edit a file"
-        })));
-        assert!(!is_early_dispatch_safe(&json!({
-            "mode": "worker",
-            "prompt": "edit in place"
-        })));
     }
 
     #[test]

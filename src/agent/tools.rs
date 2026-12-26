@@ -166,30 +166,8 @@ pub struct ExclusiveToolContext<'a> {
 
 /// Execute a side-effect-free read-only tool speculatively during SSE streaming
 /// (owned handles so it can run on a background Tokio task while the LLM streams).
-pub async fn execute_early_readonly_tool(
-    name: String,
-    args: Value,
-    cwd: PathBuf,
-    views: Arc<Mutex<FileViewTracker>>,
-    context_broker: Option<ContextBroker>,
-) -> ToolOutput {
-    let mut images: Vec<ImageAttachment> = Vec::new();
+pub async fn execute_early_readonly_tool(name: String, args: Value, cwd: PathBuf) -> ToolOutput {
     let res: anyhow::Result<String> = match name.as_str() {
-        "read" => {
-            match tokio::task::spawn_blocking(move || {
-                let mut imgs = Vec::new();
-                let res = exec_read(&args, &cwd, &views, context_broker.as_ref(), &mut imgs);
-                (res, imgs)
-            })
-            .await
-            {
-                Ok((r, imgs)) => {
-                    images = imgs;
-                    r
-                }
-                Err(e) => Err(anyhow::anyhow!("read task panicked: {e}")),
-            }
-        }
         "glob" => match tokio::task::spawn_blocking(move || exec_glob(&args, &cwd)).await {
             Ok(r) => r,
             Err(e) => Err(anyhow::anyhow!("glob task panicked: {e}")),
@@ -202,65 +180,6 @@ pub async fn execute_early_readonly_tool(
             "Tool '{name}' is not eligible for early readonly dispatch"
         )),
     };
-    match res {
-        Ok(content) => ToolOutput {
-            content,
-            images,
-            is_error: false,
-        },
-        Err(e) => ToolOutput {
-            content: format!("Error: {e:#}"),
-            images: Vec::new(),
-            is_error: true,
-        },
-    }
-}
-
-/// Execute a verified read-only `bash` command speculatively during SSE streaming.
-pub async fn execute_early_readonly_bash(
-    call_id: String,
-    args: Value,
-    cwd: PathBuf,
-    session_path: PathBuf,
-    turn_id: uuid::Uuid,
-    mut cancel_rx: watch::Receiver<bool>,
-) -> ToolOutput {
-    if *cancel_rx.borrow() {
-        return ToolOutput {
-            content: "Error: Command aborted".into(),
-            images: Vec::new(),
-            is_error: true,
-        };
-    }
-    let res: anyhow::Result<String> = async {
-        let command = args
-            .get("command")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("bash requires 'command'"))?;
-        let dir = match args.get("cwd").and_then(|v| v.as_str()) {
-            Some(raw) if !raw.trim().is_empty() => resolve_path(&cwd, raw),
-            _ => cwd.clone(),
-        };
-        let timeout = args
-            .get("timeout")
-            .and_then(|v| v.as_u64())
-            .filter(|&n| n > 0)
-            .unwrap_or(shell::DEFAULT_TIMEOUT_SECS)
-            .clamp(1, shell::MAX_TIMEOUT_SECS);
-        let marker = shell::call_marker(&session_path, &call_id);
-        shell::run_for_session(
-            command,
-            &dir,
-            timeout,
-            &marker,
-            &session_path,
-            turn_id,
-            &mut cancel_rx,
-            None,
-        )
-        .await
-    }
-    .await;
     match res {
         Ok(content) => ToolOutput {
             content,

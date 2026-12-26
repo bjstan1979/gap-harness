@@ -827,7 +827,6 @@ impl AgentRuntime {
             let (output, end, early_tasks) = self
                 .stream_step(
                     provider,
-                    &turn,
                     req,
                     est_ctx,
                     allow_early,
@@ -1313,14 +1312,12 @@ impl AgentRuntime {
     /// One model response. Deltas are forwarded as they arrive and are
     /// provisional until the step reports `Finished`.
     ///
-    /// When `allow_early` is true, side-effect-free read calls (`read`/`glob`/`grep`)
-    /// and isolated `subagent` calls whose JSON arguments close mid-stream are launched
-    /// speculatively so execution overlaps with remaining LLM token generation.
+    /// Only pure searches may run before commit. Shell commands and subagents
+    /// can have side effects; even `read` grants permission for line edits.
     #[allow(clippy::too_many_arguments)]
     async fn stream_step(
         &mut self,
         provider: &ProviderClient,
-        turn: &Turn,
         req: ChatRequest,
         est_ctx: usize,
         allow_early: bool,
@@ -1354,19 +1351,14 @@ impl AgentRuntime {
         let mut end = StepEnd::Finished;
         let mut early_tasks: HashMap<String, dispatch::EarlyTask> = HashMap::new();
         let mut saw_mutating_call = false;
-        let (early_cancel_tx, early_cancel_rx) = watch::channel(false);
-        let early_cancel_tx = Arc::new(early_cancel_tx);
-
         loop {
             tokio::select! {
                 biased;
                 _ = cancelled(cancel_rx) => {
-                    let _ = early_cancel_tx.send(true);
                     return (out, StepEnd::Aborted, early_tasks);
                 }
                 maybe_steer = recv_steer(steer_rx) => match maybe_steer {
                     Some(msg) => {
-                        let _ = early_cancel_tx.send(true);
                         return (out, StepEnd::Steered(msg), early_tasks);
                     }
                     None => *steer_rx = None,
@@ -1375,7 +1367,6 @@ impl AgentRuntime {
                     drop(model_wait.take());
                     stream_finished = true;
                     if let Err(e) = res {
-                        let _ = early_cancel_tx.send(true);
                         end = StepEnd::Failed(e);
                     }
                 }
@@ -1409,18 +1400,15 @@ impl AgentRuntime {
                             && self.is_tool_allowed(&tc.name)
                             && let Ok(args) = serde_json::from_str::<Value>(&tc.arguments)
                         {
-                            if matches!(tc.name.as_str(), "read" | "glob" | "grep") {
+                            if matches!(tc.name.as_str(), "glob" | "grep") {
                                 let name = tc.name.clone();
                                 let cwd = self.cwd.clone();
-                                let views = Arc::clone(&self.views);
-                                let broker = (self.subagent_mode == SubagentMode::Root)
-                                    .then(|| self.context_broker.clone());
                                 let events = event_tx.clone();
                                 let tool_id = tc.id.clone();
                                 let handle = tokio::spawn(async move {
                                     let started = Instant::now();
                                     let output = crate::agent::tools::execute_early_readonly_tool(
-                                        name, args, cwd, views, broker,
+                                        name, args, cwd,
                                     )
                                     .await;
                                     let _ = events.send(AgentEvent::ExecutionTiming {
@@ -1428,83 +1416,13 @@ impl AgentRuntime {
                                         tool_id: Some(tool_id),
                                         elapsed_us: started.elapsed().as_micros() as u64,
                                     });
-                                    dispatch::EarlyTaskOutput::Tool(output)
+                                    output
                                 });
                                 early_tasks.insert(
                                     tc.id,
                                     dispatch::EarlyTask {
                                         name: tc.name,
                                         arguments: tc.arguments,
-                                        cancel_tx: Arc::clone(&early_cancel_tx),
-                                        handle,
-                                    },
-                                );
-                            } else if tc.name == "bash" && dispatch::is_readonly_bash(&args) {
-                                let call_id = tc.id.clone();
-                                let cwd = self.cwd.clone();
-                                let session_path = self.session.path.clone();
-                                let turn_id = self.session.turn_id;
-                                let task_cancel = early_cancel_rx.clone();
-                                let events = event_tx.clone();
-                                let tool_id = tc.id.clone();
-                                let handle = tokio::spawn(async move {
-                                    let started = Instant::now();
-                                    let output = crate::agent::tools::execute_early_readonly_bash(
-                                        call_id,
-                                        args,
-                                        cwd,
-                                        session_path,
-                                        turn_id,
-                                        task_cancel,
-                                    )
-                                    .await;
-                                    let _ = events.send(AgentEvent::ExecutionTiming {
-                                        phase: "early_tool_body",
-                                        tool_id: Some(tool_id),
-                                        elapsed_us: started.elapsed().as_micros() as u64,
-                                    });
-                                    dispatch::EarlyTaskOutput::Tool(output)
-                                });
-                                early_tasks.insert(
-                                    tc.id,
-                                    dispatch::EarlyTask {
-                                        name: tc.name,
-                                        arguments: tc.arguments,
-                                        cancel_tx: Arc::clone(&early_cancel_tx),
-                                        handle,
-                                    },
-                                );
-                            } else if tc.name == "subagent"
-                                && self.subagent_mode == SubagentMode::Root
-                                && crate::agent::subagent::is_early_dispatch_safe(&args)
-                            {
-                                let cwd = self.cwd.clone();
-                                let parent_ctx = self.build_subagent_ctx(provider, turn, cancel_rx);
-                                let task_cancel = early_cancel_rx.clone();
-                                let events = event_tx.clone();
-                                let tool_id = tc.id.clone();
-                                let handle = tokio::spawn(async move {
-                                    let started = Instant::now();
-                                    let res = crate::agent::subagent::execute_deferred_merge(
-                                        args,
-                                        cwd,
-                                        parent_ctx,
-                                        task_cancel,
-                                    )
-                                    .await;
-                                    let _ = events.send(AgentEvent::ExecutionTiming {
-                                        phase: "early_tool_body",
-                                        tool_id: Some(tool_id),
-                                        elapsed_us: started.elapsed().as_micros() as u64,
-                                    });
-                                    dispatch::EarlyTaskOutput::Subagent(res)
-                                });
-                                early_tasks.insert(
-                                    tc.id,
-                                    dispatch::EarlyTask {
-                                        name: tc.name,
-                                        arguments: tc.arguments,
-                                        cancel_tx: Arc::clone(&early_cancel_tx),
                                         handle,
                                     },
                                 );
@@ -1535,8 +1453,8 @@ impl AgentRuntime {
                     }
                     Some(StreamEvent::Done { stop_reason }) => out.stop_reason = Some(stop_reason),
                     Some(StreamEvent::Retry(note)) => {
-                        let _ = early_cancel_tx.send(true);
                         dispatch::abort_early_tasks(std::mem::take(&mut early_tasks));
+                        saw_mutating_call = false;
                         out = StepOutput::default();
                         step_usage = Usage::default();
                         let _ = event_tx.send(AgentEvent::Retry(note));

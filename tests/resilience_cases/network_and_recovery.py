@@ -35,6 +35,23 @@ def truncated_output_is_corrected_not_fatal(lab):
     assert "smaller" in str(lab.bodies[-1]["input"][-1])
 
 
+@case
+def rejected_stream_cannot_run_shell_or_authorize_line_edits(lab):
+    def partial(event):
+        yield event
+        time.sleep(.4)  # Allow speculative work to finish before the rejection.
+        yield {"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}}
+
+    target = lab.wd / "file"
+    target.write_text("original\n")
+    (lab.wd / "input").write_text("overwritten\n")
+    lab.run([partial(bash("uniq input file")), OK], GAP_NETWORK_RETRIES="3")
+    assert target.read_text() == "original\n"
+    edit = call("edit", path="file", edits=[{"startLine": 1, "endLine": 1, "newText": "changed"}])
+    lab.run([partial(call("read", path="file")), [edit, DONE], OK], sid="read", GAP_NETWORK_RETRIES="3")
+    assert target.read_text() == "original\n" and "Error:" in lab.output(), lab.output()
+
+
 def expire_codebuddy(lab, margin_ms):
     payload = base64.urlsafe_b64encode(b"{}").decode().rstrip("=")
     path = lab.home / ".gap-harness/auth.json"

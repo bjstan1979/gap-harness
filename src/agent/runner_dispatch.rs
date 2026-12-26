@@ -1,5 +1,4 @@
 use super::*;
-use crate::agent::channels::AsyncWorkerOutcome;
 use crate::agent::subagent::{self, ParentSubagentCtx};
 use crate::agent::tools::{
     ExclusiveToolContext, SharedToolEnv, execute_concurrent_tool, execute_exclusive_tool,
@@ -76,16 +75,10 @@ fn emit_tool_end(events: &mpsc::UnboundedSender<AgentEvent>, call: &ToolCall, ou
     });
 }
 
-pub(super) enum EarlyTaskOutput {
-    Tool(ToolOutput),
-    Subagent(anyhow::Result<Vec<AsyncWorkerOutcome>>),
-}
-
 pub(super) struct EarlyTask {
     pub name: String,
     pub arguments: String,
-    pub cancel_tx: Arc<watch::Sender<bool>>,
-    pub handle: tokio::task::JoinHandle<EarlyTaskOutput>,
+    pub handle: tokio::task::JoinHandle<ToolOutput>,
 }
 
 /// Resolve the explicit bash shortcut before persistence so callbacks, recovery,
@@ -137,8 +130,8 @@ fn subagent_needs_exclusive(args: &Value) -> bool {
 }
 
 /// Conservative classifier for side-effect-free read-only `bash` commands that
-/// can safely share `WaveKind::Read` with `read`/`glob`/`grep` and run
-/// speculatively during SSE streaming. Any shell metacharacter that could
+/// may share a committed read wave. Never authorize speculative execution
+/// from command text. Any shell metacharacter that could
 /// redirect, chain, background, or run subshells returns `false`.
 pub(crate) fn is_readonly_bash(args: &Value) -> bool {
     let background_ok = args["background"].is_null()
@@ -188,9 +181,8 @@ fn is_readonly_shell_stage(stage: &str) -> bool {
     let rest = &tokens[1..];
     match head {
         "ls" | "pwd" | "whoami" | "id" | "uname" | "date" | "which" | "type" | "cat" | "head"
-        | "tail" | "wc" | "stat" | "file" | "tree" | "du" | "df" | "realpath" | "readlink"
-        | "basename" | "dirname" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "fd" | "cut"
-        | "tr" | "uniq" | "nl" => true,
+        | "tail" | "wc" | "stat" | "file" | "du" | "df" | "realpath" | "readlink" | "basename"
+        | "dirname" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "cut" | "tr" | "nl" => true,
         "sort" => !rest.iter().any(|t| {
             *t == "-o" || t.starts_with("-o") || *t == "--output" || t.starts_with("--output=")
         }),
@@ -230,6 +222,9 @@ fn is_readonly_git(args: &[&str]) -> bool {
         return false;
     };
     let sub_args = &args[i + 1..];
+    if sub_args.iter().any(|a| a.starts_with("--output")) {
+        return false;
+    }
     match sub {
         "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame"
         | "shortlog" | "describe" | "rev-list" | "grep" | "cat-file" => true,
@@ -636,6 +631,11 @@ impl AgentRuntime {
 
         // 2. Execute data & barrier waves.
         for (wave_kind, wave) in waves {
+            // Ready events can arrive out of order. Never reuse a speculative
+            // search from before an earlier committed mutation or shell call.
+            if wave_kind != WaveKind::Read || wave.iter().any(|item| item.tc.name == "bash") {
+                abort_early_tasks(std::mem::take(&mut early_tasks));
+            }
             if *cancel_rx.borrow() {
                 abort_early_tasks(early_tasks);
                 return Ok((true, had_error));
@@ -792,7 +792,6 @@ impl AgentRuntime {
                 }
             }
 
-            let channels_ref = &self.channels;
             let outputs = {
                 let subagent_ctx = provider
                     .filter(|_| wave.iter().any(|item| item.tc.name == "subagent"))
@@ -824,18 +823,13 @@ impl AgentRuntime {
                                 },
                                 (Ok(_), Some(GateDecision::Allow), Some(early)) => {
                                     let mut cancel = cancel;
-                                    let EarlyTask {
-                                        cancel_tx,
-                                        mut handle,
-                                        ..
-                                    } = early;
+                                    let mut handle = early.handle;
                                     // The speculative body may have completed before batch entry.
                                     // Report only the join wait here, never label it as body time.
                                     let started = Instant::now();
                                     let joined = tokio::select! {
                                         biased;
                                         _ = crate::agent::shell::cancelled(&mut cancel) => {
-                                            let _ = cancel_tx.send(true);
                                             handle.abort();
                                             None
                                         }
@@ -848,30 +842,7 @@ impl AgentRuntime {
                                         started,
                                     );
                                     match joined {
-                                        Some(Ok(EarlyTaskOutput::Tool(out))) => out,
-                                        Some(Ok(EarlyTaskOutput::Subagent(Ok(outcomes)))) => {
-                                            match subagent::finalize_outcomes(
-                                                outcomes,
-                                                channels_ref,
-                                                &cancel,
-                                            ) {
-                                                Ok(content) => ToolOutput {
-                                                    content,
-                                                    images: Vec::new(),
-                                                    is_error: false,
-                                                },
-                                                Err(e) => ToolOutput {
-                                                    content: format!("Error: {e:#}"),
-                                                    images: Vec::new(),
-                                                    is_error: true,
-                                                },
-                                            }
-                                        }
-                                        Some(Ok(EarlyTaskOutput::Subagent(Err(e)))) => ToolOutput {
-                                            content: format!("Error: {e:#}"),
-                                            images: Vec::new(),
-                                            is_error: true,
-                                        },
+                                        Some(Ok(out)) => out,
                                         Some(Err(e)) => ToolOutput {
                                             content: format!("Error: early task failed: {e}"),
                                             images: Vec::new(),
@@ -1224,7 +1195,6 @@ impl AgentRuntime {
 
 pub(super) fn abort_early_tasks(tasks: HashMap<String, EarlyTask>) {
     for (_, task) in tasks {
-        let _ = task.cancel_tx.send(true);
         task.handle.abort();
     }
 }
@@ -1325,6 +1295,8 @@ mod tests {
             assert!(is_readonly_bash(&v), "expected readonly: {safe}");
         }
         for unsafe_cmd in [
+            r#"{"command":"uniq input file"}"#,
+            r#"{"command":"git diff --output=patch"}"#,
             r#"{"command":"cargo test"}"#,
             r#"{"command":"git checkout main"}"#,
             r#"{"command":"git branch -D old"}"#,
