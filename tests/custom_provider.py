@@ -533,7 +533,7 @@ def tui(lab):
         print("PASS default model and level survive a restart")
 
         send("/compact-model", "Enter")
-        screen("Compaction model ·", "beta/small", absent=["gpt-6"])
+        screen("Compaction model ·", "custom/beta/small", "codex/gpt-6")
         send("small", "Enter")
         screen("Compaction model set to custom/beta/small")
         send("/model", "Enter")
@@ -541,7 +541,7 @@ def tui(lab):
         send("5.5")
         screen("codex/gpt-5.5")  # Provider catalogs arrive independently.
         send("Enter")
-        screen("Switched model to codex/gpt-5.5", "compaction model cleared", absent=["(compact:"])
+        screen("Switched model to codex/gpt-5.5", "(compact:custom/beta/small)")
         send("/provider custom", "Enter")
         screen("Switched provider to custom (model=alpha/think")
         send("/login", "Enter")

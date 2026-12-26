@@ -354,10 +354,6 @@ fn classify_codex_sse_error(v: &Value) -> anyhow::Error {
     }
 
     let snippet: String = v.to_string().chars().take(320).collect();
-    // A bare `response.failed` with `error: null` / no message is usually a transient backend abort.
-    if code_val.is_none() && v.get("type").and_then(Value::as_str) == Some("response.failed") {
-        return interrupted(format!("Codex response failed without details: {snippet}"));
-    }
     anyhow::anyhow!("Codex response failed ({code_str}): {snippet}")
 }
 
@@ -400,7 +396,10 @@ mod tests {
             "response": { "status": "failed", "error": null }
         });
         let err = classify_codex_sse_error(&bare_failed);
-        assert!(retryable(&err), "bare response.failed should retry: {err}");
+        assert!(
+            !retryable(&err),
+            "bare response.failed stays terminal: {err}"
+        );
         assert!(err.to_string().contains("response.failed"));
     }
 }
