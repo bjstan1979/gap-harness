@@ -868,7 +868,18 @@ fn exec_undo(
     undo: &Arc<Mutex<FileUndoStack>>,
     undone_paths: &mut Vec<PathBuf>,
 ) -> anyhow::Result<String> {
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("undo");
+    // A malformed selector must never fall back to undoing an unrelated file.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct UndoArgs {
+        action: Option<String>,
+        path: Option<String>,
+        steps: Option<u64>,
+        force: Option<bool>,
+    }
+    anyhow::ensure!(args.is_object(), "undo requires an argument object");
+    let args: UndoArgs = serde_json::from_value(args.clone())?;
+    let action = args.action.as_deref().unwrap_or("undo");
     if action == "list" {
         let stack = undo.lock().unwrap_or_else(|e| e.into_inner());
         return Ok(stack.format_list(cwd));
@@ -878,18 +889,15 @@ fn exec_undo(
         "Unknown undo action '{action}'. Use 'undo' or 'list'."
     );
     let target = args
-        .get("path")
-        .and_then(Value::as_str)
+        .path
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|raw| resolve_path(cwd, raw));
-    let steps = args
-        .get("steps")
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-        .map(|n| (n as usize).min(20))
-        .unwrap_or(1);
-    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let steps = args.steps.unwrap_or(1);
+    anyhow::ensure!((1..=20).contains(&steps), "undo 'steps' must be 1 to 20");
+    let steps = steps as usize;
+    let force = args.force.unwrap_or(false);
 
     let outcome =
         undo.lock()
@@ -1119,6 +1127,37 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn malformed_undo_cannot_revert_the_latest_file_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let views = Arc::new(Mutex::new(FileViewTracker::default()));
+        let undo = Arc::new(Mutex::new(FileUndoStack::default()));
+        exec_write(
+            &json!({"path":"a", "content":"keep"}),
+            dir.path(),
+            &views,
+            &undo,
+        )
+        .unwrap();
+        for args in [
+            json!([]),
+            json!({"path":["other"]}),
+            json!({"paths":"other"}),
+            json!({"steps":-1}),
+            json!({"steps":0}),
+            json!({"steps":21}),
+            json!({"action":42}),
+            json!({"force":"false"}),
+        ] {
+            assert!(
+                exec_undo(&args, dir.path(), &views, &undo, &mut Vec::new()).is_err(),
+                "{args}"
+            );
+        }
+        assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"keep");
+        assert_eq!(undo.lock().unwrap().len(), 1);
     }
 
     #[test]
