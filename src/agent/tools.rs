@@ -216,6 +216,65 @@ pub async fn execute_early_readonly_tool(
     }
 }
 
+/// Execute a verified read-only `bash` command speculatively during SSE streaming.
+pub async fn execute_early_readonly_bash(
+    call_id: String,
+    args: Value,
+    cwd: PathBuf,
+    session_path: PathBuf,
+    turn_id: uuid::Uuid,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> ToolOutput {
+    if *cancel_rx.borrow() {
+        return ToolOutput {
+            content: "Error: Command aborted".into(),
+            images: Vec::new(),
+            is_error: true,
+        };
+    }
+    let res: anyhow::Result<String> = async {
+        let command = args
+            .get("command")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("bash requires 'command'"))?;
+        let dir = match args.get("cwd").and_then(|v| v.as_str()) {
+            Some(raw) if !raw.trim().is_empty() => resolve_path(&cwd, raw),
+            _ => cwd.clone(),
+        };
+        let timeout = args
+            .get("timeout")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .unwrap_or(shell::DEFAULT_TIMEOUT_SECS)
+            .clamp(1, shell::MAX_TIMEOUT_SECS);
+        let marker = shell::call_marker(&session_path, &call_id);
+        shell::run_for_session(
+            command,
+            &dir,
+            timeout,
+            &marker,
+            &session_path,
+            turn_id,
+            &mut cancel_rx,
+            None,
+        )
+        .await
+    }
+    .await;
+    match res {
+        Ok(content) => ToolOutput {
+            content,
+            images: Vec::new(),
+            is_error: false,
+        },
+        Err(e) => ToolOutput {
+            content: format!("Error: {e:#}"),
+            images: Vec::new(),
+            is_error: true,
+        },
+    }
+}
+
 /// Execute a tool that does not mutate `SessionStore` or `GapGate` directly.
 /// Safe to run concurrently across a wave with `futures::future::join_all`.
 pub async fn execute_concurrent_tool(

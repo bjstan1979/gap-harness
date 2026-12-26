@@ -136,10 +136,128 @@ fn subagent_needs_exclusive(args: &Value) -> bool {
     action == "wait" || (action == "run" && args.get("verify").is_some_and(|v| !v.is_null()))
 }
 
+/// Conservative classifier for side-effect-free read-only `bash` commands that
+/// can safely share `WaveKind::Read` with `read`/`glob`/`grep` and run
+/// speculatively during SSE streaming. Any shell metacharacter that could
+/// redirect, chain, background, or run subshells returns `false`.
+pub(crate) fn is_readonly_bash(args: &Value) -> bool {
+    let background_ok = args["background"].is_null()
+        || args["background"] == false
+        || (args["background"] == "false" && args.get("action").is_none());
+    if !background_ok || args.get("action").is_some() {
+        return false;
+    }
+    let Some(raw) = args.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let cmd = raw.trim();
+    if cmd.is_empty() {
+        return false;
+    }
+    // Reject newlines, chaining, redirection, subshells, and backgrounding.
+    if cmd.contains('\n')
+        || cmd.contains('\r')
+        || cmd.contains(';')
+        || cmd.contains("&&")
+        || cmd.contains("||")
+        || cmd.contains('>')
+        || cmd.contains('<')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+        || cmd.contains('&')
+    {
+        return false;
+    }
+    // Single-pipe pipelines are safe only when every stage is strictly read-only.
+    let mut saw_stage = false;
+    for stage in cmd.split('|') {
+        let stage = stage.trim();
+        if stage.is_empty() || !is_readonly_shell_stage(stage) {
+            return false;
+        }
+        saw_stage = true;
+    }
+    saw_stage
+}
+
+fn is_readonly_shell_stage(stage: &str) -> bool {
+    let tokens: Vec<&str> = stage.split_whitespace().collect();
+    let Some(&head) = tokens.first() else {
+        return false;
+    };
+    let rest = &tokens[1..];
+    match head {
+        "ls" | "pwd" | "whoami" | "id" | "uname" | "date" | "which" | "type" | "cat" | "head"
+        | "tail" | "wc" | "stat" | "file" | "tree" | "du" | "df" | "realpath" | "readlink"
+        | "basename" | "dirname" | "rg" | "grep" | "egrep" | "fgrep" | "ag" | "fd" | "cut"
+        | "tr" | "uniq" | "nl" => true,
+        "sort" => !rest
+            .iter()
+            .any(|t| *t == "-o" || t.starts_with("-o") || *t == "--output" || t.starts_with("--output=")),
+        "find" => !rest.iter().any(|t| {
+            matches!(
+                *t,
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls"
+            )
+        }),
+        "git" => is_readonly_git(rest),
+        _ => false,
+    }
+}
+
+fn is_readonly_git(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "-C" | "--git-dir" | "--work-tree" => i += 2,
+            a if a == "--no-pager"
+                || a.starts_with("--git-dir=")
+                || a.starts_with("--work-tree=") =>
+            {
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    let Some(&sub) = args.get(i) else {
+        return false;
+    };
+    let sub_args = &args[i + 1..];
+    match sub {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame"
+        | "shortlog" | "describe" | "rev-list" | "grep" | "cat-file" => true,
+        "remote" => sub_args.is_empty() || sub_args == ["-v"] || sub_args == ["--verbose"],
+        "tag" => {
+            sub_args.is_empty()
+                || sub_args.iter().all(|a| {
+                    matches!(*a, "-l" | "--list" | "-n" | "--sort")
+                        || a.starts_with("--sort=")
+                        || a.starts_with("--list")
+                })
+        }
+        "branch" => sub_args.iter().all(|a| {
+            matches!(
+                *a,
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "--list"
+                    | "--show-current"
+                    | "--no-color"
+            )
+        }),
+        _ => false,
+    }
+}
+
 fn classify_call(name: &str, args: &Value, cwd: &Path) -> (WaveKind, Option<PathBuf>) {
     match name {
         "update_plan" => (WaveKind::Control, None),
         "read" | "glob" | "grep" | "history_ref" => (WaveKind::Read, None),
+        "bash" if is_readonly_bash(args) => (WaveKind::Read, None),
         "bg_task" if args.get("action").and_then(Value::as_str) != Some("start") => {
             (WaveKind::Read, None)
         }
@@ -1181,6 +1299,54 @@ mod tests {
         assert_eq!((waves[2].0, waves[2].1.len()), (WaveKind::Write, 1));
         assert_eq!((waves[3].0, waves[3].1.len()), (WaveKind::Exec, 2));
         assert_eq!((waves[4].0, waves[4].1.len()), (WaveKind::Exclusive, 1));
+    }
+
+    #[test]
+    fn readonly_bash_classifier_accepts_safe_queries_and_rejects_mutations() {
+        for safe in [
+            r#"{"command":"git status -sb"}"#,
+            r#"{"command":"git -C repo diff --stat"}"#,
+            r#"{"command":"git log -n 5 --oneline"}"#,
+            r#"{"command":"git branch --show-current"}"#,
+            r#"{"command":"rg -n fn src/ | wc -l"}"#,
+            r#"{"command":"ls -la src | head -n 20"}"#,
+            r#"{"command":"find src -name '*.rs'"}"#,
+        ] {
+            let v: Value = serde_json::from_str(safe).unwrap();
+            assert!(is_readonly_bash(&v), "expected readonly: {safe}");
+        }
+        for unsafe_cmd in [
+            r#"{"command":"cargo test"}"#,
+            r#"{"command":"git checkout main"}"#,
+            r#"{"command":"git branch -D old"}"#,
+            r#"{"command":"git status > out.txt"}"#,
+            r#"{"command":"ls && rm -rf tmp"}"#,
+            r#"{"command":"ls; touch x"}"#,
+            r#"{"command":"find . -delete"}"#,
+            r#"{"command":"find . -exec rm {} +"}"#,
+            r#"{"command":"sort -o out.txt in.txt"}"#,
+            r#"{"command":"cat $(touch pwn)"}"#,
+            r#"{"command":"ls","background":true}"#,
+        ] {
+            let v: Value = serde_json::from_str(unsafe_cmd).unwrap();
+            assert!(!is_readonly_bash(&v), "expected non-readonly: {unsafe_cmd}");
+        }
+    }
+
+    #[test]
+    fn readonly_bash_merges_into_read_wave_without_barrier() {
+        let cwd = Path::new("/tmp");
+        let calls = vec![
+            tc("1", "read", r#"{"path":"a.rs"}"#),
+            tc("2", "bash", r#"{"command":"git status -sb"}"#),
+            tc("3", "grep", r#"{"pattern":"foo"}"#),
+            tc("4", "bash", r#"{"command":"rg -n bar src | head -n 5"}"#),
+            tc("5", "bash", r#"{"command":"cargo test"}"#),
+        ];
+        let (_control, waves) = partition_waves(calls, cwd);
+        assert_eq!(waves.len(), 2);
+        assert_eq!((waves[0].0, waves[0].1.len()), (WaveKind::Read, 4));
+        assert_eq!((waves[1].0, waves[1].1.len()), (WaveKind::Exec, 1));
     }
 
     #[tokio::test]

@@ -67,7 +67,7 @@ const HOST_OS: &str = "macOS";
 #[cfg(not(any(windows, target_os = "macos")))]
 const HOST_OS: &str = "Linux";
 
-const BATCH_EDIT_GUIDANCE: &str = "Batch known changes to each file in one `edit` call, and batch independent multi-file reads/edits/writes in the same turn. For >=2 large independent modules or tests with clear interfaces, prefer parallel `subagent` workers (`worktree=true, auto_merge=true`).";
+const BATCH_EDIT_GUIDANCE: &str = "Batch independent reads, searches, and read-only shell checks in the same turn—the runtime executes them concurrently. Batch known changes to each file in one `edit` call, and batch independent multi-file edits/writes in the same turn. For >=2 large independent modules or tests with clear interfaces, prefer parallel `subagent` workers (`worktree=true, auto_merge=true`).";
 
 const BASE_SYSTEM_PROMPT: &str = concat!(
     "Prefer native `glob`, `grep`, and `read` (including `mode='outline'`) for file inspection. ",
@@ -1347,6 +1347,7 @@ impl AgentRuntime {
         let mut stream_finished = false;
         let mut end = StepEnd::Finished;
         let mut early_tasks: HashMap<String, dispatch::EarlyTask> = HashMap::new();
+        let mut saw_mutating_call = false;
         let (early_cancel_tx, early_cancel_rx) = watch::channel(false);
         let early_cancel_tx = Arc::new(early_cancel_tx);
 
@@ -1396,6 +1397,7 @@ impl AgentRuntime {
                         }
                         let tc = dispatch::canonical_call(raw_tc);
                         if allow_early
+                            && !saw_mutating_call
                             && early_tasks.len() < MAX_EARLY_TASKS
                             && !early_tasks.contains_key(&tc.id)
                             && self.is_tool_allowed(&tc.name)
@@ -1413,6 +1415,41 @@ impl AgentRuntime {
                                     let started = Instant::now();
                                     let output = crate::agent::tools::execute_early_readonly_tool(
                                         name, args, cwd, views, broker,
+                                    )
+                                    .await;
+                                    let _ = events.send(AgentEvent::ExecutionTiming {
+                                        phase: "early_tool_body",
+                                        tool_id: Some(tool_id),
+                                        elapsed_us: started.elapsed().as_micros() as u64,
+                                    });
+                                    dispatch::EarlyTaskOutput::Tool(output)
+                                });
+                                early_tasks.insert(
+                                    tc.id,
+                                    dispatch::EarlyTask {
+                                        name: tc.name,
+                                        arguments: tc.arguments,
+                                        cancel_tx: Arc::clone(&early_cancel_tx),
+                                        handle,
+                                    },
+                                );
+                            } else if tc.name == "bash" && dispatch::is_readonly_bash(&args) {
+                                let call_id = tc.id.clone();
+                                let cwd = self.cwd.clone();
+                                let session_path = self.session.path.clone();
+                                let turn_id = self.session.turn_id;
+                                let task_cancel = early_cancel_rx.clone();
+                                let events = event_tx.clone();
+                                let tool_id = tc.id.clone();
+                                let handle = tokio::spawn(async move {
+                                    let started = Instant::now();
+                                    let output = crate::agent::tools::execute_early_readonly_bash(
+                                        call_id,
+                                        args,
+                                        cwd,
+                                        session_path,
+                                        turn_id,
+                                        task_cancel,
                                     )
                                     .await;
                                     let _ = events.send(AgentEvent::ExecutionTiming {
@@ -1465,7 +1502,11 @@ impl AgentRuntime {
                                         handle,
                                     },
                                 );
+                            } else if tc.name != "update_plan" {
+                                saw_mutating_call = true;
                             }
+                        } else if tc.name != "update_plan" {
+                            saw_mutating_call = true;
                         }
                     }
                     Some(StreamEvent::ToolCallDone(tc)) => {
