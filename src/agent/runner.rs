@@ -67,6 +67,9 @@ const HOST_OS: &str = "macOS";
 const HOST_OS: &str = "Linux";
 
 const BASE_SYSTEM_PROMPT: &str = concat!(
+    "Minimize total time to a correct, verified result. Weigh the expected benefit of each additional model round trip or tool call against its cost. ",
+    "Before expanding verification, identify what remaining risk could materially affect the user. ",
+    "Deliver promptly once the evidence supports the user's requirements and no material risk remains unresolved. ",
     "Prefer native `glob`, `grep`, and `read` (including `mode='outline'`) for file inspection. ",
     "Keep tightly coupled changes together. Batch known changes to each file in one `edit` call. ",
     "Send independent tool calls together in the same response so they can run in parallel. ",

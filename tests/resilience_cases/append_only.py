@@ -60,9 +60,14 @@ def worker_instructions_survive_workspace_changes(lab):
     lab.run([[call("subagent", name="snapshot", mode="worker", worktree=False,
                    prompt="Create added.txt and report back"), DONE],
              [bash("touch added.txt"), DONE], OK, OK])
-    _, first, second, _ = lab.bodies
+    parent, first, second, resumed = lab.bodies
+    system = parent["input"][0]["content"][0]["text"]
+    assert "model round trip or tool call" in system
+    assert "remaining risk" in system and "evidence supports" in system
+    assert resumed["input"][0] == parent["input"][0]
     assert (lab.wd / "added.txt").exists()
     worker = first["input"][0]["content"][0]["text"]
+    assert "model round trip or tool call" not in worker
     assert "Batch known changes" in worker and "same response" in worker
     assert "Delegate substantial" not in worker
     assert "initial.txt" in str(first["input"][0]), "missing worker workspace snapshot"
