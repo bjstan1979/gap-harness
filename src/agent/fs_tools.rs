@@ -5,7 +5,7 @@
 
 use crate::agent::tools::resolve_path;
 use anyhow::{Context, Result, ensure};
-use globset::{Glob, GlobBuilder, GlobMatcher};
+use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde_json::Value;
@@ -31,9 +31,8 @@ fn compile_glob(pattern: &str) -> Result<GlobMatcher> {
         normalized
     };
     let glob = GlobBuilder::new(&effective)
-        .literal_separator(false)
+        .literal_separator(true)
         .build()
-        .or_else(|_| Glob::new(trimmed))
         .with_context(|| format!("Invalid glob pattern: {pattern}"))?;
     Ok(glob.compile_matcher())
 }
@@ -254,7 +253,7 @@ pub fn exec_grep(args: &Value, cwd: &Path) -> Result<String> {
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
-        if !re.is_match(text) {
+        if !text.lines().any(|line| re.is_match(line)) {
             continue;
         }
         matched_files += 1;
@@ -301,7 +300,11 @@ pub fn exec_grep(args: &Value, cwd: &Path) -> Result<String> {
                         if last_printed.is_some_and(|p| j <= p) {
                             continue;
                         }
-                        let sep = if j == idx { ':' } else { '-' };
+                        let sep = if j == idx || (j > idx && re.is_match(l)) {
+                            ':'
+                        } else {
+                            '-'
+                        };
                         out_lines.push(format!(
                             "{rel}:{}{sep} {}",
                             j + 1,
@@ -446,6 +449,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn grep_matches_per_line_in_every_mode_and_marks_adjacent_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a"), "header\r\nfoo\r\nfoo\r\n").unwrap();
+        for (mode, expected) in [
+            ("files", "a"),
+            ("count", "a: 2"),
+            ("matches", "a:1- header\na:2: foo\na:3: foo"),
+        ] {
+            let result = exec_grep(
+                &json!({"pattern":"^foo$", "mode":mode, "context":1}),
+                dir.path(),
+            )
+            .unwrap();
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
     fn glob_matches_files_and_skips_git() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("src/sub")).unwrap();
@@ -458,6 +479,14 @@ mod tests {
         assert!(out.contains("src/main.rs"));
         assert!(out.contains("src/sub/lib.rs"));
         assert!(!out.contains(".git"));
+        assert_eq!(
+            exec_glob(&json!({"pattern":"src/*.rs"}), dir.path()).unwrap(),
+            "src/main.rs"
+        );
+        assert_eq!(
+            exec_glob(&json!({"pattern":"src/**/*.rs"}), dir.path()).unwrap(),
+            out
+        );
     }
 
     #[test]
