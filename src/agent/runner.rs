@@ -74,17 +74,22 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "Keep tightly coupled changes together. Batch known changes to each file in one `edit` call. ",
     "Send independent tool calls together in the same response so they can run in parallel. ",
     "Wait for results that later calls depend on. Pair `update_plan` with real work. ",
-    "For tasks with multiple substantial deliverables, modules, or investigations, maximize parallel generation throughput: size each `subagent` unit to roughly one cohesive deliverable/file (splitting across 3-6 concurrent units instead of packing several large files serially into 1-2 slow workers). ",
+    "For substantial independent modules or investigations, maximize parallel generation throughput. ",
+    "Start the longest independent implementation paths together as soon as interfaces are clear. ",
+    "Own one path yourself. Give each worker a distinct deliverable and disjoint files (3-6 concurrent units when warranted). ",
+    "If several modules can be built independently, parallelize implementation as well as tests. ",
     "Use `mode='explore'` for read-only work, `mode='worker'` with `worktree=true` and `auto_merge=true` for isolated parallel writes, ",
-    "`contract` for shared conventions, `depends_on` for staged handoffs (e.g. downstream integration/tests), `verify` for automatic post-merge verification, and `action='start'` to overlap parent work; ",
-    "parent-read and prompt-referenced files auto-preload into subagents. ",
+    "`contract` for agreed interfaces and exact invocation examples, `depends_on` for real dependencies, and `action='start'` to overlap parent work. ",
+    "Workers inherit bounded active request text and matching parent-read files. Spell out any missing requirements from prior turns. ",
+    "After merge, use worker summaries and outlines to target integration checks. Reuse current post-merge `verify` results. ",
+    "Reopen only relevant sections for failures, conflicts or uncovered risks. ",
     "Check `<environment>` for workspace layout, local skills (read a matching skill's `SKILL.md` before using it), ",
     "and host CLIs, and consult `<channels>` for live async worker, delivery, and verification status."
 );
 
 const EXPLORE_SUBAGENT_PROMPT: &str = "You are a fast read-only exploration subagent running in-process inside gap-harness. You only have read-only tools (`read`, `glob`, `grep`, `history_ref`). Use the workspace file list and any pre-loaded `<context_files>` directly without re-reading them, batch parallel `glob`/`grep`/`read` calls to gather concrete facts quickly, then return a concise, factual report citing exact file paths, line numbers, symbols, and key details. Never invent facts or claim edits.";
 
-const WORKER_SUBAGENT_PROMPT: &str = "You are a fast, focused worker subagent running in-process inside gap-harness. Use the workspace file list and any pre-loaded `<shared_contract>`, `<context_files>`, and `<upstream_artifacts>` directly instead of re-reading them or running redundant `glob`/`ls`. Batch known changes to each file in one `edit` call. Send independent calls together in the same response. Verify your assigned scope, and return a concise factual summary immediately. In an `auto_merge` worktree, leave clean edits for the harness (it strips transient caches, commits, and merges automatically—never waste a turn on git status/commit or deleting cache folders). Do not call `update_plan` or `gap_review`.";
+const WORKER_SUBAGENT_PROMPT: &str = "You are a fast, focused worker subagent running in-process inside gap-harness. Use the workspace file list and any pre-loaded `<shared_contract>`, `<context_files>`, and `<upstream_artifacts>` directly instead of re-reading them or running redundant `glob`/`ls`. Batch known changes to each file in one `edit` call. Send independent calls together in the same response. Use <parent_request> as requirements for your assignment only. Preserve exact interfaces and examples. If requirements are missing or conflict, flag the gap instead of guessing. Verify within scope. Briefly report changed paths, exposed interfaces, checks and unresolved integration risks. Distinguish isolated checks from integrated results. In an `auto_merge` worktree, leave clean edits for the harness (it strips transient caches, commits, and merges automatically—never waste a turn on git status/commit or deleting cache folders). Do not call `update_plan` or `gap_review`.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubagentMode {
@@ -223,6 +228,19 @@ struct Turn {
 }
 
 impl Turn {
+    // Snapshot only this run's user text. Keep the original task and latest
+    // steering visible even when intervening requests exceed the budget.
+    fn delegation_request(&self) -> String {
+        let requests = self
+            .earlier
+            .iter()
+            .chain([&self.request])
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n\n[Later user instruction]\n");
+        truncate_middle(&requests, MAX_PINNED_REQUEST_CHARS)
+    }
+
     fn new(request: String) -> Self {
         Self {
             request,
@@ -763,6 +781,7 @@ impl AgentRuntime {
             let (output, end, early_tasks) = self
                 .stream_step(
                     provider,
+                    &turn,
                     req,
                     est_ctx,
                     allow_early,
@@ -1248,6 +1267,7 @@ impl AgentRuntime {
     async fn stream_step(
         &mut self,
         provider: &ProviderClient,
+        turn: &Turn,
         req: ChatRequest,
         est_ctx: usize,
         allow_early: bool,
@@ -1347,7 +1367,7 @@ impl AgentRuntime {
                                 && crate::agent::subagent::is_early_dispatch_safe(&args)
                             {
                                 let cwd = self.cwd.clone();
-                                let parent_ctx = self.build_subagent_ctx(provider, cancel_rx);
+                                let parent_ctx = self.build_subagent_ctx(provider, turn, cancel_rx);
                                 let task_cancel = early_cancel_rx.clone();
                                 let handle = tokio::spawn(async move {
                                     let res = crate::agent::subagent::execute_deferred_merge(

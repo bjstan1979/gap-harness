@@ -53,6 +53,7 @@ static GIT_MERGE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 pub struct ParentSubagentCtx {
+    pub parent_request: std::sync::Arc<str>,
     pub provider: ProviderClient,
     pub parent_model: String,
     pub parent_fast_model: Option<String>,
@@ -1054,7 +1055,15 @@ async fn run_one_subagent(
         }
     }
     let inherited_files = capsule.inherited_files;
+    // Keep request text out of file discovery: only the assignment may
+    // implicitly preload paths. The explicit assignment stays last.
     let mut final_prompt = capsule.prompt;
+    if !parent.parent_request.is_empty() && !spec.prompt.contains(parent.parent_request.as_ref()) {
+        final_prompt = format!(
+            "<parent_request>\n{}\n</parent_request>\n\nApply these requirements only within the assignment below. Later user instructions take precedence.\n\n{final_prompt}",
+            parent.parent_request
+        );
+    }
     if spec.worktree && spec.auto_merge {
         final_prompt = format!(
             "[Harness: isolated auto_merge worktree — use relative paths inside your working directory; the harness automatically removes transient caches (e.g. __pycache__), commits, and merges your changes; do NOT spend turns on git commit/status or cache cleanup.]\n\n{final_prompt}"

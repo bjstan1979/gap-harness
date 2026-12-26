@@ -200,7 +200,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".into(),
-            description: "Run 1..12 in-process subagents or a critical-path DAG (up to 6 concurrent streams). action: 'run' (default), 'start' (async), 'status', 'wait', 'cancel'. mode: 'explore' or 'worker' (fast adaptive effort). Use worktree=true + auto_merge=true for parallel writes, contract for shared specs, depends_on for staged handoffs, verify for post-merge check. Parent-read files auto-inherit.".into(),
+            description: "Run 1..12 tasks or a critical-path DAG (6 concurrent). action: run (default), start (async), status, wait, cancel. mode: explore or worker. Use worktree=true + auto_merge=true for parallel writes, depends_on for dependencies. Inherits active user text and matching parent-read files. Start independent modules together.".into(),
             parameters: {
                 let task_item = json!({
                     "type": "object",
@@ -238,7 +238,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                         "auto_merge": { "type": "boolean" },
                         "branch": { "type": "string" },
                         "context_files": { "type": "array", "items": { "type": "string" } },
-                        "contract": { "description": "Shared contract string/object injected into all units" },
+                        "contract": { "description": "Shared interfaces, schemas, CLI examples and ownership decisions for all units" },
                         "verify": { "description": "Optional post-merge check command string or {command,cwd?,timeout?}" },
                         "max_calls": { "type": "integer" },
                         "tasks": {

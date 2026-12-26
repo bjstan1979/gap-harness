@@ -57,9 +57,11 @@ def failed_request_retries_keep_the_runtime_frame(lab):
 @case
 def worker_instructions_survive_workspace_changes(lab):
     (lab.wd / "initial.txt").touch()
+    request = "Support python3 cli.py DB --batch and preserve the legacy CLI."
     lab.run([[call("subagent", name="snapshot", mode="worker", worktree=False,
+                   contract="Use JSON lines",
                    prompt="Create added.txt and report back"), DONE],
-             [bash("touch added.txt"), DONE], OK, OK])
+             [bash("touch added.txt"), DONE], OK, OK], prompt=request)
     parent, first, second, resumed = lab.bodies
     system = parent["input"][0]["content"][0]["text"]
     assert "model round trip or tool call" in system
@@ -67,7 +69,14 @@ def worker_instructions_survive_workspace_changes(lab):
     assert resumed["input"][0] == parent["input"][0]
     assert (lab.wd / "added.txt").exists()
     worker = first["input"][0]["content"][0]["text"]
+    assert "longest independent implementation paths" in system
+    assert "Reuse current post-merge" in system
     assert "model round trip or tool call" not in worker
+    assert "isolated checks" in worker
+    user = [part["text"] for item in first["input"] if item.get("role") == "user"
+            for part in item["content"] if "text" in part and request in part["text"]]
+    assert len(user) == 1 and f"<parent_request>\n{request}\n</parent_request>" in user[0]
+    assert "Use JSON lines" in user[0] and "Create added.txt" in user[0]
     assert "Batch known changes" in worker and "same response" in worker
     assert "maximize parallel generation throughput" not in worker
     assert "initial.txt" in str(first["input"][0]), "missing worker workspace snapshot"

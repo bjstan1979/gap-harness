@@ -176,10 +176,12 @@ impl AgentRuntime {
     pub(super) fn build_subagent_ctx(
         &self,
         provider: &ProviderClient,
+        turn: &Turn,
         cancel: &watch::Receiver<bool>,
     ) -> ParentSubagentCtx {
         ParentSubagentCtx {
             provider: provider.clone(),
+            parent_request: turn.delegation_request().into(),
             parent_model: self.model.clone(),
             parent_fast_model: self.fast_model.clone(),
             parent_context_window: self.context_window,
@@ -355,7 +357,7 @@ impl AgentRuntime {
         &mut self,
         provider: Option<&ProviderClient>,
         tool_calls: Vec<ToolCall>,
-        (_turn, budget): (&Turn, &mut TurnBudget),
+        (turn, budget): (&Turn, &mut TurnBudget),
         event_tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel_rx: &mut watch::Receiver<bool>,
         mut early_tasks: HashMap<String, EarlyTask>,
@@ -381,7 +383,7 @@ impl AgentRuntime {
             }
             let orig_idx = item.orig_idx;
             let (msg, verify_failed) = self
-                .run_exclusive_item(provider, item, budget, event_tx, cancel_rx)
+                .run_exclusive_item(provider, item, (turn, budget), event_tx, cancel_rx)
                 .await?;
             if verify_failed || matches!(&msg, ChatMessage::Tool { is_error: true, .. }) {
                 had_error = true;
@@ -429,7 +431,7 @@ impl AgentRuntime {
                     }
                     let orig_idx = item.orig_idx;
                     let (msg, verify_failed) = self
-                        .run_exclusive_item(provider, item, budget, event_tx, cancel_rx)
+                        .run_exclusive_item(provider, item, (turn, budget), event_tx, cancel_rx)
                         .await?;
                     if verify_failed || matches!(&msg, ChatMessage::Tool { is_error: true, .. }) {
                         had_error = true;
@@ -526,7 +528,9 @@ impl AgentRuntime {
 
             let channels_ref = &self.channels;
             let outputs: Vec<ToolOutput> = {
-                let subagent_ctx = provider.map(|prov| self.build_subagent_ctx(prov, cancel_rx));
+                let subagent_ctx = provider
+                    .filter(|_| wave.iter().any(|item| item.tc.name == "subagent"))
+                    .map(|prov| self.build_subagent_ctx(prov, turn, cancel_rx));
                 let env = SharedToolEnv {
                     cwd: &self.cwd,
                     views: &self.views,
@@ -687,7 +691,7 @@ impl AgentRuntime {
         &mut self,
         provider: Option<&ProviderClient>,
         item: PreparedCall,
-        budget: &mut TurnBudget,
+        (turn, budget): (&Turn, &mut TurnBudget),
         event_tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel_rx: &mut watch::Receiver<bool>,
     ) -> Result<(ChatMessage, bool)> {
@@ -756,7 +760,7 @@ impl AgentRuntime {
         let (mut out, undone_paths) = match decision {
             GateDecision::Allow if item.tc.name == "subagent" => match provider {
                 Some(prov) => {
-                    let parent_ctx = self.build_subagent_ctx(prov, cancel_rx);
+                    let parent_ctx = self.build_subagent_ctx(prov, turn, cancel_rx);
                     match subagent::execute_parent_owned(
                         &item.tc.id,
                         &args,

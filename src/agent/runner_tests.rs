@@ -163,6 +163,18 @@ fn a_request_counts_as_present_only_when_it_stands_on_its_own() {
 }
 
 #[test]
+fn delegation_bounds_long_unicode_requests_and_keeps_latest_steering() {
+    let mut turn = Turn::new("Now use --batch".into());
+    turn.earlier.push(format!(
+        "Original: {}",
+        "例".repeat(MAX_PINNED_REQUEST_CHARS)
+    ));
+    let text = turn.delegation_request();
+    assert!(text.starts_with("Original: ") && text.ends_with("Now use --batch"));
+    assert!(text.contains("chars omitted") && text.chars().count() < MAX_PINNED_REQUEST_CHARS + 80);
+}
+
+#[test]
 fn an_interjection_keeps_the_task_and_what_was_done_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut rt = test_runtime(dir.path());
@@ -184,6 +196,10 @@ fn an_interjection_keeps_the_task_and_what_was_done_for_it() {
         .begin_user_request("keep the old API".into(), &tx, true)
         .unwrap();
     assert_eq!(turn.earlier, ["port the parser"]);
+    assert_eq!(
+        turn.delegation_request(),
+        "port the parser\n\n[Later user instruction]\nkeep the old API"
+    );
     let snap = rt.gate.tracker.snapshot(&cwd, None, None);
     assert_eq!(snap.modified_via_tools, ["parser.rs"]);
 

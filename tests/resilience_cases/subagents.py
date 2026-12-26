@@ -196,7 +196,10 @@ def failed_auto_merge_worker(lab, scenario):
             return [call("subagent", action="wait"), DONE]
         return OK
 
-    lab.run([reply] * 8)
+    request = "Preserve --batch in the generated draft"
+    lab.run([reply] * 8, prompt=request)
+    workers = [b for b in lab.bodies if not any(t["name"] == "subagent" for t in b.get("tools", []))]
+    assert workers and all(request in str(b["input"]) for b in workers)
     result = json.loads(lab.output())
     if scenario == "async":
         assert result["collected"] == 1, result
