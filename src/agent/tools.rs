@@ -418,7 +418,7 @@ pub fn finalize_tool_result(
     undone_paths: &[PathBuf],
     cwd: &Path,
     gate: &mut GapGate,
-    session: &mut SessionStore,
+    mut persist_boundary: impl FnMut(crate::gap::evidence::BoundaryEvent),
 ) {
     if !undone_paths.is_empty() {
         gate.tracker.on_files_undone(undone_paths, cwd);
@@ -443,9 +443,7 @@ pub fn finalize_tool_result(
         crate::gap::evidence::detect_boundary_event(name, evidence_args, output.is_error, cwd)
     {
         event.time_ms = crate::gap::gate::now_ms();
-        let _ = session.append(SessionPayload::BoundaryEvent {
-            event: event.clone(),
-        });
+        persist_boundary(event.clone());
         gate.record_boundary_event(event);
     }
     if gate.reviewing
@@ -479,7 +477,9 @@ pub async fn execute_tool(
         &undone_paths,
         ctx.cwd,
         ctx.gate,
-        ctx.session,
+        |event| {
+            let _ = ctx.session.append(SessionPayload::BoundaryEvent { event });
+        },
     );
     output
 }

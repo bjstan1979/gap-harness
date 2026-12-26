@@ -688,6 +688,36 @@ fn large_pastes_expand_in_single_pass_without_corrupting_embedded_markers() {
 }
 
 #[test]
+fn out_of_order_completion_updates_one_block_and_keeps_the_other_running() {
+    let mut app = AppState::new(
+        PathBuf::from("/tmp"),
+        ProviderKind::Codex,
+        "gpt-5".into(),
+        "gap: auto".into(),
+    );
+    for (id, name) in [("slow", "bash"), ("fast", "read")] {
+        app.apply_agent_event(AgentEvent::ToolCallStart {
+            id: id.into(),
+            name: name.into(),
+            args: serde_json::json!({}),
+            args_preview: "{}".into(),
+        });
+    }
+    app.apply_agent_event(AgentEvent::ToolCallEnd {
+        id: "fast".into(),
+        name: "read".into(),
+        is_error: false,
+        output_preview: "ready".into(),
+        output: "ready".into(),
+    });
+    assert!(matches!(&app.ui_state, AgentUiState::ToolUse(name) if name == "bash"));
+    assert!(app.blocks.iter().any(|block| matches!(block,
+        UiBlock::Tool { id, done: false, .. } if id == "slow")));
+    assert!(app.blocks.iter().any(|block| matches!(block,
+        UiBlock::Tool { id, done: true, output, .. } if id == "fast" && output == "ready")));
+}
+
+#[test]
 fn transcript_cache_matches_full_rebuild_on_same_length_tool_replace_and_turn_done() {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;

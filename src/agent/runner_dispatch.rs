@@ -5,8 +5,76 @@ use crate::agent::tools::{
     ExclusiveToolContext, SharedToolEnv, execute_concurrent_tool, execute_exclusive_tool,
     finalize_tool_result, resolve_path,
 };
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::Instant;
+
+fn emit_timing(
+    events: &mpsc::UnboundedSender<AgentEvent>,
+    phase: &'static str,
+    tool_id: Option<&str>,
+    started: Instant,
+) {
+    let _ = events.send(AgentEvent::ExecutionTiming {
+        phase,
+        tool_id: tool_id.map(str::to_owned),
+        elapsed_us: started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+    });
+}
+
+fn timed<T>(
+    events: &mpsc::UnboundedSender<AgentEvent>,
+    phase: &'static str,
+    tool_id: Option<&str>,
+    operation: impl FnOnce() -> T,
+) -> T {
+    let started = Instant::now();
+    let result = operation();
+    emit_timing(events, phase, tool_id, started);
+    result
+}
+
+/// Keep boundary journal writes in their original order without counting them
+/// as evidence collection as well.
+fn time_finalization(
+    events: &mpsc::UnboundedSender<AgentEvent>,
+    id: &str,
+    session: &mut SessionStore,
+    finalize: impl FnOnce(&mut dyn FnMut(crate::gap::evidence::BoundaryEvent)),
+) {
+    let started = Instant::now();
+    let mut persist_elapsed = std::time::Duration::ZERO;
+    finalize(&mut |event| {
+        let started = Instant::now();
+        let _ = session.append(SessionPayload::BoundaryEvent { event });
+        let elapsed = started.elapsed();
+        persist_elapsed += elapsed;
+        let _ = events.send(AgentEvent::ExecutionTiming {
+            phase: "persistence",
+            tool_id: Some(id.to_owned()),
+            elapsed_us: elapsed.as_micros() as u64,
+        });
+    });
+    let _ = events.send(AgentEvent::ExecutionTiming {
+        phase: "evidence",
+        tool_id: Some(id.to_owned()),
+        elapsed_us: started
+            .elapsed()
+            .saturating_sub(persist_elapsed)
+            .as_micros() as u64,
+    });
+}
+
+fn emit_tool_end(events: &mpsc::UnboundedSender<AgentEvent>, call: &ToolCall, out: &ToolOutput) {
+    let _ = events.send(AgentEvent::ToolCallEnd {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        is_error: out.is_error,
+        output: out.content.clone(),
+        output_preview: compact_preview(&out.content, 120),
+    });
+}
 
 pub(super) enum EarlyTaskOutput {
     Tool(ToolOutput),
@@ -196,17 +264,33 @@ impl AgentRuntime {
     }
 
     pub(super) fn ingest_merged_files(&mut self) -> Result<bool> {
+        self.ingest_merged_files_with_timing(None)
+    }
+
+    fn ingest_merged_files_with_timing(
+        &mut self,
+        timing: Option<(&mpsc::UnboundedSender<AgentEvent>, Option<&str>)>,
+    ) -> Result<bool> {
         let merged_files = self.channels.drain_merged_files();
         if merged_files.is_empty() {
             return Ok(false);
         }
-        self.session.append(SessionPayload::WorkerChanges {
+        let started = Instant::now();
+        let append = self.session.append(SessionPayload::WorkerChanges {
             paths: merged_files.clone(),
-        })?;
+        });
+        if let Some((events, id)) = timing {
+            emit_timing(events, "persistence", id, started);
+        }
+        append?;
         if self.gate.armed && self.gate.enable_evidence {
+            let started = Instant::now();
             self.gate
                 .tracker
                 .record_external_modifications(&merged_files, &self.cwd);
+            if let Some((events, id)) = timing {
+                emit_timing(events, "evidence", id, started);
+            }
         }
         if self.subagent_mode == SubagentMode::Root {
             let abs_paths: Vec<PathBuf> = merged_files
@@ -337,12 +421,19 @@ impl AgentRuntime {
         session: &mut SessionStore,
         slots: &mut [Option<ChatMessage>],
         next_persist: &mut usize,
+        events: &mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<()> {
         while *next_persist < slots.len() {
             let Some(msg) = slots[*next_persist].take() else {
                 break;
             };
-            session.append(SessionPayload::Message { message: msg })?;
+            let ChatMessage::Tool { tool_call_id, .. } = &msg else {
+                unreachable!("only tool messages enter ordered slots");
+            };
+            let id = tool_call_id.clone();
+            timed(events, "persistence", Some(&id), || {
+                session.append(SessionPayload::Message { message: msg })
+            })?;
             *next_persist += 1;
         }
         Ok(())
@@ -363,6 +454,9 @@ impl AgentRuntime {
         mut early_tasks: HashMap<String, EarlyTask>,
         mut steered: impl FnMut() -> bool,
     ) -> Result<(bool, bool)> {
+        // Scheduling wait measures time from batch entry to admission (including any
+        // preceding waves), not time spent inside the tool or waiting for ordered writes.
+        let queued_at = Instant::now();
         let total = tool_calls.len();
         let (control_calls, waves) = partition_waves(tool_calls, &self.cwd);
         let mut slots: Vec<Option<ChatMessage>> = vec![None; total];
@@ -376,20 +470,32 @@ impl AgentRuntime {
                 return Ok((true, had_error));
             }
             if steered() {
-                let msg = skipped_tool_message(&item, event_tx);
+                let msg = skipped_tool_message(&item, event_tx, queued_at);
                 slots[item.orig_idx] = Some(msg);
-                Self::flush_ordered_slots(&mut self.session, &mut slots, &mut next_persist)?;
+                Self::flush_ordered_slots(
+                    &mut self.session,
+                    &mut slots,
+                    &mut next_persist,
+                    event_tx,
+                )?;
                 continue;
             }
             let orig_idx = item.orig_idx;
             let (msg, verify_failed) = self
-                .run_exclusive_item(provider, item, (turn, budget), event_tx, cancel_rx)
+                .run_exclusive_item(
+                    provider,
+                    item,
+                    (turn, budget),
+                    event_tx,
+                    cancel_rx,
+                    queued_at,
+                )
                 .await?;
             if verify_failed || matches!(&msg, ChatMessage::Tool { is_error: true, .. }) {
                 had_error = true;
             }
             slots[orig_idx] = Some(msg);
-            Self::flush_ordered_slots(&mut self.session, &mut slots, &mut next_persist)?;
+            Self::flush_ordered_slots(&mut self.session, &mut slots, &mut next_persist, event_tx)?;
         }
 
         // 2. Execute data & barrier waves.
@@ -404,9 +510,14 @@ impl AgentRuntime {
                         early.handle.abort();
                     }
                     let orig_idx = item.orig_idx;
-                    slots[orig_idx] = Some(skipped_tool_message(&item, event_tx));
+                    slots[orig_idx] = Some(skipped_tool_message(&item, event_tx, queued_at));
                 }
-                Self::flush_ordered_slots(&mut self.session, &mut slots, &mut next_persist)?;
+                Self::flush_ordered_slots(
+                    &mut self.session,
+                    &mut slots,
+                    &mut next_persist,
+                    event_tx,
+                )?;
                 continue;
             }
 
@@ -421,23 +532,36 @@ impl AgentRuntime {
                             early.handle.abort();
                         }
                         let orig_idx = item.orig_idx;
-                        slots[orig_idx] = Some(skipped_tool_message(&item, event_tx));
+                        slots[orig_idx] = Some(skipped_tool_message(&item, event_tx, queued_at));
                         Self::flush_ordered_slots(
                             &mut self.session,
                             &mut slots,
                             &mut next_persist,
+                            event_tx,
                         )?;
                         continue;
                     }
                     let orig_idx = item.orig_idx;
                     let (msg, verify_failed) = self
-                        .run_exclusive_item(provider, item, (turn, budget), event_tx, cancel_rx)
+                        .run_exclusive_item(
+                            provider,
+                            item,
+                            (turn, budget),
+                            event_tx,
+                            cancel_rx,
+                            queued_at,
+                        )
                         .await?;
                     if verify_failed || matches!(&msg, ChatMessage::Tool { is_error: true, .. }) {
                         had_error = true;
                     }
                     slots[orig_idx] = Some(msg);
-                    Self::flush_ordered_slots(&mut self.session, &mut slots, &mut next_persist)?;
+                    Self::flush_ordered_slots(
+                        &mut self.session,
+                        &mut slots,
+                        &mut next_persist,
+                        event_tx,
+                    )?;
                 }
                 continue;
             }
@@ -475,6 +599,7 @@ impl AgentRuntime {
                     }
                     decisions.push(None);
                     claimed.push(None);
+                    emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
                     continue;
                 }
                 let decision = if !self.is_tool_allowed(&item.tc.name) {
@@ -505,13 +630,16 @@ impl AgentRuntime {
                     claimed.push(early);
                 }
                 decisions.push(Some(decision));
+                emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
             }
 
             if charged_any {
-                budget.save(&mut self.session)?;
+                timed(event_tx, "persistence", None, || {
+                    budget.save(&mut self.session)
+                })?;
             }
             if reviewing_before {
-                self.persist_review()?;
+                timed(event_tx, "persistence", None, || self.persist_review())?;
             }
 
             // Snapshot evidence baseline once before any bash calls in this wave.
@@ -521,13 +649,15 @@ impl AgentRuntime {
                         && *decision == Some(GateDecision::Allow)
                         && let Ok(ref args) = item.parsed
                     {
-                        self.gate.tracker.before_shell(args, &self.cwd);
+                        timed(event_tx, "evidence", Some(&item.tc.id), || {
+                            self.gate.tracker.before_shell(args, &self.cwd);
+                        });
                     }
                 }
             }
 
             let channels_ref = &self.channels;
-            let outputs: Vec<ToolOutput> = {
+            let outputs = {
                 let subagent_ctx = provider
                     .filter(|_| wave.iter().any(|item| item.tc.name == "subagent"))
                     .map(|prov| self.build_subagent_ctx(prov, turn, cancel_rx));
@@ -541,12 +671,16 @@ impl AgentRuntime {
                     context_broker: (self.subagent_mode == SubagentMode::Root)
                         .then_some(&self.context_broker),
                 };
-                let futs = wave.iter().zip(&decisions).zip(claimed).map(
-                    |((item, decision), maybe_early)| {
+                let mut pending: FuturesUnordered<_> = wave
+                    .iter()
+                    .zip(&decisions)
+                    .zip(claimed)
+                    .enumerate()
+                    .map(|(idx, ((item, decision), maybe_early))| {
                         let cancel = cancel_rx.clone();
                         let env_ref = &env;
                         async move {
-                            match (&item.parsed, decision, maybe_early) {
+                            let out = match (&item.parsed, decision, maybe_early) {
                                 (Err(msg), _, _) => ToolOutput {
                                     content: msg.clone(),
                                     images: Vec::new(),
@@ -559,22 +693,27 @@ impl AgentRuntime {
                                         mut handle,
                                         ..
                                     } = early;
+                                    // The speculative body may have completed before batch entry.
+                                    // Report only the join wait here, never label it as body time.
+                                    let started = Instant::now();
                                     let joined = tokio::select! {
                                         biased;
                                         _ = crate::agent::shell::cancelled(&mut cancel) => {
                                             let _ = cancel_tx.send(true);
                                             handle.abort();
-                                            return ToolOutput {
-                                                content: "Error: Command aborted".into(),
-                                                images: Vec::new(),
-                                                is_error: true,
-                                            };
+                                            None
                                         }
-                                        res = &mut handle => res,
+                                        res = &mut handle => Some(res),
                                     };
+                                    emit_timing(
+                                        event_tx,
+                                        "speculative_join_wait",
+                                        Some(&item.tc.id),
+                                        started,
+                                    );
                                     match joined {
-                                        Ok(EarlyTaskOutput::Tool(out)) => out,
-                                        Ok(EarlyTaskOutput::Subagent(Ok(outcomes))) => {
+                                        Some(Ok(EarlyTaskOutput::Tool(out))) => out,
+                                        Some(Ok(EarlyTaskOutput::Subagent(Ok(outcomes)))) => {
                                             match subagent::finalize_outcomes(
                                                 outcomes,
                                                 channels_ref,
@@ -592,50 +731,68 @@ impl AgentRuntime {
                                                 },
                                             }
                                         }
-                                        Ok(EarlyTaskOutput::Subagent(Err(e))) => ToolOutput {
+                                        Some(Ok(EarlyTaskOutput::Subagent(Err(e)))) => ToolOutput {
                                             content: format!("Error: {e:#}"),
                                             images: Vec::new(),
                                             is_error: true,
                                         },
-                                        Err(e) => ToolOutput {
+                                        Some(Err(e)) => ToolOutput {
                                             content: format!("Error: early task failed: {e}"),
+                                            images: Vec::new(),
+                                            is_error: true,
+                                        },
+                                        None => ToolOutput {
+                                            content: "Error: Command aborted".into(),
                                             images: Vec::new(),
                                             is_error: true,
                                         },
                                     }
                                 }
                                 (Ok(args), Some(GateDecision::Allow), None) => {
-                                    execute_concurrent_tool(
+                                    let started = Instant::now();
+                                    let out = execute_concurrent_tool(
                                         &item.tc.id,
                                         &item.tc.name,
                                         args,
                                         env_ref,
                                         cancel,
                                     )
-                                    .await
+                                    .await;
+                                    emit_timing(event_tx, "tool_body", Some(&item.tc.id), started);
+                                    out
                                 }
                                 (_, Some(GateDecision::Block { reason }), _) => {
                                     blocked_tool_output(reason)
                                 }
                                 (_, None, _) => unreachable!(),
-                            }
+                            };
+                            (idx, out)
                         }
-                    },
-                );
-                futures::future::join_all(futs).await
+                    })
+                    .collect();
+                let mut outputs: Vec<Option<ToolOutput>> = (0..wave.len()).map(|_| None).collect();
+                while let Some((idx, out)) = pending.next().await {
+                    // Completion is a live notification of the raw body output. Ordered
+                    // finalization below still owns the evidence and review/budget suffixes
+                    // on the model/journal result; never send a second completion event.
+                    emit_tool_end(event_tx, &wave[idx].tc, &out);
+                    outputs[idx] = Some(out);
+                }
+                outputs
             };
 
             if !reviewing_before && self.gate.reviewing {
-                self.persist_review()?;
+                timed(event_tx, "persistence", None, || self.persist_review())?;
             }
 
             // Feed any auto-merged worker files directly into SessionStore, GAP's EvidenceTracker,
             // and trigger non-blocking background read-only shadow syntax probes.
-            let had_merged = self.ingest_merged_files()?;
+            let had_merged = self.ingest_merged_files_with_timing(Some((event_tx, None)))?;
             self.maybe_push_delivery_snapshot(had_merged, None);
 
             let mut written_paths: Vec<PathBuf> = Vec::new();
-            for (item, mut out) in wave.into_iter().zip(outputs) {
+            for (item, out) in wave.into_iter().zip(outputs) {
+                let mut out = out.expect("all wave futures completed");
                 if wave_kind == WaveKind::Write
                     && !out.is_error
                     && let Some(ref target) = item.write_target
@@ -643,24 +800,19 @@ impl AgentRuntime {
                     written_paths.push(target.clone());
                 }
                 if let Ok(ref args) = item.parsed {
-                    finalize_tool_result(
-                        &item.tc.name,
-                        args,
-                        &mut out,
-                        &[],
-                        &self.cwd,
-                        &mut self.gate,
-                        &mut self.session,
-                    );
+                    time_finalization(event_tx, &item.tc.id, &mut self.session, |persist| {
+                        finalize_tool_result(
+                            &item.tc.name,
+                            args,
+                            &mut out,
+                            &[],
+                            &self.cwd,
+                            &mut self.gate,
+                            persist,
+                        );
+                    });
                 }
                 let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
-                let _ = event_tx.send(AgentEvent::ToolCallEnd {
-                    id: item.tc.id.clone(),
-                    name: item.tc.name.clone(),
-                    is_error: out.is_error,
-                    output: out.content.clone(),
-                    output_preview: compact_preview(&out.content, 120),
-                });
                 if out.is_error {
                     had_error = true;
                 }
@@ -679,11 +831,11 @@ impl AgentRuntime {
                     self.channels.clone(),
                 );
             }
-            Self::flush_ordered_slots(&mut self.session, &mut slots, &mut next_persist)?;
+            Self::flush_ordered_slots(&mut self.session, &mut slots, &mut next_persist, event_tx)?;
         }
 
         abort_early_tasks(early_tasks);
-        Self::flush_ordered_slots(&mut self.session, &mut slots, &mut next_persist)?;
+        Self::flush_ordered_slots(&mut self.session, &mut slots, &mut next_persist, event_tx)?;
         Ok((*cancel_rx.borrow(), had_error))
     }
 
@@ -694,6 +846,7 @@ impl AgentRuntime {
         (turn, budget): (&Turn, &mut TurnBudget),
         event_tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel_rx: &mut watch::Receiver<bool>,
+        queued_at: Instant,
     ) -> Result<(ChatMessage, bool)> {
         let preview = if item.preview.is_empty() {
             "{}".into()
@@ -709,6 +862,7 @@ impl AgentRuntime {
                     args: Value::Null,
                     args_preview: preview,
                 });
+                emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
                 let _ = event_tx.send(AgentEvent::ToolCallEnd {
                     id: item.tc.id.clone(),
                     name: item.tc.name.clone(),
@@ -746,14 +900,19 @@ impl AgentRuntime {
             }
         } else {
             let decision = self.gate.on_tool_call(&item.tc.name);
-            if decision == GateDecision::Allow {
-                budget.calls = budget.calls.saturating_add(1);
-                budget.save(&mut self.session)?;
-            }
             decision
         };
+        emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
+        if decision == GateDecision::Allow {
+            budget.calls = budget.calls.saturating_add(1);
+            timed(event_tx, "persistence", Some(&item.tc.id), || {
+                budget.save(&mut self.session)
+            })?;
+        }
         if reviewing {
-            self.persist_review()?;
+            timed(event_tx, "persistence", Some(&item.tc.id), || {
+                self.persist_review()
+            })?;
         }
 
         let mut verify_failed = false;
@@ -761,7 +920,8 @@ impl AgentRuntime {
             GateDecision::Allow if item.tc.name == "subagent" => match provider {
                 Some(prov) => {
                     let parent_ctx = self.build_subagent_ctx(prov, turn, cancel_rx);
-                    match subagent::execute_parent_owned(
+                    let started = Instant::now();
+                    let result = subagent::execute_parent_owned(
                         &item.tc.id,
                         &args,
                         &self.cwd,
@@ -769,13 +929,17 @@ impl AgentRuntime {
                         cancel_rx.clone(),
                         Some(event_tx),
                     )
-                    .await
-                    {
+                    .await;
+                    emit_timing(event_tx, "tool_body", Some(&item.tc.id), started);
+                    match result {
                         Ok(subagent::ParentSubagentActionResult::Wait {
                             mut outcomes,
                             still_running,
                         }) => {
-                            let had_merged = self.ingest_merged_files()?;
+                            let had_merged = self.ingest_merged_files_with_timing(Some((
+                                event_tx,
+                                Some(&item.tc.id),
+                            )))?;
                             let mut had_verify = false;
                             let mut results = Vec::with_capacity(outcomes.len());
                             for outcome in &mut outcomes {
@@ -812,7 +976,10 @@ impl AgentRuntime {
                             mut verification,
                             pending_verify,
                         }) => {
-                            let had_merged = self.ingest_merged_files()?;
+                            let had_merged = self.ingest_merged_files_with_timing(Some((
+                                event_tx,
+                                Some(&item.tc.id),
+                            )))?;
                             let mut had_verify = false;
                             if let Some(recipe) = pending_verify {
                                 let (v_json, v_err) = self
@@ -875,31 +1042,32 @@ impl AgentRuntime {
                     cancel_rx,
                     events: Some(event_tx),
                 };
-                execute_exclusive_tool(&item.tc.name, &args, &mut ctx).await
+                let started = Instant::now();
+                let result = execute_exclusive_tool(&item.tc.name, &args, &mut ctx).await;
+                emit_timing(event_tx, "tool_body", Some(&item.tc.id), started);
+                result
             }
             GateDecision::Block { reason } => (blocked_tool_output(&reason), Vec::new()),
         };
 
-        finalize_tool_result(
-            &item.tc.name,
-            &args,
-            &mut out,
-            &undone_paths,
-            &self.cwd,
-            &mut self.gate,
-            &mut self.session,
-        );
+        time_finalization(event_tx, &item.tc.id, &mut self.session, |persist| {
+            finalize_tool_result(
+                &item.tc.name,
+                &args,
+                &mut out,
+                &undone_paths,
+                &self.cwd,
+                &mut self.gate,
+                persist,
+            );
+        });
         if !reviewing && self.gate.reviewing {
-            self.persist_review()?;
+            timed(event_tx, "persistence", Some(&item.tc.id), || {
+                self.persist_review()
+            })?;
         }
         let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
-        let _ = event_tx.send(AgentEvent::ToolCallEnd {
-            id: item.tc.id.clone(),
-            name: item.tc.name.clone(),
-            is_error: out.is_error,
-            output: out.content.clone(),
-            output_preview: compact_preview(&out.content, 120),
-        });
+        emit_tool_end(event_tx, &item.tc, &out);
         if item.tc.name == "schedule" && !out.is_error {
             let _ = event_tx.send(AgentEvent::Alarms(self.alarms()));
         }
@@ -929,7 +1097,9 @@ pub(super) fn abort_early_tasks(tasks: HashMap<String, EarlyTask>) {
 fn skipped_tool_message(
     item: &PreparedCall,
     event_tx: &mpsc::UnboundedSender<AgentEvent>,
+    queued_at: Instant,
 ) -> ChatMessage {
+    emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
     let skip_msg = "[Skipped] Not run because user sent an immediate message.".to_string();
     let _ = event_tx.send(AgentEvent::ToolCallEnd {
         id: item.tc.id.clone(),
@@ -1076,6 +1246,122 @@ mod tests {
         assert_eq!(results[1].0, "p1");
         assert_eq!(results[2], ("c2", "second"));
         assert_eq!(results[3], ("c3", "third"));
+    }
+
+    #[tokio::test]
+    async fn parallel_completion_is_live_but_results_are_persisted_in_model_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let session_path = dir.path().join("session.jsonl");
+        let session = SessionStore::open_at(session_path.clone()).unwrap();
+        let mut rt =
+            AgentRuntime::assemble_isolated(ws.clone(), "test-model".into(), session).unwrap();
+        let turn = Turn::new("check completion order".into());
+        let mut budget = TurnBudget::load(&rt.session, None).unwrap();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let calls = vec![
+            tc(
+                "slow",
+                "bash",
+                r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf slow","timeout":10}"#,
+            ),
+            tc("fast", "bash", r#"{"command":"printf fast"}"#),
+        ];
+
+        // Only a live completion can release the first command; avoid a timing race
+        // between fixed sleeps. The timeout bounds a regression with batch-end events.
+        let previous_events = async {
+            let mut events = Vec::new();
+            loop {
+                let event = event_rx.recv().await.unwrap();
+                if let AgentEvent::ToolCallEnd {
+                    id,
+                    output,
+                    is_error,
+                    ..
+                } = &event
+                {
+                    assert_eq!(id, "fast");
+                    assert_eq!(output.trim(), "fast");
+                    assert!(!is_error);
+                    match std::fs::read_to_string(&session_path) {
+                        Ok(journal) => assert!(!journal.contains("\"tool_call_id\":\"fast\"")),
+                        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+                    }
+                    std::fs::write(ws.join("release"), "").unwrap();
+                    events.push(event);
+                    break events;
+                }
+                events.push(event);
+            }
+        };
+        let (result, mut events) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                rt.run_tool_batch(
+                    None,
+                    calls,
+                    (&turn, &mut budget),
+                    &event_tx,
+                    &mut cancel_rx,
+                    HashMap::new(),
+                    || false
+                ),
+                previous_events,
+            )
+        })
+        .await
+        .expect("fast end must arrive while its wave is still running");
+        assert_eq!(result.unwrap(), (false, false));
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        let ends: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolCallEnd { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, ["fast", "slow"], "each call completes exactly once");
+        for (phase, expected) in [
+            ("schedule_wait", ["slow", "fast"]),
+            ("tool_body", ["fast", "slow"]),
+            ("evidence", ["slow", "fast"]),
+            ("persistence", ["slow", "fast"]),
+        ] {
+            let ids: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ExecutionTiming {
+                        phase: p,
+                        tool_id: Some(id),
+                        ..
+                    } if *p == phase => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids, expected, "timing order for {phase}");
+        }
+
+        let reopened = SessionStore::open_at(session_path).unwrap();
+        let persisted: Vec<_> = reopened
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.payload {
+                SessionPayload::Message {
+                    message:
+                        ChatMessage::Tool {
+                            tool_call_id,
+                            content,
+                            ..
+                        },
+                } => Some((tool_call_id.as_str(), content.trim())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(persisted, [("slow", "slow"), ("fast", "fast")]);
     }
 
     #[test]

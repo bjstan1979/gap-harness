@@ -38,6 +38,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
 const COMPACT_SYSTEM_PROMPT: &str = "You are a precise session compactor. Produce a concise, factual continuation summary in Markdown (target under 4,000 characters) with these sections:\n## Key Decisions\n## Critical Context\n## Progress & Next Steps\nKeep only enduring constraints and architectural decisions in Key Decisions; keep only current active file paths, exact identifiers, and unresolved errors in Critical Context; drop superseded state, completed transient steps, and long file dumps (verbatim outputs stay recoverable via history_ref). Consolidate and deduplicate any prior summaries into a single concise set. Never invent facts. Close all Markdown code fences.";
@@ -118,6 +119,11 @@ pub enum AgentEvent {
         output: String,
         output_preview: String,
     },
+    ExecutionTiming {
+        phase: &'static str,
+        tool_id: Option<String>,
+        elapsed_us: u64,
+    },
     Usage {
         usage: Usage,
         est_context_tokens: usize,
@@ -137,6 +143,23 @@ pub enum AgentEvent {
         status: RunStatus,
     },
     Error(String),
+}
+
+/// Ends at provider completion or when the request is dropped (e.g. on
+/// cancellation or steering). Buffered events may still need to be drained.
+struct ModelWait<'a> {
+    started: Instant,
+    events: &'a mpsc::UnboundedSender<AgentEvent>,
+}
+
+impl Drop for ModelWait<'_> {
+    fn drop(&mut self) {
+        let _ = self.events.send(AgentEvent::ExecutionTiming {
+            phase: "model_wait",
+            tool_id: None,
+            elapsed_us: self.started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+        });
+    }
 }
 
 pub struct AgentRuntime {
@@ -856,7 +879,14 @@ impl AgentRuntime {
                     tool_calls: output.tool_calls.clone(),
                 },
             });
-            self.session.append_all(batch)?;
+            let started = Instant::now();
+            let saved = self.session.append_all(batch);
+            let _ = event_tx.send(AgentEvent::ExecutionTiming {
+                phase: "persistence",
+                tool_id: None,
+                elapsed_us: started.elapsed().as_micros() as u64,
+            });
+            saved?;
             if has_ingress {
                 self.channels.commit_ingress_frame();
             }
@@ -1276,6 +1306,10 @@ impl AgentRuntime {
         );
         let mut step_usage = Usage::default();
         let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
+        let mut model_wait = Some(ModelWait {
+            started: Instant::now(),
+            events: event_tx,
+        });
         let stream_fut = provider.stream_chat(req, stream_tx);
         tokio::pin!(stream_fut);
         let mut out = StepOutput::default();
@@ -1300,6 +1334,7 @@ impl AgentRuntime {
                     None => *steer_rx = None,
                 },
                 res = &mut stream_fut, if !stream_finished => {
+                    drop(model_wait.take());
                     stream_finished = true;
                     if let Err(e) = res {
                         let _ = early_cancel_tx.send(true);
@@ -1332,13 +1367,20 @@ impl AgentRuntime {
                                 let views = Arc::clone(&self.views);
                                 let broker = (self.subagent_mode == SubagentMode::Root)
                                     .then(|| self.context_broker.clone());
+                                let events = event_tx.clone();
+                                let tool_id = tc.id.clone();
                                 let handle = tokio::spawn(async move {
-                                    dispatch::EarlyTaskOutput::Tool(
-                                        crate::agent::tools::execute_early_readonly_tool(
-                                            name, args, cwd, views, broker,
-                                        )
-                                        .await,
+                                    let started = Instant::now();
+                                    let output = crate::agent::tools::execute_early_readonly_tool(
+                                        name, args, cwd, views, broker,
                                     )
+                                    .await;
+                                    let _ = events.send(AgentEvent::ExecutionTiming {
+                                        phase: "early_tool_body",
+                                        tool_id: Some(tool_id),
+                                        elapsed_us: started.elapsed().as_micros() as u64,
+                                    });
+                                    dispatch::EarlyTaskOutput::Tool(output)
                                 });
                                 early_tasks.insert(
                                     tc.id,
@@ -1356,7 +1398,10 @@ impl AgentRuntime {
                                 let cwd = self.cwd.clone();
                                 let parent_ctx = self.build_subagent_ctx(provider, turn, cancel_rx);
                                 let task_cancel = early_cancel_rx.clone();
+                                let events = event_tx.clone();
+                                let tool_id = tc.id.clone();
                                 let handle = tokio::spawn(async move {
+                                    let started = Instant::now();
                                     let res = crate::agent::subagent::execute_deferred_merge(
                                         args,
                                         cwd,
@@ -1364,6 +1409,11 @@ impl AgentRuntime {
                                         task_cancel,
                                     )
                                     .await;
+                                    let _ = events.send(AgentEvent::ExecutionTiming {
+                                        phase: "early_tool_body",
+                                        tool_id: Some(tool_id),
+                                        elapsed_us: started.elapsed().as_micros() as u64,
+                                    });
                                     dispatch::EarlyTaskOutput::Subagent(res)
                                 });
                                 early_tasks.insert(

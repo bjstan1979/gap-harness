@@ -127,7 +127,6 @@ impl AppState {
                 output,
                 ..
             } => {
-                self.ui_state = AgentUiState::Working;
                 if let Some((
                     idx,
                     UiBlock::Tool {
@@ -162,11 +161,25 @@ impl AppState {
                         elapsed_ms: None,
                     });
                 }
-                // Start a fresh assistant block for post-tool continuation
-                self.blocks.push(UiBlock::Assistant {
-                    text: String::new(),
-                    thinking: String::new(),
+                // Completion order can differ from start order. Keep showing an
+                // unfinished tool until the last in-flight call has reported.
+                let pending = self.blocks.iter().rev().find_map(|block| match block {
+                    UiBlock::Tool {
+                        name, done: false, ..
+                    } => Some(name.clone()),
+                    _ => None,
                 });
+                self.ui_state = match pending.as_deref() {
+                    Some("gap_review") => AgentUiState::Reviewing,
+                    Some(name) => AgentUiState::ToolUse(name.to_owned()),
+                    None => {
+                        self.blocks.push(UiBlock::Assistant {
+                            text: String::new(),
+                            thinking: String::new(),
+                        });
+                        AgentUiState::Working
+                    }
+                };
             }
             AgentEvent::Usage {
                 usage,
@@ -249,7 +262,7 @@ impl AppState {
                     });
                 }
             }
-            AgentEvent::Telemetry(_) => {}
+            AgentEvent::Telemetry(_) | AgentEvent::ExecutionTiming { .. } => {}
             AgentEvent::Error(e) => {
                 self.ui_state = AgentUiState::Error;
                 self.push_system(format!("Error: {e}"));

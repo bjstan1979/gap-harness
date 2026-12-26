@@ -320,6 +320,16 @@ async fn print_json(
                 "isError": is_error,
                 "output": output_preview
             }),
+            AgentEvent::ExecutionTiming {
+                phase,
+                tool_id,
+                elapsed_us,
+            } => json!({
+                "type": "execution_timing",
+                "phase": phase,
+                "toolId": tool_id,
+                "elapsedUs": elapsed_us,
+            }),
             AgentEvent::Usage {
                 usage,
                 est_context_tokens,
