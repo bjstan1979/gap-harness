@@ -74,8 +74,10 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "Keep tightly coupled changes together. Batch known changes to each file in one `edit` call. ",
     "Send independent tool calls together in the same response so they can run in parallel. ",
     "Wait for results that later calls depend on. Pair `update_plan` with real work. ",
-    "Delegate substantial independent work to `subagent` when the time saved outweighs coordination and integration. ",
-    "Use `mode='explore'` for read-only work or `mode='worker'` with `worktree=true` and `auto_merge=true` for isolated writes. ",
+    "For tasks with multiple substantial deliverables, modules, or investigations, maximize parallel generation throughput: size each `subagent` unit to roughly one cohesive deliverable/file (splitting across 3-6 concurrent units instead of packing several large files serially into 1-2 slow workers). ",
+    "Use `mode='explore'` for read-only work, `mode='worker'` with `worktree=true` and `auto_merge=true` for isolated parallel writes, ",
+    "`contract` for shared conventions, `depends_on` for staged handoffs (e.g. downstream integration/tests), `verify` for automatic post-merge verification, and `action='start'` to overlap parent work; ",
+    "parent-read and prompt-referenced files auto-preload into subagents. ",
     "Check `<environment>` for workspace layout, local skills (read a matching skill's `SKILL.md` before using it), ",
     "and host CLIs, and consult `<channels>` for live async worker, delivery, and verification status."
 );

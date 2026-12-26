@@ -71,11 +71,13 @@ def independent_file_edits_share_one_response(lab):
     ])
     initial, final = lab.bodies
     system = initial["input"][0]["content"][0]["text"]
-    assert system.index("Batch known changes") < system.index("Send independent tool calls") < system.index("Delegate substantial")
-    assert "3-6 concurrent" not in system
+    assert "Batch known changes" in system and "Send independent tool calls" in system
+    assert "maximize parallel generation throughput" in system and "3-6 concurrent units" in system
+    assert "`action='start'` to overlap parent work" in system
+    assert "outweighs coordination" not in system
     tools = {t["name"]: t["description"] for t in initial["tools"]}
     assert "original content" in tools["edit"] and "same response" in tools["edit"]
-    assert "direct batched tools" in tools["subagent"]
+    assert "critical-path DAG" in tools["subagent"] and "direct batched tools" not in tools["subagent"]
     outputs = [x["output"] for x in final["input"] if x.get("type") == "function_call_output"]
     assert len(outputs) == 2 and "a.txt" in outputs[0] and "b.txt" in outputs[1], outputs
     assert a.read_text() == "second\nthird\n"

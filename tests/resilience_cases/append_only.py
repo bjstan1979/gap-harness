@@ -69,6 +69,6 @@ def worker_instructions_survive_workspace_changes(lab):
     worker = first["input"][0]["content"][0]["text"]
     assert "model round trip or tool call" not in worker
     assert "Batch known changes" in worker and "same response" in worker
-    assert "Delegate substantial" not in worker
+    assert "maximize parallel generation throughput" not in worker
     assert "initial.txt" in str(first["input"][0]), "missing worker workspace snapshot"
     assert_extension(first, second)
