@@ -25,146 +25,180 @@ fn update_fence_state(open_fence: &mut Option<(char, usize)>, line: &str) {
 pub fn has_unclosed_fence(md: &str) -> bool {
     let mut open_fence: Option<(char, usize)> = None;
     for line in md.lines() {
-        update_fence_state(&mut open_fence, line);
+        update_summary_fence(&mut open_fence, line);
     }
     open_fence.is_some()
 }
 
-/// Extracts a level-2 (`## <title>`) markdown section body, respecting fenced code blocks.
-pub fn extract_h2_section(md: &str, heading: &str) -> Option<String> {
+fn h2_sections<'a>(md: &'a str, heading: &str) -> Vec<Vec<&'a str>> {
     let target = format!("## {heading}");
-    let mut open_fence: Option<(char, usize)> = None;
+    let mut open_fence = None;
     let mut capturing = false;
-    let mut body = Vec::new();
+    let mut bodies: Vec<Vec<&str>> = Vec::new();
 
     for line in md.lines() {
-        update_fence_state(&mut open_fence, line);
+        update_summary_fence(&mut open_fence, line);
         if open_fence.is_none() && line.starts_with("## ") {
+            capturing = line.trim_end().eq_ignore_ascii_case(&target);
             if capturing {
-                break;
+                bodies.push(Vec::new());
             }
-            if line.trim().eq_ignore_ascii_case(&target) {
-                capturing = true;
-                continue;
+        } else if capturing {
+            bodies.last_mut().unwrap().push(line);
+        }
+    }
+    bodies
+}
+
+/// Extracts the first level-2 (`## <title>`) markdown section body, respecting fenced code blocks.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn extract_h2_section(md: &str, heading: &str) -> Option<String> {
+    let body = h2_sections(md, heading).into_iter().next()?;
+    let body = body.join("\n");
+    let body = body.trim();
+    (!body.is_empty()).then(|| body.to_string())
+}
+
+fn bullet_body(line: &str) -> Option<&str> {
+    let (marker, rest) = line.split_once([' ', '\t'])?;
+    let numbered = marker
+        .strip_suffix(['.', ')'])
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    (matches!(marker, "-" | "*" | "+") || numbered).then_some(rest)
+}
+
+fn update_summary_fence(open_fence: &mut Option<(char, usize)>, line: &str) {
+    let fence_line = if open_fence.is_none() {
+        bullet_body(line.trim_start()).unwrap_or(line)
+    } else {
+        line
+    };
+    update_fence_state(open_fence, fence_line);
+}
+
+/// Carry a whole decision at once: nested conditions, wrapped lines and code
+/// fences must not be deduplicated or clipped independently of their parent.
+fn decision_blocks(md: &str, heading: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    for body in h2_sections(md, heading) {
+        let mut open_fence = None;
+        let mut lines = Vec::new();
+        for line in body {
+            let in_fence = open_fence.is_some();
+            update_summary_fence(&mut open_fence, line);
+            let after_blank = lines
+                .last()
+                .is_some_and(|line: &&str| line.trim().is_empty());
+            if !in_fence
+                && (bullet_body(line).is_some()
+                    || (after_blank && line.starts_with(|ch: char| !ch.is_whitespace())))
+            {
+                push_decision(&mut blocks, &mut lines);
+            }
+            if !line.is_empty() || !lines.is_empty() {
+                lines.push(line);
+            }
+            if !in_fence && line == INHERITED_DROP_MARKER {
+                push_decision(&mut blocks, &mut lines);
             }
         }
-        if capturing {
-            body.push(line);
-        }
+        push_decision(&mut blocks, &mut lines);
     }
-    if capturing {
-        let joined = body.join("\n").trim().to_string();
-        if !joined.is_empty() {
-            return Some(joined);
-        }
-    }
-    None
+    blocks
 }
 
-fn normalize_summary_line(line: &str) -> String {
-    line.chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '_' || c == '/' || c == '.' || c == '-' {
-                c.to_ascii_lowercase()
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+fn push_decision(blocks: &mut Vec<String>, lines: &mut Vec<&str>) {
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    if !lines.is_empty() {
+        blocks.push(lines.join("\n"));
+    }
+    lines.clear();
 }
 
-fn token_set(norm: &str) -> std::collections::HashSet<&str> {
-    norm.split_whitespace().filter(|w| w.len() >= 3).collect()
-}
-
-fn is_covered_by_existing(norm: &str, existing_norms: &[String]) -> bool {
-    if norm.is_empty() {
-        return true;
-    }
-    if existing_norms.iter().any(|e| e == norm) {
-        return true;
-    }
-    let tokens = token_set(norm);
-    if tokens.len() < 4 {
-        return false;
-    }
-    for e in existing_norms {
-        let e_tokens = token_set(e);
-        if e_tokens.is_empty() {
-            continue;
+fn decision_key(block: &str) -> String {
+    let Some(body) = bullet_body(block).filter(|_| !block.contains('\n')) else {
+        return block.to_string();
+    };
+    // Compatibility with the usual progress-tense rewrite. Match the entire
+    // remaining clause, not a bag of shared words. Ignore bold here only for
+    // plain word spans; punctuation/operators, case and word order matter.
+    let clause = body
+        .strip_prefix("Implement ")
+        .or_else(|| body.strip_prefix("Continue implementing "));
+    if let Some(clause) = clause {
+        let spans: Vec<_> = clause.split("**").collect();
+        // Only strip emphasis in plain prose, never in code, links or escapes.
+        if clause
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || " *.,-".contains(ch))
+            && spans.len() % 2 == 1
+            && spans.iter().enumerate().all(|(i, span)| {
+                if i % 2 == 0 {
+                    !span.contains('*')
+                        && (i == 0 || span.starts_with([' ', '.', ',']))
+                        && (i + 1 == spans.len() || span.ends_with(' '))
+                } else {
+                    !span.is_empty() && span.chars().all(|ch| ch.is_alphanumeric() || ch == ' ')
+                }
+            })
+        {
+            return format!("Implement {}", spans.concat());
         }
-        let overlap = tokens.iter().filter(|t| e_tokens.contains(*t)).count();
-        if overlap * 100 >= tokens.len() * 65 {
-            return true;
-        }
     }
-    false
+    body.to_string()
 }
 
-/// Deterministically carries forward enduring `## Key Decisions` from the
-/// previous compaction summary so stable constraints never silently drift,
-/// while enforcing a budget and paraphrase deduplication to prevent multi-round
-/// compaction snowballing. Volatile sections (`Critical Context`, `Progress`)
-/// are not carried forward verbatim so outdated state never contradicts newer
-/// summaries; earlier summaries stay accessible via `history_ref`.
+/// Carry forward prior stable decisions within a newest-first budget. A copy
+/// in volatile context cannot cover a decision: that copy would not itself be
+/// inherited next time. Preserve distinct wording unless known equivalent;
+/// only the model/user can resolve conflicting decisions, not word overlap.
 pub fn merge_stable_sections(prev_summary: Option<&str>, new_summary: &str) -> String {
     let Some(prev) = prev_summary else {
         return new_summary.trim().to_string();
     };
-    let mut carry_blocks = Vec::new();
-    let mut total_used = 0usize;
-    let mut global_seen: Vec<String> = Vec::new();
-    for heading in ["Key Decisions", "Critical Context"] {
-        if let Some(sec) = extract_h2_section(new_summary, heading) {
-            for line in sec.lines() {
-                let norm = normalize_summary_line(line);
-                if !norm.is_empty() {
-                    global_seen.push(norm);
-                }
-            }
+    const STABLE: &str = "Key Decisions";
+    const INHERITED: &str = "Inherited Key Decisions";
+    let mut seen: std::collections::HashSet<_> = decision_blocks(new_summary, STABLE)
+        .into_iter()
+        .chain(decision_blocks(new_summary, INHERITED))
+        .map(|block| decision_key(&block))
+        .collect();
+    let mut kept = Vec::new();
+    let mut used = 0;
+    let mut dropped = false;
+    for block in decision_blocks(prev, STABLE)
+        .into_iter()
+        .chain(decision_blocks(prev, INHERITED))
+    {
+        if block == INHERITED_DROP_MARKER {
+            dropped = true;
+            continue;
         }
+        let key = decision_key(&block);
+        if seen.contains(&key) {
+            continue;
+        }
+        // Budget decisions plus their separators; the fixed heading and drop
+        // notice are metadata. An oversized decision must not starve the rest.
+        let cost = block.chars().count() + 2;
+        if used + cost > MAX_INHERITED_CHARS {
+            dropped = true;
+            continue;
+        }
+        used += cost;
+        seen.insert(key);
+        kept.push(block);
     }
-
-    for heading in ["Key Decisions"] {
-        if total_used >= MAX_INHERITED_CHARS {
-            break;
-        }
-        // Include what the previous summary itself inherited, otherwise a
-        // constraint disappears after the second compaction.
-        let inherited = format!("Inherited {heading}");
-        let newest = extract_h2_section(prev, heading).unwrap_or_default();
-        let older = extract_h2_section(prev, &inherited).unwrap_or_default();
-        let mut kept = Vec::new();
-        for line in newest.lines().chain(older.lines()) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed == INHERITED_DROP_MARKER {
-                continue;
-            }
-            let norm = normalize_summary_line(trimmed);
-            if is_covered_by_existing(&norm, &global_seen) {
-                continue;
-            }
-            let cost = line.chars().count() + 1;
-            if total_used + cost > MAX_INHERITED_CHARS {
-                kept.push(INHERITED_DROP_MARKER);
-                total_used = MAX_INHERITED_CHARS;
-                break;
-            }
-            total_used += cost;
-            global_seen.push(norm);
-            kept.push(line);
-        }
-        if !kept.is_empty() {
-            carry_blocks.push(format!("## {inherited}\n{}", kept.join("\n")));
-        }
+    let new_summary = new_summary.trim();
+    if dropped {
+        kept.push(INHERITED_DROP_MARKER.to_string());
     }
-    if carry_blocks.is_empty() {
-        new_summary.trim().to_string()
+    if kept.is_empty() {
+        new_summary.to_string()
     } else {
-        format!("{}\n\n{}", carry_blocks.join("\n\n"), new_summary.trim())
+        format!("## {INHERITED}\n{}\n\n{new_summary}", kept.join("\n\n"))
     }
 }
 
@@ -247,6 +281,49 @@ pub fn build_compaction_transcript(items: &[(String, ChatMessage)]) -> (String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_skips_oversized_blocks_without_breaking_fences_or_losing_small_ones() {
+        let first = format!(
+            "## Key Decisions\n- oversized:\n  ```text\n  {}\n  ```\n- newest small\n## Inherited Key Decisions\n- older small",
+            "界".repeat(MAX_INHERITED_CHARS)
+        );
+        let next = "## Progress\n- continued";
+        let second = merge_stable_sections(Some(&first), next);
+        let third = merge_stable_sections(Some(&second), next);
+        assert_eq!(second, third);
+        assert!(!has_unclosed_fence(&third));
+        assert_eq!(
+            extract_h2_section(&third, "Inherited Key Decisions").unwrap(),
+            format!("- newest small\n\n- older small\n\n{INHERITED_DROP_MARKER}")
+        );
+    }
+
+    #[test]
+    fn compaction_keeps_multiline_conditions_and_all_prior_stable_sections() {
+        let rule = "- Use the fixture only with this setting:\n  ```text\n  cache != 0\n  ```";
+        let changed = rule.replace("!=", "=");
+        let first = format!(
+            "## Key Decisions\n{rule}\n## Progress\n- done\n## Key Decisions\n- Keep original IDs"
+        );
+        let second = merge_stable_sections(
+            Some(&first),
+            &format!(
+                "## Key Decisions\n{changed}\n## Inherited Key Decisions\n- Keep fixture local"
+            ),
+        );
+        let third = merge_stable_sections(Some(&second), "## Progress\n- continued");
+        let inherited = extract_h2_section(&third, "Inherited Key Decisions").unwrap();
+        for expected in [
+            rule,
+            &changed,
+            "- Keep original IDs",
+            "- Keep fixture local",
+        ] {
+            assert_eq!(inherited.matches(expected).count(), 1, "{third}");
+        }
+        assert!(!has_unclosed_fence(&third));
+    }
 
     #[test]
     fn extract_h2_section_respects_fence_char_and_length() {

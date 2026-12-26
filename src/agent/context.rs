@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_stable_sections_caps_total_budget_and_dedupes_paraphrases() {
+    fn merge_stable_sections_caps_total_budget_and_dedupes_known_rewrite() {
         let decs: String = (0..200)
             .map(|i| format!("- Architectural decision number {i} for storage subsystem\n"))
             .collect();
@@ -319,6 +319,96 @@ mod tests {
             !merged.contains("## Inherited Key Decisions"),
             "paraphrased decision should not duplicate into Inherited block: {merged}"
         );
+    }
+
+    #[test]
+    fn compaction_preserves_distinct_constraints_and_promotes_only_stable_copies() {
+        let first = "## Key Decisions\n- Always enable remote writes for staging deployments.\n- Write only to /data/a for nightly snapshot jobs.\n- Keep the release gate until owners sign off.\n- Require `cache != 0` when recovering snapshots.";
+        let second = merge_stable_sections(
+            Some(first),
+            "## Key Decisions\n- Always disable remote writes for staging deployments.\n- Write only to /data/b for nightly snapshot jobs.\n- Require `cache = 0` when recovering snapshots.\n## Critical Context\n- Keep the release gate until owners sign off.",
+        );
+        let third = merge_stable_sections(Some(&second), "## Progress\n- Continued");
+        let inherited = extract_h2_section(&third, "Inherited Key Decisions").unwrap();
+        for line in first.lines().skip(1).chain(second.lines().filter(|line| {
+            line.contains("Always disable")
+                || line.contains("/data/b")
+                || line.contains("cache = 0")
+        })) {
+            assert!(
+                inherited.lines().any(|actual| actual == line),
+                "lost {line}: {third}"
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_multiround_compaction_retains_every_stable_constraint_within_budget() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        // Fixed seeds and integer-only sampling make failures reproducible.
+        for seed in [1_u64, 0xc0ffee, 0xdead_beef, 0x1234_5678] {
+            let mut state = seed;
+            let mut next = |upper| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % upper
+            };
+            let mut previous = None;
+            let mut expected = BTreeSet::new();
+            for round in 0..64 {
+                let mut stable = BTreeSet::new();
+                let mut volatile = BTreeSet::new();
+                for _ in 0..5 {
+                    let action = ["enable", "disable"][next(2) as usize];
+                    let slot = next(8);
+                    let condition = ["!=", "="][next(2) as usize];
+                    let text =
+                        format!("- {action} writes for /data/{slot} if `缓存 {condition} 0`.");
+                    if round % 5 != 4 && next(3) == 0 {
+                        stable.insert(text);
+                    } else {
+                        // Can echo old decisions or introduce non-stable lookalikes.
+                        volatile.insert(text);
+                    }
+                }
+                expected.extend(stable.iter().cloned());
+                assert!(
+                    expected
+                        .iter()
+                        .map(|line| line.chars().count() + 2)
+                        .sum::<usize>()
+                        <= MAX_INHERITED_CHARS
+                );
+                let section = |heading: &str, lines: &BTreeSet<String>| {
+                    format!(
+                        "## {heading}\n{}",
+                        lines.iter().cloned().collect::<Vec<_>>().join("\n")
+                    )
+                };
+                let draft = format!(
+                    "{}\n\n{}\n\n## Progress\n- Round {round}",
+                    section("Key Decisions", &stable),
+                    section("Critical Context", &volatile)
+                );
+                let merged = merge_stable_sections(previous.as_deref(), &draft);
+                let mut actual = BTreeMap::new();
+                for heading in ["Key Decisions", "Inherited Key Decisions"] {
+                    if let Some(body) = extract_h2_section(&merged, heading) {
+                        for line in body.lines().filter(|line| !line.is_empty()) {
+                            *actual.entry(line.to_owned()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                assert_eq!(
+                    actual,
+                    expected.iter().map(|line| (line.clone(), 1)).collect(),
+                    "seed {seed:#x}, round {round}: {merged}"
+                );
+                previous = Some(merged);
+            }
+        }
     }
 
     #[test]
