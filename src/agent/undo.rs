@@ -248,7 +248,7 @@ impl FileUndoStack {
             target_path.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
 
         // Select matching indices from newest to oldest.
-        let mut indices = Vec::with_capacity(steps);
+        let mut indices = Vec::with_capacity(steps.min(self.entries.len()));
         for (idx, entry) in self.entries.iter().enumerate().rev() {
             let matches = match &target_norm {
                 Some(t) => &entry.path == t || entry.path == target_path.unwrap(),
@@ -270,21 +270,18 @@ impl FileUndoStack {
 
         // Pre-validate every file against external changes before mutating disk.
         if !force {
-            // Only the newest recorded state per file should match disk right now.
-            let mut checked_paths = std::collections::HashSet::new();
+            // The next older snapshot must match what the newer undo restores.
+            let mut simulated = std::collections::HashMap::new();
             for &idx in &indices {
                 let entry = &self.entries[idx];
-                if !checked_paths.insert(entry.path.clone()) {
-                    continue;
-                }
-                let current = fs::read(&entry.path).with_context(|| {
-                    format!(
-                        "Cannot verify {} before undo (file missing or unreadable; pass force=true to restore anyway)",
-                        entry.path.display()
-                    )
-                })?;
+                let current = match simulated.insert(&entry.path, entry.before.as_deref()) {
+                    Some(bytes) => bytes.map(sha256_hex),
+                    None => Some(sha256_hex(&fs::read(&entry.path).with_context(|| {
+                        format!("Cannot verify {} before undo (file missing or unreadable; pass force=true to restore anyway)", entry.path.display())
+                    })?)),
+                };
                 ensure!(
-                    sha256_hex(&current) == entry.after_hash,
+                    current.as_ref() == Some(&entry.after_hash),
                     "{} was modified outside write/edit (e.g. via bash or user); pass force=true to overwrite with the earlier snapshot",
                     entry.path.display()
                 );
@@ -362,6 +359,23 @@ impl UndoEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_undo_rejects_external_change_between_snapshots_before_restoring() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        let mut stack = FileUndoStack::default();
+        fs::write(&path, "A").unwrap();
+        stack.write_and_record(&path, b"B", None, "write").unwrap();
+        fs::write(&path, "C").unwrap();
+        stack.write_and_record(&path, b"D", None, "write").unwrap();
+        assert!(stack.undo(None, 2, false).is_err());
+        assert_eq!(stack.len(), 2);
+        assert_eq!(fs::read(&path).unwrap(), b"D");
+        stack.undo(None, 1, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"C");
+        assert!(stack.undo(None, 1, false).is_err());
+    }
 
     #[test]
     fn write_and_undo_restores_modified_and_removes_created() {
