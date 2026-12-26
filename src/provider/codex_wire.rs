@@ -338,12 +338,9 @@ fn classify_codex_sse_error(v: &Value) -> anyhow::Error {
         })
         .unwrap_or_else(|| "unknown".into());
 
-    let raw_check = format!(
-        "{code_str} {}",
-        msg_opt.unwrap_or_default()
-    );
-    let is_transient = code_val.is_some_and(is_transient_code)
-        && !is_terminal_rate_limit_error(&raw_check);
+    let raw_check = format!("{code_str} {}", msg_opt.unwrap_or_default());
+    let is_transient =
+        code_val.is_some_and(is_transient_code) && !is_terminal_rate_limit_error(&raw_check);
 
     if is_transient {
         let msg = msg_opt
@@ -392,7 +389,10 @@ mod tests {
             }
         });
         let err = classify_codex_sse_error(&quota);
-        assert!(!retryable(&err), "usage_limit_reached must not retry: {err}");
+        assert!(
+            !retryable(&err),
+            "usage_limit_reached must not retry: {err}"
+        );
         assert!(err.to_string().contains("The usage limit has been reached"));
 
         let bare_failed = json!({
