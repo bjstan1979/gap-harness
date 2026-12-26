@@ -292,19 +292,7 @@ pub(super) async fn parse_responses_sse_stream(
                 bail!("Codex response incomplete: {reason}");
             }
             "error" | "response.failed" => {
-                let msg = v
-                    .pointer("/response/error/message")
-                    .or_else(|| v.get("message"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("Codex response failed");
-                let code = v.pointer("/response/error/code").or_else(|| v.get("code"));
-                if code.is_some_and(is_transient_code) && !is_terminal_rate_limit_error(msg) {
-                    return Err(interrupted(msg));
-                }
-                bail!(
-                    "Codex response failed ({}): {msg}",
-                    code.and_then(Value::as_str).unwrap_or("unknown")
-                );
+                return Err(classify_codex_sse_error(&v));
             }
             _ => {}
         }
@@ -315,4 +303,104 @@ pub(super) async fn parse_responses_sse_stream(
     }
     let _ = tx.send(StreamEvent::Done { stop_reason });
     Ok(())
+}
+
+fn classify_codex_sse_error(v: &Value) -> anyhow::Error {
+    let err_obj = v
+        .pointer("/response/error")
+        .filter(|x| !x.is_null())
+        .or_else(|| v.get("error").filter(|x| !x.is_null()));
+
+    let msg_opt = err_obj
+        .and_then(|e| e.get("message").and_then(Value::as_str))
+        .or_else(|| v.get("message").and_then(Value::as_str))
+        .or_else(|| {
+            v.pointer("/response/incomplete_details/reason")
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let code_val = err_obj
+        .and_then(|e| e.get("code").filter(|x| !x.is_null()))
+        .or_else(|| err_obj.and_then(|e| e.get("type").filter(|x| !x.is_null())))
+        .or_else(|| v.get("code").filter(|x| !x.is_null()))
+        .or_else(|| {
+            v.get("error")
+                .and_then(Value::as_str)
+                .map(|_| v.get("error").unwrap())
+        });
+
+    let code_str = code_val
+        .map(|c| match c {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_else(|| "unknown".into());
+
+    let raw_check = format!(
+        "{code_str} {}",
+        msg_opt.unwrap_or_default()
+    );
+    let is_transient = code_val.is_some_and(is_transient_code)
+        && !is_terminal_rate_limit_error(&raw_check);
+
+    if is_transient {
+        let msg = msg_opt
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Codex stream transient error ({code_str})"));
+        return interrupted(msg);
+    }
+
+    if let Some(msg) = msg_opt {
+        return anyhow::anyhow!("Codex response failed ({code_str}): {msg}");
+    }
+
+    let snippet: String = v.to_string().chars().take(320).collect();
+    // A bare `response.failed` with `error: null` / no message is usually a transient backend abort.
+    if code_val.is_none() && v.get("type").and_then(Value::as_str) == Some("response.failed") {
+        return interrupted(format!("Codex response failed without details: {snippet}"));
+    }
+    anyhow::anyhow!("Codex response failed ({code_str}): {snippet}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::retryable;
+    use serde_json::json;
+
+    #[test]
+    fn classifies_nested_sse_error_as_retryable_or_terminal() {
+        let transient = json!({
+            "type": "error",
+            "error": {
+                "type": "server_error",
+                "code": "server_error",
+                "message": "An error occurred while processing your request."
+            }
+        });
+        let err = classify_codex_sse_error(&transient);
+        assert!(retryable(&err), "nested server_error should retry: {err}");
+
+        let quota = json!({
+            "type": "error",
+            "error": {
+                "type": "usage_limit_reached",
+                "code": "rate_limit_exceeded",
+                "message": "The usage limit has been reached"
+            }
+        });
+        let err = classify_codex_sse_error(&quota);
+        assert!(!retryable(&err), "usage_limit_reached must not retry: {err}");
+        assert!(err.to_string().contains("The usage limit has been reached"));
+
+        let bare_failed = json!({
+            "type": "response.failed",
+            "response": { "status": "failed", "error": null }
+        });
+        let err = classify_codex_sse_error(&bare_failed);
+        assert!(retryable(&err), "bare response.failed should retry: {err}");
+        assert!(err.to_string().contains("response.failed"));
+    }
 }
