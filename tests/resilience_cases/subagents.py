@@ -384,3 +384,23 @@ def resilience_lab_isolates_parent_harness_env(lab):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+
+
+@case
+def scoped_constraints_reach_only_the_matching_agent(lab):
+    prompt = ("@constraint session all style GLOBAL_STYLE\n"
+              "@constraint turn all style TEMP_STYLE\n"
+              "@constraint session worker style WORKER_STYLE\n"
+              "@constraint turn root style ROOT_STYLE\n"
+              "@constraint session explore extra EXPLORE_ONLY\n"
+              "Delegate review and implementation.")
+    for mode, expected in [("worker", "WORKER_STYLE"), ("explore", "TEMP_STYLE")]:
+        lab.run([[call("subagent", mode=mode, prompt="Inspect this project"), DONE], OK, OK],
+                sid=f"scope-{mode}", prompt=prompt)
+        assert len(lab.bodies) == 3, len(lab.bodies)
+        for i, body in enumerate(lab.bodies):
+            data = str(body["input"])
+            assert "@constraint" not in data
+            assert ("EXPLORE_ONLY" in data) == (i == 1 and mode == "explore")
+            styles = [s for s in ("GLOBAL_STYLE", "TEMP_STYLE", "WORKER_STYLE", "ROOT_STYLE") if s in data]
+            assert styles == [expected if i == 1 else "ROOT_STYLE"], (mode, i, styles)

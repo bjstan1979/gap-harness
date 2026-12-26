@@ -493,3 +493,71 @@ fn harness_frame_does_not_start_a_turn_or_override_recovery() {
     assert!(matches!(rt.session.active_messages_with_ids().last(),
         Some((_, ChatMessage::User { content, .. })) if content == "keep this"));
 }
+
+#[test]
+fn constraints_track_steering_resume_expiry_and_torn_batches() -> anyhow::Result<()> {
+    use crate::agent::constraints::Rules;
+    let dir = tempfile::tempdir()?;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut rt = test_runtime(dir.path());
+    let input = "@constraint session all lang 中文\r\n@constraint turn root lang English\r\naudit";
+    let turn = rt.begin_user_request(input.into(), &tx, false)?;
+    assert_eq!(turn.request, "audit");
+    rt.record_run(ProviderKind::Codex, RunStatus::Running)?;
+    let before = fs::read(&rt.session.path)?;
+    let turn = rt.begin_user_request(
+        "@constraint turn root lang French\ncontinue".into(),
+        &tx,
+        true,
+    )?;
+    assert_eq!(turn.earlier, ["audit"]);
+    let path = rt.session.path.clone();
+    let log = fs::read(&path)?;
+    drop(rt);
+    let mut rt = test_runtime(dir.path());
+    assert!(
+        matches!(rt.recovery_prompt(ProviderKind::Codex)?, Recovery::Continue(s) if s == "continue")
+    );
+    let note = |rt: &AgentRuntime| {
+        Rules::replay(&rt.session)
+            .render(SubagentMode::Root)
+            .unwrap()
+    };
+    assert!(note(&rt).contains("French"));
+    rt.session.turn_id = uuid::Uuid::new_v4();
+    assert!(note(&rt).contains("中文"));
+    drop(rt);
+    fs::write(&path, &log[..log.len() - 5])?;
+    let mut rt = test_runtime(dir.path());
+    assert!(
+        matches!(rt.recovery_prompt(ProviderKind::Codex)?, Recovery::Continue(s) if s == "audit")
+    );
+    assert!(note(&rt).contains("English"));
+    assert_eq!(fs::read(path)?, before);
+    Ok(())
+}
+
+#[test]
+fn constraint_errors_never_partially_apply_or_consume_the_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    for invalid in [
+        "turn root lang",
+        "always root k v",
+        "session other k v",
+        "turn worker k v\n@constraint turn worker k",
+    ] {
+        let text = format!("@constraint session all k value\n@constraint {invalid}\nrun");
+        assert!(rt.begin_user_request(text, &tx, false).is_err());
+        assert!(rt.session.entries.is_empty());
+    }
+    let example = "Example:\n@constraint session all lang test";
+    assert_eq!(
+        rt.begin_user_request(example.into(), &tx, false)
+            .unwrap()
+            .request,
+        example
+    );
+    assert!(rt.constraints.render(SubagentMode::Root).is_none());
+}

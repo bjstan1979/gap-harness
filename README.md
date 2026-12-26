@@ -64,6 +64,16 @@ During a turn, Enter queues a message and Alt+M sends it immediately. Use `/hotk
 
 Independent operations can run concurrently. Calls that target the same file are ordered. Workers can use separate Git worktrees for parallel changes and run verification after merging. Long sessions can retrieve original tool output after compaction.
 
+**Optional user constraints.** Start a request with consecutive `@constraint <session|turn> <all|root|worker|explore> <key> <value>` lines, then the task on its own line. For example:
+
+```text
+@constraint session all language Chinese
+@constraint turn root language English
+Review the parser and delegate implementation.
+```
+
+For each case-sensitive key, role-specific beats `all`, then `turn` beats `session`, then the latest assignment wins. `-` deletes just that slot, revealing any fallback. Turn settings cover steering and same-turn recovery; built-in children take a snapshot at delegation. Session settings survive compaction and restart. Keys use 1–48 ASCII letters, digits, `.`, `_`, or `-`; values are single lines up to 512 characters. Limit: 32 active slots and 3,000 combined key/value characters. Only explicit directives change these settings. They provide user-level context, not tool permissions or enforcement. Older builds may not read sessions containing constraint records.
+
 **Undo is local to the current runtime.** Use `/undo` to pick a recent write or edit. Up to 64 snapshots are kept in memory. Overwriting an existing file larger than 2 MiB skips its snapshot. Undo cannot recover shell changes, other agents’ writes, external effects or previous sessions. Commit or back up important work before large changes.
 
 ## Verify a build

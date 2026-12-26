@@ -25,6 +25,9 @@ pub enum RunStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionPayload {
+    UserConstraints {
+        changes: Vec<super::constraints::Change>,
+    },
     WorkerChanges {
         paths: Vec<String>,
     },

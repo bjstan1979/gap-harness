@@ -211,7 +211,10 @@ impl AgentRuntime {
     pub fn estimate_current_context_tokens(&mut self) -> usize {
         let system_prompt = self.system_prompt();
         let raw_items = self.session.active_messages_with_ids();
-        let messages = self.pruner.prepare_messages(&raw_items);
+        let mut messages = self.pruner.prepare_messages(&raw_items);
+        if let Some(content) = self.constraints.render(self.subagent_mode) {
+            messages.insert(0, ChatMessage::Harness { content });
+        }
         let tools = self.active_tool_specs();
         estimate_request_tokens(&system_prompt, &messages, &tools)
     }

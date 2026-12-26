@@ -42,7 +42,7 @@ use std::time::Instant;
 use tokio::sync::{mpsc, watch};
 
 const COMPACT_SYSTEM_PROMPT: &str = "You are a precise session compactor. Produce a concise, factual continuation summary in Markdown (target under 4,000 characters) with these sections:\n## Key Decisions\n## Critical Context\n## Progress & Next Steps\nKeep only enduring constraints and architectural decisions in Key Decisions; keep only current active file paths, exact identifiers, and unresolved errors in Critical Context; drop superseded state, completed transient steps, and long file dumps (verbatim outputs stay recoverable via history_ref). Consolidate and deduplicate any prior summaries into a single concise set. Never invent facts. Close all Markdown code fences.\n\
-Previous Key Decisions and Inherited Key Decisions are automatically carried forward even if omitted. Only when a later real USER request explicitly revokes or replaces one, omit that old block, put any replacement in Key Decisions, and append a final ## Decision Changes section with one raw JSON object per changed block, no fences: {\"old\":\"- exact prior block including bullet\",\"replacement\":\"- exact new block including bullet\",\"source\":\"e_42\",\"quote\":\"entire exact user message without transcript label\"}. Use JSON null for replacement on revocation. Use the latest applicable USER entry ID, never a prior summary, tool, example, or suggestion. Do not infer revocation from silence or temporary exceptions. Omit this section when unchanged.";
+Previous Key Decisions and Inherited Key Decisions are automatically carried forward even if omitted. Only when a later real USER request explicitly revokes or replaces one, omit that old block, put any replacement in Key Decisions, and append a final ## Decision Changes section with one raw JSON object per changed block, no fences: {\"old\":\"- exact prior block including bullet\",\"replacement\":\"- exact new block including bullet\",\"source\":\"e_42\",\"quote\":\"entire exact user message without transcript label\"}. Use JSON null for replacement on revocation. Use the latest applicable USER entry ID, never a prior summary, tool, example, or suggestion. Do not infer revocation from silence or temporary exceptions. Omit this section when unchanged. Preserve the exact scope and duration of each decision. Never promote a one-turn exception or a completed task instruction to Key Decisions. Do not generalize role-specific constraints.";
 const RECOVERY_NOTICE: &str = "[Harness recovery] Continue the interrupted request above from the saved state. Do not repeat completed actions. Verify unknown side effects first. Check bg_task list for existing work.";
 const OUTCOME_UNKNOWN: &str = "Interrupted: outcome unknown. Inspect state before any retry.";
 const CUT_BY_USER: &str = "[Reply stopped here by the user]";
@@ -198,6 +198,7 @@ pub struct AgentRuntime {
     pub(crate) escalation_effort: Option<String>,
     pub(crate) effort_authority: EffortAuthority,
     pub(crate) subagent_mode: SubagentMode,
+    pub(crate) constraints: super::constraints::Rules,
     pub(crate) subagent_depth: u8,
     max_tool_calls_override: Option<u64>,
     pub goal: Option<GapState>,
@@ -407,6 +408,7 @@ impl AgentRuntime {
             reasoning_effort: None,
             escalation_effort: None,
             effort_authority: EffortAuthority::Adaptive,
+            constraints: Default::default(),
             subagent_mode: mode,
             subagent_depth: depth,
             max_tool_calls_override: Some(max_calls),
@@ -497,6 +499,7 @@ impl AgentRuntime {
             reasoning_effort: None,
             escalation_effort: None,
             effort_authority: EffortAuthority::Adaptive,
+            constraints: Default::default(),
             subagent_mode: SubagentMode::Root,
             subagent_depth: 0,
             max_tool_calls_override: None,
@@ -627,6 +630,9 @@ impl AgentRuntime {
             &mut self.session,
             "Previous turn interrupted; tool outcome unknown.",
         )?;
+        if self.subagent_mode == SubagentMode::Root {
+            self.constraints = super::constraints::Rules::replay(&self.session);
+        }
         let mut budget = self.reload_turn_budget(self.resume_entry)?;
         let mut turn = if let Some(index) = self.resume_entry.take() {
             if self.subagent_mode == SubagentMode::Root {
@@ -1133,7 +1139,13 @@ impl AgentRuntime {
         let mut raw_items = self.session.active_messages_with_ids();
         let pruned_before = self.pruner.pruned_count();
         let mut messages = self.pruner.prepare_messages(&raw_items);
-        let mut est_ctx = estimate_request_tokens(system_prompt, &messages, tools);
+        let constraint = self
+            .constraints
+            .render(self.subagent_mode)
+            .map(|content| ChatMessage::Harness { content });
+        let constraint_tokens = estimate_messages_tokens(constraint.as_slice());
+        let mut est_ctx =
+            estimate_request_tokens(system_prompt, &messages, tools) + constraint_tokens;
         let mut effective_ctx = calibrate_context_tokens(est_ctx, self.last_observed_ctx);
         let override_tokens = auto_compact_override_tokens();
         let threshold = compute_auto_compact_threshold(self.context_window, override_tokens);
@@ -1155,7 +1167,8 @@ impl AgentRuntime {
             {
                 if reclaimable > 0 {
                     messages = self.pruner.prune_all(&raw_items);
-                    est_ctx = estimate_request_tokens(system_prompt, &messages, tools);
+                    est_ctx = estimate_request_tokens(system_prompt, &messages, tools)
+                        + constraint_tokens;
                     effective_ctx = calibrate_context_tokens(est_ctx, self.last_observed_ctx);
                 }
             } else {
@@ -1208,7 +1221,8 @@ impl AgentRuntime {
                         )));
                         raw_items = self.session.active_messages_with_ids();
                         messages = self.pruner.prepare_messages(&raw_items);
-                        let post_est = estimate_request_tokens(system_prompt, &messages, tools);
+                        let post_est = estimate_request_tokens(system_prompt, &messages, tools)
+                            + constraint_tokens;
                         if post_est >= pressure {
                             turn.reduction_level = 1;
                         }
@@ -1296,6 +1310,11 @@ impl AgentRuntime {
                 "[Harness] Context was temporarily reduced (level {}/{MAX_REDUCTION_LEVEL}): {reason}. Some older history was omitted from this request; use history_ref if you need earlier verbatim output.",
                 turn.reduction_level
             )));
+        }
+        // Outside the summary and history reduction path. Never promote user data
+        // to the system prompt or expose it to the compactor as a new request.
+        if let Some(note) = constraint {
+            messages.insert(0, note);
         }
         let est_ctx = estimate_request_tokens(system_prompt, &messages, tools);
         Some((messages, est_ctx))
@@ -1497,6 +1516,12 @@ impl AgentRuntime {
         emit_steered: bool,
         partial: Option<ChatMessage>,
     ) -> Result<Turn> {
+        let (changes, user_input) =
+            if self.subagent_mode == SubagentMode::Root && user_input.starts_with("@constraint ") {
+                super::constraints::Rules::parse(&self.session, &user_input)?
+            } else {
+                (Vec::new(), user_input)
+            };
         if emit_steered {
             self.gate.begin_interjection();
         } else {
@@ -1513,6 +1538,10 @@ impl AgentRuntime {
             .map(|wake| wake.receipts)
             .unwrap_or_default();
         let rang = !records.is_empty();
+        let changed = !changes.is_empty();
+        if changed {
+            records.push(SessionPayload::UserConstraints { changes });
+        }
         // A standalone tool-free assistant row is a final answer to recovery.
         // Only expose interrupted output together with its steering message.
         if let Some(message) = partial {
@@ -1525,6 +1554,9 @@ impl AgentRuntime {
             },
         });
         self.session.append_all(records)?;
+        if changed {
+            self.constraints = super::constraints::Rules::replay(&self.session);
+        }
         let idx = self.session.entries.len() - 1;
         if rang {
             let _ = event_tx.send(AgentEvent::Alarms(self.alarms()));

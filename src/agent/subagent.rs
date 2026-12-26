@@ -54,6 +54,7 @@ static GIT_MERGE_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone)]
 pub struct ParentSubagentCtx {
     pub parent_request: std::sync::Arc<str>,
+    pub constraints: super::constraints::Rules,
     pub provider: ProviderClient,
     pub parent_model: String,
     pub parent_subagent_model: Option<String>,
@@ -1027,6 +1028,7 @@ async fn run_one_subagent(
             };
         }
     };
+    child.constraints = parent.constraints.clone();
     child.context_window = parent.parent_context_window;
     let (base_effort, esc_effort, effort_auth) = pick_effort_policy(&spec, &model, &parent);
     child.reasoning_effort = base_effort;
@@ -1992,6 +1994,7 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
         let mut parent = ParentSubagentCtx {
             parent_request: "test".into(),
+            constraints: Default::default(),
             provider,
             parent_model: "gpt-6.2-sol".into(),
             parent_subagent_model: Some("gpt-6.2-mini".into()),

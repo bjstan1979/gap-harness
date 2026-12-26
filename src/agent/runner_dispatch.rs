@@ -370,6 +370,7 @@ impl AgentRuntime {
         ParentSubagentCtx {
             provider: provider.clone(),
             parent_request: turn.delegation_request().into(),
+            constraints: self.constraints.clone(),
             parent_model: self.model.clone(),
             parent_subagent_model: self.subagent_model.clone(),
             parent_worker_model: self.worker_model.clone(),
