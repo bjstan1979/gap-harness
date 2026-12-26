@@ -251,7 +251,12 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
                     .map(|(offset, m)| {
                         let idx = start + offset;
                         let is_sel = idx == sel;
-                        let is_cur = active_id == Some(m.id.as_str()) && m.provider == app.provider;
+                        let is_cur = active_id.is_some_and(|cur| {
+                            let (cur_provider, cur_id) =
+                                crate::provider::types::ProviderKind::split_qualified(cur)
+                                    .unwrap_or((app.provider, cur));
+                            cur_provider == m.provider && cur_id == m.id
+                        });
                         let id = if mixed {
                             format!("{}/{}", m.provider.as_str(), m.id)
                         } else {

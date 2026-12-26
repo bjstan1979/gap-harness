@@ -179,7 +179,7 @@ type CachedModels = (Instant, Vec<ModelInfo>);
 #[derive(Clone)]
 pub struct CodeBuddyProvider {
     cfg: CodeBuddyConfig,
-    auth_store: AuthStore,
+    pub(super) auth_store: AuthStore,
     http: reqwest::Client,
     conv_ids: Arc<Mutex<HashMap<String, String>>>,
     model_cache: Arc<Mutex<Option<CachedModels>>>,

@@ -849,7 +849,7 @@ impl Frontend {
 
     async fn select_model(&mut self, model: ModelInfo, target: ModelPickerTarget, persist: bool) {
         self.app.overlay = None;
-        if target != ModelPickerTarget::Main && model.provider != self.app.provider {
+        if target.is_subagent() && model.provider != self.app.provider {
             self.app
                 .push_system("Provider changed. Reopen the model picker.");
             return;
@@ -893,15 +893,13 @@ impl Frontend {
                 ));
             }
             ModelPickerTarget::Compaction => {
-                self.app.compaction_model = Some(model.id.clone());
-                let id = model.id.clone();
-                self.configure(move |rt| rt.compaction_model = Some(id))
+                let qualified = format!("{}/{}", model.provider.as_str(), model.id);
+                self.app.compaction_model = Some(qualified.clone());
+                let saved = qualified.clone();
+                self.configure(move |rt| rt.compaction_model = Some(saved))
                     .await;
-                self.app.push_system(format!(
-                    "Compaction model set to {}/{}",
-                    model.provider.as_str(),
-                    model.id
-                ));
+                self.app
+                    .push_system(format!("Compaction model set to {qualified}"));
             }
             ModelPickerTarget::Subagent | ModelPickerTarget::Worker | ModelPickerTarget::Fast => {
                 let role = target.subagent_role().expect("subagent target has role");

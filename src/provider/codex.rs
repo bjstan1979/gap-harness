@@ -175,7 +175,7 @@ pub fn parse_codex_quota(body: &Value) -> Option<AccountQuota> {
 #[derive(Clone)]
 pub struct CodexProvider {
     base_url: String,
-    auth_store: AuthStore,
+    pub(super) auth_store: AuthStore,
     http: reqwest::Client,
 }
 

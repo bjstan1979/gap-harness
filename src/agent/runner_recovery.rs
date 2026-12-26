@@ -97,7 +97,16 @@ impl AgentRuntime {
             self.session.latest_compaction_summary().is_some(),
         );
 
-        let (model, _) = self.effective_compaction_model();
+        let (raw_model, _) = self.effective_compaction_model();
+        let (override_provider, model) =
+            match crate::provider::types::ProviderKind::split_qualified(&raw_model) {
+                Some((kind, id)) if kind != provider.kind() => {
+                    (Some(provider.for_kind(kind)?), id.to_owned())
+                }
+                Some((_, id)) => (None, id.to_owned()),
+                None => (None, raw_model),
+            };
+        let active_provider = override_provider.as_ref().unwrap_or(provider);
         let focus_block = custom_instructions
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -122,7 +131,7 @@ impl AgentRuntime {
 
         self.compaction_usage = Default::default();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let stream_res = provider.stream_chat(req, tx).await;
+        let stream_res = active_provider.stream_chat(req, tx).await;
         let mut draft = String::new();
         while let Some(ev) = rx.recv().await {
             match ev {

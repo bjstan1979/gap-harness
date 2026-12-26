@@ -169,7 +169,7 @@ impl Frontend {
             spawn_model_list(
                 self.app.model_list,
                 Arc::clone(&self.provider),
-                None,
+                Some(self.auth_store.clone()),
                 ModelPickerTarget::Compaction,
                 self.ui_tx.clone(),
             );
@@ -646,7 +646,14 @@ impl Frontend {
                     let next_effort =
                         crate::model_default::ModelThinkingLevels::resolve(kind, &default_model);
                     self.app.effort = next_effort.clone();
-                    let cleared_compact = self.app.compaction_model.take().is_some();
+                    let cleared_compact = self
+                        .app
+                        .compaction_model
+                        .as_deref()
+                        .is_some_and(|m| ProviderKind::split_qualified(m).is_none());
+                    if cleared_compact {
+                        self.app.compaction_model = None;
+                    }
                     let next_subagents =
                         crate::model_default::SubagentModelDefaults::load_for(kind);
                     self.app.subagent_model = next_subagents.subagent.clone();
@@ -771,8 +778,15 @@ impl Frontend {
             self.provider = Arc::new(ProviderClient::new(kind, self.auth_store.clone())?);
             self.app.provider = kind;
             self.refresh_active_account();
-            // It names a model of the provider left behind.
-            if self.app.compaction_model.take().is_some() {
+            // Unqualified names belong to the provider left behind; qualified
+            // provider/model compaction targets stay valid across switches.
+            if self
+                .app
+                .compaction_model
+                .as_deref()
+                .is_some_and(|m| ProviderKind::split_qualified(m).is_none())
+            {
+                self.app.compaction_model = None;
                 self.app
                     .push_system("Custom compaction model cleared, because the provider changed.");
             }
@@ -794,7 +808,13 @@ impl Frontend {
             rt.context_window = window;
             rt.reasoning_effort = effort;
             if let Some(sub) = next_subagents {
-                rt.compaction_model = None;
+                if rt
+                    .compaction_model
+                    .as_deref()
+                    .is_some_and(|m| ProviderKind::split_qualified(m).is_none())
+                {
+                    rt.compaction_model = None;
+                }
                 rt.subagent_model = sub.subagent;
                 rt.worker_model = sub.worker;
                 rt.fast_model = sub.fast;

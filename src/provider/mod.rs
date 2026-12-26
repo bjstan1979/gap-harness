@@ -39,6 +39,18 @@ impl ProviderClient {
         }
     }
 
+    pub fn for_kind(&self, kind: ProviderKind) -> Result<Self> {
+        if kind == self.kind() {
+            return Ok(self.clone());
+        }
+        let store = match self {
+            Self::CodeBuddy(p) => p.auth_store.clone(),
+            Self::Codex(p) => p.auth_store.clone(),
+            Self::Custom(_) => AuthStore::default_path()?,
+        };
+        Self::new(kind, store)
+    }
+
     /// Asks for the models on offer and calls `on_update` with all that are
     /// known, in a stable order, whenever more arrive, along with what went
     /// wrong since the last call. A slow server does not hold up the others.
@@ -104,15 +116,13 @@ impl ProviderClient {
     }
 
     fn other_clients(&self, auth_store: &AuthStore) -> (Vec<Self>, Vec<String>) {
-        match custom::Config::load() {
-            Ok(config) if config.is_empty() => return Default::default(),
-            // The custom provider reports this itself.
-            Err(_) if self.kind() == ProviderKind::Custom => return Default::default(),
-            Err(e) => return (Vec::new(), vec![e.to_string()]),
-            Ok(_) => {}
-        }
         let mut clients = Vec::new();
         let mut notes = Vec::new();
+        if self.kind() != ProviderKind::Custom
+            && let Err(e) = custom::Config::load()
+        {
+            notes.push(e.to_string());
+        }
         for kind in [
             ProviderKind::Custom,
             ProviderKind::Codex,
