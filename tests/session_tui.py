@@ -13,7 +13,7 @@ import threading
 import time
 import zlib
 
-EXE = Path(__file__).resolve().parents[1] / "target/release/gap-harness"
+EXE = Path(os.getenv("GAP_TEST_EXE", Path(__file__).resolve().parents[1] / "target/release/gap-harness")).resolve()
 
 
 def message(text):
@@ -457,5 +457,8 @@ def audit(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        for key in list(os.environ):
+            if key.startswith(("GAP_", "CODEBUDDY_", "CODEX_", "PI_")):
+                del os.environ[key]
         os.environ["HOME"] = tmp
         audit(Path(tmp))

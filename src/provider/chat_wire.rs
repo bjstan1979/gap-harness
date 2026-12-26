@@ -195,6 +195,7 @@ struct SseChunk {
 
 #[derive(Deserialize)]
 struct SseChoice {
+    index: Option<usize>,
     delta: Option<SseDelta>,
     finish_reason: Option<String>,
 }
@@ -294,7 +295,15 @@ pub(super) async fn parse_openai_sse_stream(
             });
         }
         if let Some(choices) = chunk.choices {
+            // This client requests a single completion. Never combine alternate
+            // candidates' tool calls, arguments, or stop reasons with choice 0.
+            if choices.len() > 1 && choices.iter().any(|choice| choice.index.is_none()) {
+                return Err(rejected("multiple choices without an index"));
+            }
             for choice in choices {
+                if choice.index.unwrap_or(0) != 0 {
+                    continue;
+                }
                 // Some servers send an empty reason with every chunk.
                 if let Some(fr) = choice.finish_reason.filter(|fr| !fr.is_empty()) {
                     stop_reason = fr;
@@ -376,7 +385,10 @@ pub(super) async fn parse_openai_sse_stream(
                             // Continuation chunks may carry an empty id or repeat the existing id.
                             let mut repeated_id = false;
                             if let Some(id) = tc.id.filter(|id| !id.is_empty()) {
-                                repeated_id = !slot.id.is_empty() && slot.id == id;
+                                if !slot.id.is_empty() && slot.id != id {
+                                    return Err(rejected("a tool index changed call IDs"));
+                                }
+                                repeated_id = !slot.id.is_empty();
                                 slot.id = id;
                             }
                             if let Some(f) = tc.function {

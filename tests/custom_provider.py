@@ -101,7 +101,7 @@ class Lab:
             "beta": {"base_url": self.beta.url, "defaults": {"context_window": 32000}},
         })
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("GAP_", "CODEBUDDY_", "CODEX_", "PI_"))}
-        self.env.update(HOME=root, ALPHA_KEY="sk-alpha", GAP_NETWORK_RETRIES="0", NO_PROXY="127.0.0.1")
+        self.env.update(CODEX_BASE_URL=self.alpha.url, HOME=root, ALPHA_KEY="sk-alpha", GAP_NETWORK_RETRIES="0", NO_PROXY="127.0.0.1")
 
     def write(self, providers):
         self.config.write_text(json.dumps({"providers": providers}))
@@ -157,6 +157,22 @@ def headless(lab):
     assert len(results) == 2 and "ONE" in results[0] and "TWO" in results[1], results
     assert all("reasoning_content" not in m for m in second["messages"])
     print("PASS keyless endpoint, slash in model id, parallel calls without index")
+
+    primary = delta("stop", content="PRIMARY")
+    alternate = tool("write", path="wrong-choice", content="do not apply")["choices"][0]
+    alternate["index"] = 1
+    primary["choices"].insert(0, alternate)
+    lab.beta.steps = [[primary]]
+    answer = lab.ask("beta/small", sid="choice")[-1]
+    assert answer["text"] == "PRIMARY" and not (lab.wd / "wrong-choice").exists(), answer
+    print("PASS alternate choices cannot execute tools")
+
+    # A new call ID must not inherit arguments from an earlier call in the slot.
+    changed = delta(tool_calls=[{"index": 0, "id": "new"}])
+    lab.beta.steps = [[tool("write", path="wrong-slot", content="no"), changed, delta("tool_calls")]]
+    result = lab.ask("beta/small", sid="slot", expected=1)[-1]
+    assert "changed call IDs" in str(result) and not (lab.wd / "wrong-slot").exists(), result
+    print("PASS conflicting streamed call IDs reject the batch")
 
     # Without indexes, repeated IDs still identify interleaved argument chunks.
     def fragment(key, args, name=""):
@@ -430,7 +446,7 @@ def tui(lab):
 
     def start(*args):
         subprocess.run(["tmux", "-S", sock, "kill-session", "-t", "main"], capture_output=True)
-        env = [f"{k}={lab.env[k]}" for k in ("HOME", "ALPHA_KEY", "GAP_NETWORK_RETRIES", "NO_PROXY")]
+        env = [f"{k}={lab.env[k]}" for k in ("HOME", "ALPHA_KEY", "GAP_NETWORK_RETRIES", "NO_PROXY", "CODEX_BASE_URL")]
         tm("new-session", "-d", "-s", "main", "-c", str(lab.wd), "-x", "130", "-y", "36",
            shlex.join(["env", *env, str(BINARY), *args]))
         screen("READY")
@@ -522,7 +538,9 @@ def tui(lab):
         screen("Compaction model set to custom/beta/small")
         send("/model", "Enter")
         screen("Search:")
-        send("5.5", "Enter")
+        send("5.5")
+        screen("codex/gpt-5.5")  # Provider catalogs arrive independently.
+        send("Enter")
         screen("Switched model to codex/gpt-5.5", "compaction model cleared", absent=["(compact:"])
         send("/provider custom", "Enter")
         screen("Switched provider to custom (model=alpha/think")
