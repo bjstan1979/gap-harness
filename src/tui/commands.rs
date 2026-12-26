@@ -45,6 +45,8 @@ impl Frontend {
                 | "/status"
                 | "/gap"
                 | "/compact-model"
+                | "/subagent-model"
+                | "/worker-model"
                 | "/fast-model"
                 | "/provider"
         );
@@ -79,27 +81,9 @@ impl Frontend {
             "/effort" => self.effort(arg).await,
             "/compact" => self.compact(arg).await,
             "/compact-model" => self.compact_model(arg).await,
-            "/fast-model" => {
-                if let Ok(mut rt) = self.runtime.try_lock() {
-                    let msg = rt.handle_fast_model_command(arg);
-                    self.app.push_system(msg);
-                } else {
-                    let next = arg.trim().to_owned();
-                    if next.is_empty() || next == "status" {
-                        self.app
-                            .push_system("Fast model status available once current turn ends.");
-                    } else if matches!(next.as_str(), "clear" | "reset" | "default" | "off") {
-                        self.configure(|rt| rt.fast_model = None).await;
-                        self.app
-                            .push_system("Cleared custom fast explore subagent model.");
-                    } else {
-                        let shown = next.clone();
-                        self.configure(move |rt| rt.fast_model = Some(next)).await;
-                        self.app
-                            .push_system(format!("Fast explore subagent model set to {shown}"));
-                    }
-                }
-            }
+            "/subagent-model" => self.subagent_model(arg).await,
+            "/worker-model" => self.worker_model(arg).await,
+            "/fast-model" => self.fast_model(arg).await,
             "/clear" | "/new" => self.new_session().await,
             "/resume" => self.resume(arg).await,
             "/status" | "/session" => self.session(),
@@ -218,6 +202,163 @@ impl Frontend {
         }
     }
 
+    fn open_subagent_model_picker(&mut self, target: ModelPickerTarget) {
+        let label = target
+            .subagent_role()
+            .map(|r| r.label())
+            .unwrap_or("Subagent");
+        self.app
+            .push_system(format!("Fetching model list for {label}…"));
+        self.app.model_list += 1;
+        spawn_model_list(
+            self.app.model_list,
+            Arc::clone(&self.provider),
+            None,
+            target,
+            self.ui_tx.clone(),
+        );
+    }
+
+    async fn subagent_model(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            self.open_subagent_model_picker(ModelPickerTarget::Subagent);
+            return;
+        }
+        if arg.eq_ignore_ascii_case("worker") {
+            self.open_subagent_model_picker(ModelPickerTarget::Worker);
+            return;
+        }
+        if arg.eq_ignore_ascii_case("explore") || arg.eq_ignore_ascii_case("fast") {
+            self.open_subagent_model_picker(ModelPickerTarget::Fast);
+            return;
+        }
+        if matches!(arg, "clear all" | "reset all") {
+            if let Ok(saved) =
+                crate::model_default::SubagentModelDefaults::clear_all(self.app.provider)
+            {
+                self.app.saved_subagent_models = saved;
+            }
+            self.app.subagent_model = None;
+            self.app.worker_model = None;
+            self.app.fast_model = None;
+        } else if matches!(arg, "clear" | "reset" | "default" | "off") {
+            if let Ok(saved) = crate::model_default::SubagentModelDefaults::clear(
+                self.app.provider,
+                crate::model_default::SubagentRole::Subagent,
+            ) {
+                self.app.saved_subagent_models = saved;
+            }
+            self.app.subagent_model = None;
+        } else if arg != "status" {
+            self.app.subagent_model = Some(arg.to_string());
+        }
+        if let Ok(mut rt) = self.runtime.try_lock() {
+            let msg = rt.handle_subagent_model_command(arg);
+            self.app.push_system(msg);
+        } else if arg == "status" {
+            self.app.push_system(format!(
+                "Subagent models:\n  All (fallback): {}\n  Worker:         {}\n  Explore (fast): {}",
+                self.app.subagent_model.as_deref().unwrap_or("(inherit)"),
+                self.app.worker_model.as_deref().unwrap_or("(inherit)"),
+                self.app.fast_model.as_deref().unwrap_or("(inherit)"),
+            ));
+        } else if matches!(arg, "clear all" | "reset all") {
+            self.configure(|rt| {
+                rt.subagent_model = None;
+                rt.worker_model = None;
+                rt.fast_model = None;
+            })
+            .await;
+            self.app.push_system("Cleared all custom subagent models.");
+        } else if matches!(arg, "clear" | "reset" | "default" | "off") {
+            self.configure(|rt| rt.subagent_model = None).await;
+            self.app.push_system("Cleared global subagent model.");
+        } else {
+            let next = arg.to_string();
+            let shown = next.clone();
+            self.configure(move |rt| rt.subagent_model = Some(next))
+                .await;
+            self.app
+                .push_system(format!("Global subagent model set to {shown}"));
+        }
+    }
+
+    async fn worker_model(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            self.open_subagent_model_picker(ModelPickerTarget::Worker);
+            return;
+        }
+        if matches!(arg, "clear" | "reset" | "default" | "off") {
+            if let Ok(saved) = crate::model_default::SubagentModelDefaults::clear(
+                self.app.provider,
+                crate::model_default::SubagentRole::Worker,
+            ) {
+                self.app.saved_subagent_models = saved;
+            }
+            self.app.worker_model = None;
+        } else if arg != "status" {
+            self.app.worker_model = Some(arg.to_string());
+        }
+        if let Ok(mut rt) = self.runtime.try_lock() {
+            let msg = rt.handle_worker_model_command(arg);
+            self.app.push_system(msg);
+        } else if arg == "status" {
+            self.app.push_system(format!(
+                "Worker subagent model: {}",
+                self.app.worker_model.as_deref().unwrap_or("(inherit)")
+            ));
+        } else if matches!(arg, "clear" | "reset" | "default" | "off") {
+            self.configure(|rt| rt.worker_model = None).await;
+            self.app.push_system("Cleared custom worker subagent model.");
+        } else {
+            let next = arg.to_string();
+            let shown = next.clone();
+            self.configure(move |rt| rt.worker_model = Some(next)).await;
+            self.app
+                .push_system(format!("Worker subagent model set to {shown}"));
+        }
+    }
+
+    async fn fast_model(&mut self, arg: &str) {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            self.open_subagent_model_picker(ModelPickerTarget::Fast);
+            return;
+        }
+        if matches!(arg, "clear" | "reset" | "default" | "off") {
+            if let Ok(saved) = crate::model_default::SubagentModelDefaults::clear(
+                self.app.provider,
+                crate::model_default::SubagentRole::Fast,
+            ) {
+                self.app.saved_subagent_models = saved;
+            }
+            self.app.fast_model = None;
+        } else if arg != "status" {
+            self.app.fast_model = Some(arg.to_string());
+        }
+        if let Ok(mut rt) = self.runtime.try_lock() {
+            let msg = rt.handle_fast_model_command(arg);
+            self.app.push_system(msg);
+        } else if arg == "status" {
+            self.app.push_system(format!(
+                "Fast explore subagent model: {}",
+                self.app.fast_model.as_deref().unwrap_or("(inherit)")
+            ));
+        } else if matches!(arg, "clear" | "reset" | "default" | "off") {
+            self.configure(|rt| rt.fast_model = None).await;
+            self.app
+                .push_system("Cleared custom fast explore subagent model.");
+        } else {
+            let next = arg.to_string();
+            let shown = next.clone();
+            self.configure(move |rt| rt.fast_model = Some(next)).await;
+            self.app
+                .push_system(format!("Fast explore subagent model set to {shown}"));
+        }
+    }
+
     async fn new_session(&mut self) {
         let Self { app, runtime, .. } = self;
         if app.runtime_busy() {
@@ -229,11 +370,17 @@ impl Frontend {
         let cwd = app.cwd.clone();
         let model = app.model.clone();
         let saved_compact = app.compaction_model.clone();
+        let saved_subagent = app.subagent_model.clone();
+        let saved_worker = app.worker_model.clone();
+        let saved_fast = app.fast_model.clone();
         match AgentRuntime::new(cwd, model, None) {
             Err(e) => app.push_system(format!("Cannot start a new session: {e}")),
             Ok(mut fresh) => {
                 let sid = fresh.session.session_id.clone();
                 fresh.compaction_model = saved_compact;
+                fresh.subagent_model = saved_subagent;
+                fresh.worker_model = saved_worker;
+                fresh.fast_model = saved_fast;
                 fresh.context_window = app.context_window;
                 fresh.reasoning_effort = app.effort.clone();
                 let left_behind = app.alarms.len();
@@ -370,8 +517,14 @@ impl Frontend {
                 hud::fmt_tokens(app.context_window as u64)
             )
         };
+        let subagents_line = format!(
+            "\n  Subagents:  all={} · worker={} · explore={}",
+            app.subagent_model.as_deref().unwrap_or("inherit"),
+            app.worker_model.as_deref().unwrap_or("inherit"),
+            app.fast_model.as_deref().unwrap_or("inherit"),
+        );
         app.push_system(format!(
-            "Session Info:\n  ID:         {sid}\n  File:       {file_path}\n  Workspace:  {}{branch_disp}\n  Model:      {}/{} (compact: {eff_compact} via {compact_src})\n  History:    {active_msgs} active msgs · {total_entries} entries · {cps} checkpoints · {compactions} compactions\n  Tokens:     in={} out={} cache={} (est ctx ~{} · {ctx_desc})\n  Resume cmd: gap-harness --session {sid}",
+            "Session Info:\n  ID:         {sid}\n  File:       {file_path}\n  Workspace:  {}{branch_disp}\n  Model:      {}/{} (compact: {eff_compact} via {compact_src}){subagents_line}\n  History:    {active_msgs} active msgs · {total_entries} entries · {cps} checkpoints · {compactions} compactions\n  Tokens:     in={} out={} cache={} (est ctx ~{} · {ctx_desc})\n  Resume cmd: gap-harness --session {sid}",
             app.cwd.display(),
             app.provider.as_str(),
             app.model,
@@ -485,11 +638,20 @@ impl Frontend {
                         crate::model_default::ModelThinkingLevels::resolve(kind, &default_model);
                     self.app.effort = next_effort.clone();
                     let cleared_compact = self.app.compaction_model.take().is_some();
+                    let next_subagents =
+                        crate::model_default::SubagentModelDefaults::load_for(kind);
+                    self.app.subagent_model = next_subagents.subagent.clone();
+                    self.app.worker_model = next_subagents.worker.clone();
+                    self.app.fast_model = next_subagents.fast.clone();
+                    self.app.saved_subagent_models = next_subagents.clone();
                     let model_for_rt = default_model.clone();
                     self.configure(move |rt| {
                         rt.model = model_for_rt;
                         rt.context_window = next_window;
                         rt.reasoning_effort = next_effort;
+                        rt.subagent_model = next_subagents.subagent;
+                        rt.worker_model = next_subagents.worker;
+                        rt.fast_model = next_subagents.fast;
                         if cleared_compact {
                             rt.compaction_model = None;
                         }
@@ -595,7 +757,8 @@ impl Frontend {
         window: usize,
     ) -> anyhow::Result<()> {
         let switched = kind != self.app.provider;
-        if switched {
+        let next_subagents = if switched {
+            let defaults = crate::model_default::SubagentModelDefaults::load_for(kind);
             self.provider = Arc::new(ProviderClient::new(kind, self.auth_store.clone())?);
             self.app.provider = kind;
             // It names a model of the provider left behind.
@@ -603,7 +766,14 @@ impl Frontend {
                 self.app
                     .push_system("Custom compaction model cleared, because the provider changed.");
             }
-        }
+            self.app.subagent_model = defaults.subagent.clone();
+            self.app.worker_model = defaults.worker.clone();
+            self.app.fast_model = defaults.fast.clone();
+            self.app.saved_subagent_models = defaults.clone();
+            Some(defaults)
+        } else {
+            None
+        };
         self.app.model = model.to_owned();
         self.app.context_window = window;
         let effort = crate::model_default::ModelThinkingLevels::resolve(kind, model);
@@ -613,8 +783,11 @@ impl Frontend {
             rt.model = model;
             rt.context_window = window;
             rt.reasoning_effort = effort;
-            if switched {
+            if let Some(sub) = next_subagents {
                 rt.compaction_model = None;
+                rt.subagent_model = sub.subagent;
+                rt.worker_model = sub.worker;
+                rt.fast_model = sub.fast;
             }
         })
         .await;
@@ -1121,9 +1294,15 @@ async fn switch_to_session_path(
     let cwd = app.cwd.clone();
     let model = app.model.clone();
     let saved_compact = app.compaction_model.clone();
+    let saved_subagent = app.subagent_model.clone();
+    let saved_worker = app.worker_model.clone();
+    let saved_fast = app.fast_model.clone();
     match AgentRuntime::open_session_at(cwd, model, path, None) {
         Ok(mut next_rt) => {
             next_rt.compaction_model = saved_compact;
+            next_rt.subagent_model = saved_subagent;
+            next_rt.worker_model = saved_worker;
+            next_rt.fast_model = saved_fast;
             next_rt.context_window = app.context_window;
             next_rt.reasoning_effort = app.effort.clone();
             app.cwd = next_rt.cwd.clone();

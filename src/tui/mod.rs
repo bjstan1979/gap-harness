@@ -97,6 +97,7 @@ enum KeyAction {
         target: ModelPickerTarget,
         persist: bool,
     },
+    ClearSubagentModel(ModelPickerTarget),
     SelectSession(PathBuf),
     SelectTheme(ThemeId),
     CycleThinkingEffort,
@@ -181,8 +182,16 @@ pub async fn run_tui(
     let mut app = AppState::new(cwd.clone(), provider.kind(), initial_model, gap_label);
     app.context_window = ModelDefault::context_window_for(saved.as_ref(), app.provider, &app.model);
     app.effort = crate::model_default::ModelThinkingLevels::resolve(app.provider, &app.model);
+    let saved_subagents = crate::model_default::SubagentModelDefaults::load_for(app.provider);
+    app.subagent_model = saved_subagents.subagent.clone();
+    app.worker_model = saved_subagents.worker.clone();
+    app.fast_model = saved_subagents.fast.clone();
+    app.saved_subagent_models = saved_subagents;
     rt_instance.context_window = app.context_window;
     rt_instance.reasoning_effort = app.effort.clone();
+    rt_instance.subagent_model = app.subagent_model.clone();
+    rt_instance.worker_model = app.worker_model.clone();
+    rt_instance.fast_model = app.fast_model.clone();
     app.saved_model = saved;
     app.session_id = session_id_full;
     app.attach(&rt_instance);
@@ -658,6 +667,9 @@ impl Frontend {
             } => {
                 self.select_model(model, target, persist).await;
             }
+            KeyAction::ClearSubagentModel(target) => {
+                self.clear_subagent_model(target).await;
+            }
             KeyAction::SelectSession(path) => {
                 self.app.overlay = None;
                 if self.app.runtime_busy() {
@@ -818,12 +830,12 @@ impl Frontend {
 
     async fn select_model(&mut self, model: ModelInfo, target: ModelPickerTarget, persist: bool) {
         self.app.overlay = None;
-        if target == ModelPickerTarget::Compaction && model.provider != self.app.provider {
+        if target != ModelPickerTarget::Main && model.provider != self.app.provider {
             self.app
                 .push_system("Provider changed. Reopen the model picker.");
             return;
         }
-        if persist {
+        if persist && target == ModelPickerTarget::Main {
             match ModelDefault::save(&model) {
                 Ok(default) => self.app.saved_model = Some(default),
                 Err(e) => {
@@ -872,7 +884,80 @@ impl Frontend {
                     model.id
                 ));
             }
+            ModelPickerTarget::Subagent
+            | ModelPickerTarget::Worker
+            | ModelPickerTarget::Fast => {
+                let role = target.subagent_role().expect("subagent target has role");
+                if persist {
+                    match crate::model_default::SubagentModelDefaults::set(
+                        self.app.provider,
+                        role,
+                        &model.id,
+                    ) {
+                        Ok(saved) => self.app.saved_subagent_models = saved,
+                        Err(e) => {
+                            self.app.push_system(format!("{e:#}"));
+                            return;
+                        }
+                    }
+                }
+                let id = model.id.clone();
+                match target {
+                    ModelPickerTarget::Subagent => {
+                        self.app.subagent_model = Some(id.clone());
+                        self.configure(move |rt| rt.subagent_model = Some(id)).await;
+                    }
+                    ModelPickerTarget::Worker => {
+                        self.app.worker_model = Some(id.clone());
+                        self.configure(move |rt| rt.worker_model = Some(id)).await;
+                    }
+                    ModelPickerTarget::Fast => {
+                        self.app.fast_model = Some(id.clone());
+                        self.configure(move |rt| rt.fast_model = Some(id)).await;
+                    }
+                    _ => unreachable!(),
+                }
+                let verb = if persist {
+                    "default saved"
+                } else {
+                    "set for session"
+                };
+                self.app.push_system(format!(
+                    "{} model {verb}: {}/{}",
+                    role.label(),
+                    model.provider.as_str(),
+                    model.id
+                ));
+            }
         }
+    }
+
+    async fn clear_subagent_model(&mut self, target: ModelPickerTarget) {
+        let Some(role) = target.subagent_role() else {
+            return;
+        };
+        if let Ok(saved) =
+            crate::model_default::SubagentModelDefaults::clear(self.app.provider, role)
+        {
+            self.app.saved_subagent_models = saved;
+        }
+        match target {
+            ModelPickerTarget::Subagent => {
+                self.app.subagent_model = None;
+                self.configure(|rt| rt.subagent_model = None).await;
+            }
+            ModelPickerTarget::Worker => {
+                self.app.worker_model = None;
+                self.configure(|rt| rt.worker_model = None).await;
+            }
+            ModelPickerTarget::Fast => {
+                self.app.fast_model = None;
+                self.configure(|rt| rt.fast_model = None).await;
+            }
+            _ => {}
+        }
+        self.app
+            .push_system(format!("Cleared {} model (now inheriting).", role.label()));
     }
 
     fn select_theme(&mut self, theme: ThemeId) {

@@ -148,12 +148,68 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
                 ModelPickerTarget::Main if popup.width < 58 => " Ctrl+S default · Enter select ",
                 ModelPickerTarget::Main => " Select model · ↑/↓ · Enter · Ctrl+S default · Esc ",
                 ModelPickerTarget::Compaction => " Compaction model · ↑/↓ · Enter · Esc ",
+                t_sub if t_sub.is_subagent() && popup.width < 72 => {
+                    " Subagent · Tab role · Enter · Ctrl+S save · Ctrl+R clear "
+                }
+                t_sub if t_sub.is_subagent() => {
+                    " Subagent models · Tab role · ↑/↓ · Enter · Ctrl+S save · Ctrl+R clear · Esc "
+                }
+                _ => " Select model ",
             };
             let inner = picker_frame(frame, popup, title, &t);
 
+            let search_area = if target.is_subagent() && inner.height > 4 {
+                let rows = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(inner);
+                let tabs = [
+                    (
+                        ModelPickerTarget::Subagent,
+                        "All",
+                        app.subagent_model.as_deref(),
+                    ),
+                    (
+                        ModelPickerTarget::Worker,
+                        "Worker",
+                        app.worker_model.as_deref(),
+                    ),
+                    (
+                        ModelPickerTarget::Fast,
+                        "Explore",
+                        app.fast_model.as_deref(),
+                    ),
+                ];
+                let mut spans = vec![Span::raw(" ")];
+                for (idx, (role_target, label, current)) in tabs.into_iter().enumerate() {
+                    if idx > 0 {
+                        spans.push(Span::styled("  ", Style::default().fg(t.muted)));
+                    }
+                    let val = current
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("inherit");
+                    let short_val: String = val.chars().take(20).collect();
+                    let text = format!(" {label}: {short_val} ");
+                    let style = if *target == role_target {
+                        Style::default()
+                            .fg(t.active_fg)
+                            .bg(t.active_bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(t.text_secondary)
+                    };
+                    spans.push(Span::styled(text, style));
+                }
+                frame.render_widget(
+                    Paragraph::new(Line::from(spans)).style(Style::default().bg(t.overlay_bg)),
+                    rows[0],
+                );
+                rows[1]
+            } else {
+                inner
+            };
+
             let list = draw_search(
                 frame,
-                inner,
+                search_area,
                 filter,
                 "Model name or ID…",
                 app.models_pending,
@@ -163,6 +219,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
             let active_id = match target {
                 ModelPickerTarget::Main => Some(app.model.as_str()),
                 ModelPickerTarget::Compaction => app.compaction_model.as_deref(),
+                ModelPickerTarget::Subagent => app.subagent_model.as_deref(),
+                ModelPickerTarget::Worker => app.worker_model.as_deref(),
+                ModelPickerTarget::Fast => app.fast_model.as_deref(),
             };
             // Name the provider once the list spans more than one.
             let mixed = models.iter().any(|m| m.provider != models[0].provider);
@@ -188,10 +247,16 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
                         };
                         let cursor = if is_sel { "▸" } else { " " };
                         let active = if is_cur { "●" } else { " " };
-                        let is_default = *target == ModelPickerTarget::Main
-                            && app.saved_model.as_ref().is_some_and(|saved| {
+                        let is_default = if *target == ModelPickerTarget::Main {
+                            app.saved_model.as_ref().is_some_and(|saved| {
                                 saved.provider == m.provider && saved.id == m.id
-                            });
+                            })
+                        } else if let Some(role) = target.subagent_role() {
+                            m.provider == app.provider
+                                && app.saved_subagent_models.get(role) == Some(m.id.as_str())
+                        } else {
+                            false
+                        };
                         let badge = if is_default { "default " } else { "" };
                         let prefix = format!("{cursor}{active} {badge}");
                         let text = if list.width >= 78 {

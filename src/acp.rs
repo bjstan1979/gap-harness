@@ -108,6 +108,11 @@ impl Settings {
         if std::mem::take(&mut self.provider_changed) {
             // It names a model of the provider left behind.
             rt.compaction_model = None;
+            let defaults =
+                crate::model_default::SubagentModelDefaults::load_for(self.provider.kind());
+            rt.subagent_model = defaults.subagent;
+            rt.worker_model = defaults.worker;
+            rt.fast_model = defaults.fast;
         }
     }
 
@@ -815,6 +820,8 @@ fn available_commands() -> Value {
         { "name": "undo", "description": "Undo recent write/edit file changes (/undo [list|N|<path>|--force])" },
         { "name": "compact", "description": "Manually compact older session history (/compact [focus])" },
         { "name": "compact-model", "description": "View, set, or clear compaction model (/compact-model [id|status|clear])" },
+        { "name": "subagent-model", "description": "View, set, or clear global subagent model (/subagent-model [id|status|clear|clear all])" },
+        { "name": "worker-model", "description": "View, set, or clear worker subagent model (/worker-model [id|parent|status|clear])" },
         { "name": "fast-model", "description": "View, set, or clear lightweight fast model for explore subagents (/fast-model [id|status|clear])" },
         { "name": "effort", "description": "View or set thinking effort (/effort [status|off|minimal|low|medium|high|xhigh|max|default] | /effort <model> <level|default>)" }
     ])
@@ -864,6 +871,14 @@ async fn try_handle_acp_slash(
         "/compact-model" => {
             let mut rt = rt_arc.lock().await;
             Some(rt.handle_compact_model_command(arg))
+        }
+        "/subagent-model" => {
+            let mut rt = rt_arc.lock().await;
+            Some(rt.handle_subagent_model_command(arg))
+        }
+        "/worker-model" => {
+            let mut rt = rt_arc.lock().await;
+            Some(rt.handle_worker_model_command(arg))
         }
         "/fast-model" => {
             let mut rt = rt_arc.lock().await;

@@ -1193,6 +1193,66 @@ fn model_picker_wraps_and_selects_only_filtered_matches() {
 }
 
 #[test]
+fn subagent_model_picker_cycles_roles_and_supports_save_and_clear() {
+    let mut app = AppState::new(
+        PathBuf::new(),
+        ProviderKind::Codex,
+        "parent-m".into(),
+        "OFF".into(),
+    );
+    app.model_list = 1;
+    let models = ["mini", "worker-m", "spark"].map(|id| ModelInfo {
+        id: id.into(),
+        name: id.into(),
+        provider: ProviderKind::Codex,
+        context_window: 128_000,
+        max_output_tokens: 16_000,
+        supports_reasoning: false,
+    });
+    app.show_models(1, models.into(), ModelPickerTarget::Subagent);
+
+    // Tab cycles Subagent -> Worker -> Fast -> Subagent.
+    assert!(handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).is_none());
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ModelPicker {
+            target: ModelPickerTarget::Worker,
+            ..
+        })
+    ));
+    // Ctrl+S persists selected model for Worker.
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+        ),
+        Some(KeyAction::SelectModel {
+            model,
+            target: ModelPickerTarget::Worker,
+            persist: true
+        }) if model.id == "mini"
+    ));
+    // Tab advances to Fast (Explore), Ctrl+R emits ClearSubagentModel(Fast).
+    handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)
+        ),
+        Some(KeyAction::ClearSubagentModel(ModelPickerTarget::Fast))
+    ));
+    // BackTab returns to Worker.
+    handle_key(&mut app, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ModelPicker {
+            target: ModelPickerTarget::Worker,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn transcript_copy_rejoins_soft_wrapped_paths_and_preserves_hard_breaks() {
     use ratatui::backend::TestBackend;
 

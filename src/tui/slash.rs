@@ -84,9 +84,55 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         ],
     },
     SlashCommandSpec {
+        name: "/subagent-model",
+        usage: "[id|worker|explore|status|clear]",
+        description: "Pick subagent models (all, worker, explore; Ctrl+S saves)",
+        takes_arg: true,
+        requires_arg: false,
+        subcommands: &[
+            SlashSubcommand {
+                name: "worker",
+                description: "Open picker for worker subagent model",
+            },
+            SlashSubcommand {
+                name: "explore",
+                description: "Open picker for explore (fast) subagent model",
+            },
+            SlashSubcommand {
+                name: "status",
+                description: "Show effective models for all, worker, and explore subagents",
+            },
+            SlashSubcommand {
+                name: "clear",
+                description: "Reset global subagent model (use 'clear all' to reset all 3)",
+            },
+        ],
+    },
+    SlashCommandSpec {
+        name: "/worker-model",
+        usage: "[id|parent|status|clear]",
+        description: "Pick or set model for worker subagents (Ctrl+S saves)",
+        takes_arg: true,
+        requires_arg: false,
+        subcommands: &[
+            SlashSubcommand {
+                name: "parent",
+                description: "Pin worker subagents to the active parent model",
+            },
+            SlashSubcommand {
+                name: "status",
+                description: "Show active worker subagent model",
+            },
+            SlashSubcommand {
+                name: "clear",
+                description: "Reset worker model to inherit global subagent / active model",
+            },
+        ],
+    },
+    SlashCommandSpec {
         name: "/fast-model",
         usage: "[id|status|clear]",
-        description: "Set lightweight fast model for explore subagents",
+        description: "Pick or set fast model for explore subagents (Ctrl+S saves)",
         takes_arg: true,
         requires_arg: false,
         subcommands: &[
@@ -96,7 +142,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
             },
             SlashSubcommand {
                 name: "clear",
-                description: "Reset fast model to follow active model / GAP_FAST_MODEL",
+                description: "Reset fast model to inherit global subagent / GAP_FAST_MODEL",
             },
         ],
     },

@@ -129,6 +129,48 @@ impl AgentRuntime {
         }
     }
 
+    pub fn effective_subagent_model(&self) -> (String, &'static str) {
+        if let Some(m) = self
+            .subagent_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return (m.to_owned(), "custom (/subagent-model)");
+        }
+        if let Some(m) = crate::agent::subagent::resolve_subagent_model(None) {
+            return (m, "env (GAP_SUBAGENT_MODEL)");
+        }
+        (self.model.clone(), "active model")
+    }
+
+    pub fn effective_worker_model(&self) -> (String, &'static str) {
+        if let Some(m) = self
+            .worker_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if m.eq_ignore_ascii_case("parent") {
+                return (self.model.clone(), "parent (/worker-model)");
+            }
+            return (m.to_owned(), "custom (/worker-model)");
+        }
+        if let Some(m) = crate::agent::subagent::resolve_worker_model(None) {
+            if m.eq_ignore_ascii_case("parent") {
+                return (self.model.clone(), "env (GAP_WORKER_MODEL=parent)");
+            }
+            return (m, "env (GAP_WORKER_MODEL)");
+        }
+        let (eff, src) = self.effective_subagent_model();
+        let inherited = match src {
+            "custom (/subagent-model)" => "global (/subagent-model)",
+            "env (GAP_SUBAGENT_MODEL)" => "env (GAP_SUBAGENT_MODEL)",
+            _ => "active model",
+        };
+        (eff, inherited)
+    }
+
     pub fn effective_fast_model(&self) -> (String, &'static str) {
         if let Some(m) = self
             .fast_model
@@ -136,12 +178,70 @@ impl AgentRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return (m.to_owned(), "session (/fast-model)");
+            return (m.to_owned(), "custom (/fast-model)");
         }
         if let Some(m) = crate::agent::subagent::resolve_fast_model(None) {
             return (m, "env (GAP_FAST_MODEL)");
         }
-        (self.model.clone(), "active model")
+        let (eff, src) = self.effective_subagent_model();
+        let inherited = match src {
+            "custom (/subagent-model)" => "global (/subagent-model)",
+            "env (GAP_SUBAGENT_MODEL)" => "env (GAP_SUBAGENT_MODEL)",
+            _ => "active model",
+        };
+        (eff, inherited)
+    }
+
+    pub fn format_subagent_models_status(&self) -> String {
+        let (all_m, all_src) = self.effective_subagent_model();
+        let (worker_m, worker_src) = self.effective_worker_model();
+        let (fast_m, fast_src) = self.effective_fast_model();
+        format!(
+            "Subagent models:\n  All (fallback): {all_m} ({all_src})\n  Worker:         {worker_m} ({worker_src})\n  Explore (fast): {fast_m} ({fast_src})"
+        )
+    }
+
+    pub fn handle_subagent_model_command(&mut self, arg: &str) -> String {
+        let arg = arg.trim();
+        if arg.is_empty() || arg == "status" {
+            self.format_subagent_models_status()
+        } else if matches!(arg, "clear all" | "reset all") {
+            self.subagent_model = None;
+            self.worker_model = None;
+            self.fast_model = None;
+            format!(
+                "Cleared all custom subagent models.\n{}",
+                self.format_subagent_models_status()
+            )
+        } else if matches!(arg, "clear" | "reset" | "default" | "off") {
+            self.subagent_model = None;
+            let (eff, src) = self.effective_subagent_model();
+            format!("Cleared global subagent model; fallback now uses {eff} ({src}).")
+        } else {
+            self.subagent_model = Some(arg.to_string());
+            format!("Global subagent model set to {arg}")
+        }
+    }
+
+    pub fn handle_worker_model_command(&mut self, arg: &str) -> String {
+        let arg = arg.trim();
+        if arg.is_empty() || arg == "status" {
+            let (eff, src) = self.effective_worker_model();
+            format!("Worker subagent model: {eff} ({src})")
+        } else if matches!(arg, "clear" | "reset" | "default" | "off") {
+            self.worker_model = None;
+            let (eff, src) = self.effective_worker_model();
+            format!("Cleared custom worker model; worker subagents now use {eff} ({src}).")
+        } else if arg.eq_ignore_ascii_case("parent") {
+            self.worker_model = Some("parent".into());
+            format!(
+                "Worker subagent model pinned to active parent model ({}).",
+                self.model
+            )
+        } else {
+            self.worker_model = Some(arg.to_string());
+            format!("Worker subagent model set to {arg}")
+        }
     }
 
     pub fn handle_fast_model_command(&mut self, arg: &str) -> String {

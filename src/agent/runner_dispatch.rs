@@ -369,6 +369,8 @@ impl AgentRuntime {
             provider: provider.clone(),
             parent_request: turn.delegation_request().into(),
             parent_model: self.model.clone(),
+            parent_subagent_model: self.subagent_model.clone(),
+            parent_worker_model: self.worker_model.clone(),
             parent_fast_model: self.fast_model.clone(),
             parent_context_window: self.context_window,
             parent_reasoning_effort: self.reasoning_effort.clone(),

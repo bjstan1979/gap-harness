@@ -57,6 +57,43 @@ pub enum UiBlock {
 pub enum ModelPickerTarget {
     Main,
     Compaction,
+    Subagent,
+    Worker,
+    Fast,
+}
+
+impl ModelPickerTarget {
+    pub fn is_subagent(self) -> bool {
+        matches!(self, Self::Subagent | Self::Worker | Self::Fast)
+    }
+
+    pub fn next_subagent(self) -> Self {
+        match self {
+            Self::Subagent => Self::Worker,
+            Self::Worker => Self::Fast,
+            Self::Fast => Self::Subagent,
+            other => other,
+        }
+    }
+
+    pub fn prev_subagent(self) -> Self {
+        match self {
+            Self::Subagent => Self::Fast,
+            Self::Worker => Self::Subagent,
+            Self::Fast => Self::Worker,
+            other => other,
+        }
+    }
+
+    pub fn subagent_role(self) -> Option<crate::model_default::SubagentRole> {
+        use crate::model_default::SubagentRole;
+        match self {
+            Self::Subagent => Some(SubagentRole::Subagent),
+            Self::Worker => Some(SubagentRole::Worker),
+            Self::Fast => Some(SubagentRole::Fast),
+            Self::Main | Self::Compaction => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +257,10 @@ pub struct AppState {
     pub provider: ProviderKind,
     pub model: String,
     pub compaction_model: Option<String>,
+    pub subagent_model: Option<String>,
+    pub worker_model: Option<String>,
+    pub fast_model: Option<String>,
+    pub saved_subagent_models: crate::model_default::ProviderSubagentModels,
     pub saved_model: Option<crate::model_default::ModelDefault>,
     pub theme: ThemeId,
     pub context_window: usize,
@@ -337,6 +378,10 @@ impl AppState {
             provider,
             model,
             compaction_model: None,
+            subagent_model: None,
+            worker_model: None,
+            fast_model: None,
+            saved_subagent_models: Default::default(),
             saved_model: None,
             model_list: 0,
             model_list_shown: 0,

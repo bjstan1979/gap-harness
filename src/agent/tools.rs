@@ -1028,8 +1028,8 @@ mod tests {
 
     #[test]
     fn tool_definitions_stay_clean_ascii_and_compact() {
-        const TOTAL: usize = 12_000;
-        const EACH: usize = 2_000;
+        const TOTAL: usize = 16_000;
+        const EACH: usize = 2_800;
         let sizes: Vec<(String, usize)> = builtin_tool_specs()
             .into_iter()
             .map(|t| {

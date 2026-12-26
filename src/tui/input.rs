@@ -257,17 +257,31 @@ fn overlay_key(app: &mut AppState, key: KeyEvent) -> Option<KeyAction> {
             filter,
             target,
         } => {
-            let target = *target;
-            let persist = target == ModelPickerTarget::Main
+            let cur_target = *target;
+            let persist = (cur_target == ModelPickerTarget::Main || cur_target.is_subagent())
                 && key.code == KeyCode::Char('s')
+                && key.modifiers == KeyModifiers::CONTROL;
+            let reset_subagent = cur_target.is_subagent()
+                && key.code == KeyCode::Char('r')
                 && key.modifiers == KeyModifiers::CONTROL;
             match key.code {
                 KeyCode::Esc => app.overlay = None,
+                KeyCode::Tab if cur_target.is_subagent() => {
+                    *target = cur_target.next_subagent();
+                    *selected = 0;
+                }
+                KeyCode::BackTab if cur_target.is_subagent() => {
+                    *target = cur_target.prev_subagent();
+                    *selected = 0;
+                }
+                _ if reset_subagent => {
+                    return Some(KeyAction::ClearSubagentModel(cur_target));
+                }
                 code if code == KeyCode::Enter || persist => {
                     if let Some(&model) = filter_models(models, filter).get(*selected) {
                         return Some(KeyAction::SelectModel {
                             model: model.clone(),
-                            target,
+                            target: cur_target,
                             persist,
                         });
                     }

@@ -56,6 +56,8 @@ pub struct ParentSubagentCtx {
     pub parent_request: std::sync::Arc<str>,
     pub provider: ProviderClient,
     pub parent_model: String,
+    pub parent_subagent_model: Option<String>,
+    pub parent_worker_model: Option<String>,
     pub parent_fast_model: Option<String>,
     pub parent_context_window: usize,
     pub parent_reasoning_effort: Option<String>,
@@ -347,6 +349,32 @@ pub fn resolve_fast_model(runtime_fast: Option<&str>) -> Option<String> {
     None
 }
 
+pub fn resolve_worker_model(runtime_worker: Option<&str>) -> Option<String> {
+    if let Some(m) = runtime_worker.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(m.to_owned());
+    }
+    if let Ok(v) = std::env::var("GAP_WORKER_MODEL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+pub fn resolve_subagent_model(runtime_subagent: Option<&str>) -> Option<String> {
+    if let Some(m) = runtime_subagent.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(m.to_owned());
+    }
+    if let Ok(v) = std::env::var("GAP_SUBAGENT_MODEL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
 fn qualify_for_parent(chosen: String, parent: &ParentSubagentCtx) -> String {
     if parent.provider.kind() == crate::provider::types::ProviderKind::Custom
         && !chosen.contains('/')
@@ -359,29 +387,26 @@ fn qualify_for_parent(chosen: String, parent: &ParentSubagentCtx) -> String {
 
 fn pick_model(spec: &SubagentSpec, parent: &ParentSubagentCtx) -> String {
     if let Some(ref explicit) = spec.model {
-        return qualify_for_parent(explicit.clone(), parent);
-    }
-    if spec.mode == SubagentMode::Worker
-        && let Ok(wm) = std::env::var("GAP_WORKER_MODEL")
-    {
-        let trimmed = wm.trim();
-        if trimmed.eq_ignore_ascii_case("parent") {
-            return parent.parent_model.clone();
-        }
+        let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             return qualify_for_parent(trimmed.to_owned(), parent);
         }
+    }
+    if spec.mode == SubagentMode::Worker
+        && let Some(wm) = resolve_worker_model(parent.parent_worker_model.as_deref())
+    {
+        if wm.eq_ignore_ascii_case("parent") {
+            return parent.parent_model.clone();
+        }
+        return qualify_for_parent(wm, parent);
     }
     if spec.mode == SubagentMode::Explore
         && let Some(fast) = resolve_fast_model(parent.parent_fast_model.as_deref())
     {
         return qualify_for_parent(fast, parent);
     }
-    if let Ok(sub) = std::env::var("GAP_SUBAGENT_MODEL") {
-        let trimmed = sub.trim();
-        if !trimmed.is_empty() {
-            return qualify_for_parent(trimmed.to_owned(), parent);
-        }
+    if let Some(sub) = resolve_subagent_model(parent.parent_subagent_model.as_deref()) {
+        return qualify_for_parent(sub, parent);
     }
     parent.parent_model.clone()
 }
@@ -2021,6 +2046,83 @@ mod tests {
         assert!(!wt.path.exists());
         assert!(repo.join("module_a.py").is_file());
         assert_eq!(channels.drain_merged_files(), vec!["module_a.py"]);
+    }
+
+    #[test]
+    fn pick_model_respects_runtime_subagent_worker_and_fast_overrides() {
+        let store = crate::provider::auth_store::AuthStore::new(
+            std::env::temp_dir().join(format!("gap_subagent_pick_{}.json", std::process::id())),
+        );
+        let provider =
+            ProviderClient::new(crate::provider::types::ProviderKind::Codex, store).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let mut parent = ParentSubagentCtx {
+            parent_request: "test".into(),
+            provider,
+            parent_model: "gpt-6.2-sol".into(),
+            parent_subagent_model: Some("gpt-6.2-mini".into()),
+            parent_worker_model: None,
+            parent_fast_model: Some("gpt-5.3-codex-spark".into()),
+            parent_context_window: 200_000,
+            parent_reasoning_effort: Some("medium".into()),
+            parent_session_path: PathBuf::from("/tmp/session.jsonl"),
+            parent_env_context: String::new(),
+            depth: 0,
+            channels: ChannelHub::new(),
+            context_broker: ContextBroker::new(),
+            parent_cancel: rx,
+        };
+        let make_spec = |mode: SubagentMode, model: Option<&str>| SubagentSpec {
+            label: "t".into(),
+            prompt: "p".into(),
+            mode,
+            model: model.map(str::to_owned),
+            reasoning_effort: None,
+            cwd: None,
+            worktree: false,
+            auto_merge: false,
+            branch: None,
+            context_files: Vec::new(),
+            depends_on: Vec::new(),
+            produces: Vec::new(),
+            max_calls: 20,
+        };
+
+        // Explore uses fast_model over global subagent_model.
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Explore, None), &parent),
+            "gpt-5.3-codex-spark"
+        );
+        // Worker falls back to global subagent_model when worker_model is None.
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Worker, None), &parent),
+            "gpt-6.2-mini"
+        );
+        // Worker-specific model overrides global subagent_model.
+        parent.parent_worker_model = Some("gpt-6.2-codex".into());
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Worker, None), &parent),
+            "gpt-6.2-codex"
+        );
+        // Worker = "parent" pins back to parent_model even when global subagent_model is set.
+        parent.parent_worker_model = Some("parent".into());
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Worker, None), &parent),
+            "gpt-6.2-sol"
+        );
+        // Explicit spec.model overrides all runtime defaults.
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Worker, Some("explicit-m")), &parent),
+            "explicit-m"
+        );
+        // Clearing all overrides falls back to parent_model.
+        parent.parent_subagent_model = None;
+        parent.parent_worker_model = None;
+        parent.parent_fast_model = None;
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Explore, None), &parent),
+            "gpt-6.2-sol"
+        );
     }
 }
 

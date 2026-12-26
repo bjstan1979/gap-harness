@@ -481,6 +481,160 @@ fn apply_effort_command_at(
     }
 }
 
+/// Which subagent role a saved model default applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentRole {
+    /// Global fallback for all subagents (`Explore` and `Worker`).
+    Subagent,
+    /// Dedicated model for `Worker` subagents.
+    Worker,
+    /// Dedicated fast model for `Explore` subagents.
+    Fast,
+}
+
+impl SubagentRole {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Subagent => "Subagent (all)",
+            Self::Worker => "Worker",
+            Self::Fast => "Explore (fast)",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSubagentModels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<String>,
+}
+
+impl ProviderSubagentModels {
+    pub fn get(&self, role: SubagentRole) -> Option<&str> {
+        match role {
+            SubagentRole::Subagent => self.subagent.as_deref(),
+            SubagentRole::Worker => self.worker.as_deref(),
+            SubagentRole::Fast => self.fast.as_deref(),
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_role(&mut self, role: SubagentRole, value: Option<String>) {
+        let cleaned = value
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        match role {
+            SubagentRole::Subagent => self.subagent = cleaned,
+            SubagentRole::Worker => self.worker = cleaned,
+            SubagentRole::Fast => self.fast = cleaned,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.subagent.is_none() && self.worker.is_none() && self.fast.is_none()
+    }
+}
+
+/// Persistent per-provider subagent model defaults stored in
+/// `~/.gap-harness/subagent-models.json`.
+pub struct SubagentModelDefaults;
+
+impl SubagentModelDefaults {
+    fn path() -> Result<PathBuf> {
+        Ok(crate::agent::home_dir()
+            .context("Home directory unavailable")?
+            .join(".gap-harness/subagent-models.json"))
+    }
+
+    fn load_all_from(path: &Path) -> BTreeMap<String, ProviderSubagentModels> {
+        let Ok(bytes) = fs::read(path) else {
+            return BTreeMap::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    pub fn load_for(provider: ProviderKind) -> ProviderSubagentModels {
+        Self::path()
+            .ok()
+            .map(|p| Self::load_for_from(&p, provider))
+            .unwrap_or_default()
+    }
+
+    fn load_for_from(path: &Path, provider: ProviderKind) -> ProviderSubagentModels {
+        Self::load_all_from(path)
+            .remove(provider.as_str())
+            .unwrap_or_default()
+    }
+
+    pub fn set(
+        provider: ProviderKind,
+        role: SubagentRole,
+        model: &str,
+    ) -> Result<ProviderSubagentModels> {
+        let path = Self::path()?;
+        Self::set_at(&path, provider, role, model)
+    }
+
+    fn set_at(
+        path: &Path,
+        provider: ProviderKind,
+        role: SubagentRole,
+        model: &str,
+    ) -> Result<ProviderSubagentModels> {
+        let trimmed = model.trim();
+        ensure!(!trimmed.is_empty(), "Empty model ID");
+        let mut map = Self::load_all_from(path);
+        let entry = map.entry(provider.as_str().to_owned()).or_default();
+        entry.set_role(role, Some(trimmed.to_owned()));
+        let updated = entry.clone();
+        atomic_write_checked(path, &serde_json::to_vec_pretty(&map)?, || Ok(()))
+            .with_context(|| format!("Cannot save subagent models to {}", path.display()))?;
+        Ok(updated)
+    }
+
+    pub fn clear(provider: ProviderKind, role: SubagentRole) -> Result<ProviderSubagentModels> {
+        let path = Self::path()?;
+        Self::clear_at(&path, provider, role)
+    }
+
+    fn clear_at(
+        path: &Path,
+        provider: ProviderKind,
+        role: SubagentRole,
+    ) -> Result<ProviderSubagentModels> {
+        let mut map = Self::load_all_from(path);
+        let entry = map.entry(provider.as_str().to_owned()).or_default();
+        entry.set_role(role, None);
+        let updated = entry.clone();
+        if entry.is_empty() {
+            map.remove(provider.as_str());
+        }
+        if path.exists() || !map.is_empty() {
+            atomic_write_checked(path, &serde_json::to_vec_pretty(&map)?, || Ok(()))
+                .with_context(|| format!("Cannot save subagent models to {}", path.display()))?;
+        }
+        Ok(updated)
+    }
+
+    pub fn clear_all(provider: ProviderKind) -> Result<ProviderSubagentModels> {
+        let path = Self::path()?;
+        Self::clear_all_at(&path, provider)
+    }
+
+    fn clear_all_at(path: &Path, provider: ProviderKind) -> Result<ProviderSubagentModels> {
+        let mut map = Self::load_all_from(path);
+        if map.remove(provider.as_str()).is_some() {
+            atomic_write_checked(path, &serde_json::to_vec_pretty(&map)?, || Ok(()))
+                .with_context(|| format!("Cannot save subagent models to {}", path.display()))?;
+        }
+        Ok(ProviderSubagentModels::default())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,5 +788,76 @@ mod tests {
         );
         assert!(bad.message.contains("Usage: /effort"));
         assert_eq!(bad.current_effort, None);
+    }
+
+    #[test]
+    fn subagent_model_defaults_persist_and_isolate_by_provider() {
+        let dir = std::env::temp_dir().join(format!(
+            "gap_harness_subagent_defaults_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("subagent-models.json");
+
+        let saved = SubagentModelDefaults::set_at(
+            &path,
+            ProviderKind::Custom,
+            SubagentRole::Subagent,
+            "sudocode/gpt-6.2-mini",
+        )
+        .unwrap();
+        assert_eq!(saved.subagent.as_deref(), Some("sudocode/gpt-6.2-mini"));
+        SubagentModelDefaults::set_at(
+            &path,
+            ProviderKind::Custom,
+            SubagentRole::Worker,
+            "sudocode/gpt-6.2-sol",
+        )
+        .unwrap();
+        SubagentModelDefaults::set_at(
+            &path,
+            ProviderKind::Custom,
+            SubagentRole::Fast,
+            "sudocode/gpt-6.2-nano",
+        )
+        .unwrap();
+        SubagentModelDefaults::set_at(
+            &path,
+            ProviderKind::Codex,
+            SubagentRole::Fast,
+            "gpt-5.3-codex-spark",
+        )
+        .unwrap();
+
+        let custom = SubagentModelDefaults::load_for_from(&path, ProviderKind::Custom);
+        assert_eq!(custom.subagent.as_deref(), Some("sudocode/gpt-6.2-mini"));
+        assert_eq!(custom.worker.as_deref(), Some("sudocode/gpt-6.2-sol"));
+        assert_eq!(custom.fast.as_deref(), Some("sudocode/gpt-6.2-nano"));
+
+        let codex = SubagentModelDefaults::load_for_from(&path, ProviderKind::Codex);
+        assert_eq!(codex.subagent, None);
+        assert_eq!(codex.fast.as_deref(), Some("gpt-5.3-codex-spark"));
+
+        let after_clear =
+            SubagentModelDefaults::clear_at(&path, ProviderKind::Custom, SubagentRole::Worker)
+                .unwrap();
+        assert_eq!(after_clear.worker, None);
+        assert_eq!(
+            after_clear.subagent.as_deref(),
+            Some("sudocode/gpt-6.2-mini")
+        );
+
+        let after_all =
+            SubagentModelDefaults::clear_all_at(&path, ProviderKind::Custom).unwrap();
+        assert!(after_all.is_empty());
+        assert_eq!(
+            SubagentModelDefaults::load_for_from(&path, ProviderKind::Codex)
+                .fast
+                .as_deref(),
+            Some("gpt-5.3-codex-spark")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -325,6 +325,10 @@ async fn run(mut cli: Cli) -> Result<()> {
             model_default::ModelDefault::context_window_for(saved.as_ref(), provider_kind, &model);
         runtime.reasoning_effort =
             model_default::ModelThinkingLevels::resolve(provider_kind, &model);
+        let saved_subagents = model_default::SubagentModelDefaults::load_for(provider_kind);
+        runtime.subagent_model = saved_subagents.subagent;
+        runtime.worker_model = saved_subagents.worker;
+        runtime.fast_model = saved_subagents.fast;
         let start = match cli.prompt {
             _ if cli.recover => headless::Start::Recover,
             Some(prompt) => headless::Start::Prompt(prompt),
