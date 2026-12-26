@@ -200,7 +200,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "subagent".into(),
-            description: "Run 1..12 tasks in parallel. action: run (default), start (async), status, wait, cancel. mode: explore or worker. Prefer parallel worker subagents (worktree=true, auto_merge=true) when implementing >=2 large independent modules or tests with clear interfaces. Inherits active user text and matching parent-read files.".into(),
+            description: "Run 1..12 tasks concurrently. action: run (default), start (async), status, wait, cancel. mode: explore or worker. Prefer concurrent worker subagents (worktree=true, auto_merge=true) when implementing >=2 large independent modules or tests with clear interfaces. Inherits active user text and matching parent-read files.".into(),
             parameters: {
                 let task_item = json!({
                     "type": "object",
