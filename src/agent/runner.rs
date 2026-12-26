@@ -67,7 +67,7 @@ const HOST_OS: &str = "macOS";
 #[cfg(not(any(windows, target_os = "macos")))]
 const HOST_OS: &str = "Linux";
 
-const BATCH_EDIT_GUIDANCE: &str = "Batch independent reads, searches, and read-only shell checks in the same turn—the runtime executes them concurrently. Batch known changes to each file in one `edit` call, and batch independent multi-file edits/writes in the same turn. For >=2 large independent modules or tests with clear interfaces, prefer parallel `subagent` workers (`worktree=true, auto_merge=true`).";
+const BATCH_EDIT_GUIDANCE: &str = "Batch independent reads, searches, and read-only shell checks in the same turn—the runtime executes them concurrently. Batch known changes to each file in one `edit` call, and batch independent multi-file edits/writes in the same turn. For >=2 large independent modules or tests with clear interfaces, prefer concurrent `subagent` workers (`worktree=true, auto_merge=true`).";
 
 const BASE_SYSTEM_PROMPT: &str = concat!(
     "Prefer native `glob`, `grep`, and `read` (including `mode='outline'`) for file inspection. ",
