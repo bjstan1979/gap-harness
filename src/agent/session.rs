@@ -1026,6 +1026,47 @@ mod tests {
     }
 
     #[test]
+    fn randomized_batch_crash_replays_only_complete_commits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("日志.jsonl");
+        let open = || SessionStore::open_at(path.clone());
+        let mut store = open()?;
+        store.append(checkpoint())?;
+        let base = fs::read(&path)?;
+        store.append_all(
+            (0..4)
+                .map(|i| SessionPayload::Checkpoint {
+                    label: format!("约束🦀 {i}\n\t\0\\\""),
+                    auto: true,
+                })
+                .collect(),
+        )?;
+        drop(store);
+        let log = fs::read(&path)?;
+        let mut seed = 0x57ab_37c1_u32;
+        for i in 0..192 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let cut = match i {
+                0..=2 => log.len() - i,
+                _ => base.len() + seed as usize % (log.len() - base.len()),
+            };
+            fs::write(&path, &log[..cut])?;
+            let expected = if cut >= log.len() - 1 { 5 } else { 1 };
+            let mut recovered = open().with_context(|| format!("cut={cut}"))?;
+            assert_eq!(recovered.entries.len(), expected, "cut={cut}");
+            assert_eq!(fs::read(&path)?, log[..cut]);
+            if i < 3 || i % 16 == 0 {
+                let id = recovered.append(checkpoint())?.id;
+                assert_eq!(id, format!("e_{}", expected + 1));
+                drop(recovered);
+                assert_eq!(open()?.entries.len(), expected + 1);
+                assert!(fs::read(&path)?.starts_with(&base));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn batch_replay_repairs_from_first_row_and_rejects_corruption() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("log.jsonl");
