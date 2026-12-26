@@ -1,0 +1,685 @@
+#[path = "codex_catalog.rs"]
+mod catalog;
+#[path = "codex_wire.rs"]
+mod wire;
+
+#[cfg(test)]
+use catalog::{
+    BUILTIN_CATALOG_MS, builtin_codex_models, merge_codex_catalogs, normalize_reasoning_effort,
+};
+pub use catalog::{context_window_for, list_codex_models};
+use wire::{build_codex_responses_body, parse_responses_sse_stream};
+
+use crate::provider::auth_store::{AuthStore, OAuthEntry, now_epoch_ms};
+#[cfg(test)]
+use crate::provider::types::ChatMessage;
+use crate::provider::types::{ChatRequest, ModelInfo, StreamEvent};
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use reqwest::header::{HeaderMap, HeaderValue};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+
+const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
+const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
+const DEVICE_USER_CODE_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
+const DEVICE_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
+const DEVICE_VERIFICATION_URI: &str = "https://auth.openai.com/codex/device";
+const DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
+const SCOPE: &str = "openid profile email offline_access";
+const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
+const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
+
+#[derive(Clone)]
+pub struct CodexProvider {
+    base_url: String,
+    auth_store: AuthStore,
+    http: reqwest::Client,
+}
+
+impl CodexProvider {
+    pub fn new(auth_store: AuthStore) -> Result<Self> {
+        let base_url = std::env::var("CODEX_BASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_CODEX_BASE_URL.into());
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()?;
+        Ok(Self {
+            base_url,
+            auth_store,
+            http,
+        })
+    }
+
+    pub fn list_models(&self) -> Vec<ModelInfo> {
+        list_codex_models()
+    }
+
+    fn resolve_url(&self) -> String {
+        let norm = self.base_url.trim_end_matches('/');
+        if norm.ends_with("/codex/responses") {
+            norm.to_string()
+        } else if norm.ends_with("/codex") {
+            format!("{norm}/responses")
+        } else {
+            format!("{norm}/codex/responses")
+        }
+    }
+
+    async fn ensure_fresh_cred(&self) -> Result<(String, OAuthEntry)> {
+        let (key, _) = self
+            .auth_store
+            .get_codex_oauth()
+            .ok_or_else(|| anyhow!("Codex not authenticated — run /login codex"))?;
+        let http = self.http.clone();
+        let entry = self
+            .auth_store
+            .ensure_fresh_oauth(&key, move |old| async move {
+                refresh_codex_token(&http, old).await
+            })
+            .await?;
+        Ok((key, entry))
+    }
+
+    pub async fn login_browser<F>(&self, on_url: F) -> Result<OAuthEntry>
+    where
+        F: FnOnce(&str),
+    {
+        let (verifier, challenge) = generate_pkce();
+        let state = uuid::Uuid::new_v4().simple().to_string();
+        let auth_url = format!(
+            "{AUTHORIZE_URL}?response_type=code&client_id={CLIENT_ID}&redirect_uri={}&scope={}&code_challenge={challenge}&code_challenge_method=S256&state={state}&id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=pi",
+            urlencoding_simple(REDIRECT_URI),
+            urlencoding_simple(SCOPE),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:1455")
+            .await
+            .context("Failed to bind 127.0.0.1:1455 for Codex OAuth callback")?;
+        on_url(&auth_url);
+
+        let (code, got_state) =
+            tokio::time::timeout(Duration::from_secs(300), wait_for_oauth_callback(listener))
+                .await
+                .context("Codex OAuth browser callback timed out")??;
+
+        if got_state.as_deref() != Some(state.as_str()) {
+            bail!("Codex OAuth state mismatch");
+        }
+
+        let entry = exchange_codex_code(&self.http, &code, &verifier, REDIRECT_URI).await?;
+        let key = self
+            .auth_store
+            .get_codex_oauth()
+            .map(|(k, _)| k)
+            .unwrap_or_else(|| "openai-codex".into());
+        self.auth_store.upsert_oauth(&key, &entry).await?;
+        Ok(entry)
+    }
+
+    pub async fn login_device_code<F>(&self, on_prompt: F) -> Result<OAuthEntry>
+    where
+        F: FnOnce(&str, &str),
+    {
+        let resp: Value = self
+            .http
+            .post(DEVICE_USER_CODE_URL)
+            .json(&json!({ "client_id": CLIENT_ID }))
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        let device_auth_id = resp
+            .get("device_auth_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing device_auth_id: {resp}"))?
+            .to_string();
+        let user_code = resp
+            .get("user_code")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Missing user_code: {resp}"))?
+            .to_string();
+        let interval_sec = resp
+            .get("interval")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
+            .unwrap_or(5);
+
+        on_prompt(DEVICE_VERIFICATION_URI, &user_code);
+
+        let deadline = Instant::now() + Duration::from_secs(15 * 60);
+        let mut sleep_secs = interval_sec.max(2);
+        while Instant::now() < deadline {
+            let r = self
+                .http
+                .post(DEVICE_TOKEN_URL)
+                .json(&json!({ "device_auth_id": device_auth_id, "user_code": user_code }))
+                .send()
+                .await?;
+            if r.status().is_success() {
+                let j: Value = r.json().await?;
+                let code = j
+                    .get("authorization_code")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing authorization_code"))?;
+                let verifier = j
+                    .get("code_verifier")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing code_verifier"))?;
+                let entry =
+                    exchange_codex_code(&self.http, code, verifier, DEVICE_REDIRECT_URI).await?;
+                let key = self
+                    .auth_store
+                    .get_codex_oauth()
+                    .map(|(k, _)| k)
+                    .unwrap_or_else(|| "openai-codex".into());
+                self.auth_store.upsert_oauth(&key, &entry).await?;
+                return Ok(entry);
+            }
+            let status = r.status().as_u16();
+            if status != 403 && status != 404 {
+                let body = r.text().await.unwrap_or_default();
+                if body.contains("slow_down") {
+                    sleep_secs = (sleep_secs + 5).min(30);
+                } else if !body.contains("authorization_pending") {
+                    bail!("Codex device auth failed ({status}): {body}");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
+        }
+        bail!("Codex device code login timed out")
+    }
+
+    pub async fn stream_chat(
+        &self,
+        req: ChatRequest,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+    ) -> Result<()> {
+        let (cred_key, mut cred) = self.ensure_fresh_cred().await?;
+        let mut body = build_codex_responses_body(&req);
+        let url = self.resolve_url();
+
+        let build_headers = |c: &OAuthEntry| -> Result<HeaderMap> {
+            let account_id = extract_chatgpt_account_id(&c.access)
+                .or_else(|| {
+                    c.extra
+                        .get("accountId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .ok_or_else(|| anyhow!("Failed to extract chatgpt_account_id from Codex JWT"))?;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                HeaderValue::from_str(&format!("Bearer {}", c.access))?,
+            );
+            headers.insert("chatgpt-account-id", HeaderValue::from_str(&account_id)?);
+            headers.insert(
+                "openai-beta",
+                HeaderValue::from_static("responses=experimental"),
+            );
+            headers.insert("originator", HeaderValue::from_static("pi"));
+            headers.insert("accept", HeaderValue::from_static("text/event-stream"));
+            headers.insert("content-type", HeaderValue::from_static("application/json"));
+            if !req.session_id.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&req.session_id) {
+                    headers.insert("session-id", v.clone());
+                    headers.insert("x-client-request-id", v);
+                }
+            }
+            Ok(headers)
+        };
+
+        let mut resp = self
+            .http
+            .post(&url)
+            .headers(build_headers(&cred)?)
+            .json(&body)
+            .send()
+            .await?;
+
+        // 401/403 mid-flight single token refresh + retry
+        if matches!(resp.status().as_u16(), 401 | 403) && !cred.refresh.is_empty() {
+            let http = self.http.clone();
+            match self
+                .auth_store
+                .replace_oauth(&cred_key, &cred.access, move |old| async move {
+                    refresh_codex_token(&http, old).await
+                })
+                .await
+            {
+                Ok(next) => {
+                    cred = next;
+                    resp = self
+                        .http
+                        .post(&url)
+                        .headers(build_headers(&cred)?)
+                        .json(&body)
+                        .send()
+                        .await?;
+                }
+                Err(e) if super::retryable(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+
+        // Some Codex gateways refuse an output limit. It only trims compaction
+        // summaries, so losing it is better than losing compaction.
+        if resp.status().as_u16() == 400 && body.get("max_output_tokens").is_some() {
+            let text = resp.text().await.unwrap_or_default();
+            if !text.contains("max_output_tokens") {
+                bail!("HTTP 400 Bad Request: {text}");
+            }
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("max_output_tokens");
+            }
+            resp = self
+                .http
+                .post(&url)
+                .headers(build_headers(&cred)?)
+                .json(&body)
+                .send()
+                .await?;
+        }
+
+        let resp = super::check_status(resp).await?;
+        parse_responses_sse_stream(resp, tx).await
+    }
+}
+
+pub fn is_terminal_rate_limit_error(error_text: &str) -> bool {
+    let lower = error_text.to_ascii_lowercase();
+    [
+        "gousagelimiterror",
+        "freeusagelimiterror",
+        "monthly usage limit reached",
+        "available balance",
+        "insufficient_quota",
+        "out of budget",
+        "quota exceeded",
+        "billing",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub(super) fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        return Some(ms);
+    }
+    headers
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| retry_after_secs(s.trim(), chrono::Utc::now()))
+        .map(|secs| secs.saturating_mul(1000))
+}
+
+/// Seconds or an HTTP date.
+fn retry_after_secs(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    value.parse().ok().or_else(|| {
+        let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+        u64::try_from((at.to_utc() - now).num_seconds()).ok()
+    })
+}
+
+pub fn extract_chatgpt_account_id(access_token: &str) -> Option<String> {
+    let part = access_token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(part)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(part))
+        .ok()?;
+    let payload: Value = serde_json::from_slice(&decoded).ok()?;
+    payload
+        .get(JWT_CLAIM_PATH)
+        .and_then(|v| v.get("chatgpt_account_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn generate_pkce() -> (String, String) {
+    let verifier = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let digest = Sha256::digest(verifier.as_bytes());
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    (verifier, challenge)
+}
+
+fn urlencoding_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn wait_for_oauth_callback(listener: TcpListener) -> Result<(String, Option<String>)> {
+    // Browsers open spare connections and ask for a favicon. Only a request for
+    // the callback path is an answer; the caller bounds the total wait.
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+        let mut buf = vec![0u8; 8192];
+        let read = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+        let Ok(Ok(n)) = read else { continue };
+        let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let target = request.split_whitespace().nth(1).unwrap_or("");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let field = |name: &str| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        };
+        let (code, refusal) = (field("code"), field("error"));
+        if path != "/auth/callback" || (code.is_none() && refusal.is_none()) {
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            continue;
+        }
+        let title = if code.is_some() {
+            "login complete"
+        } else {
+            "login was refused"
+        };
+        let html = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<html><body><h2>gap-harness Codex {title}</h2><p>You can close this tab.</p></body></html>"
+        );
+        let _ = socket.write_all(html.as_bytes()).await;
+        let _ = socket.shutdown().await;
+        return match code {
+            Some(code) => Ok((code, field("state"))),
+            None => bail!("Codex login was refused: {}", refusal.unwrap_or_default()),
+        };
+    }
+}
+
+async fn exchange_codex_code(
+    http: &reqwest::Client,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<OAuthEntry> {
+    let resp = http
+        .post(TOKEN_URL)
+        .timeout(std::time::Duration::from_secs(15))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", CLIENT_ID),
+            ("code", code),
+            ("code_verifier", verifier),
+            ("redirect_uri", redirect_uri),
+        ])
+        .send()
+        .await?;
+    read_codex_token_response(resp, None).await
+}
+
+async fn refresh_codex_token(http: &reqwest::Client, old: OAuthEntry) -> Result<OAuthEntry> {
+    let resp = http
+        .post(TOKEN_URL)
+        .timeout(std::time::Duration::from_secs(15))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", old.refresh.as_str()),
+            ("client_id", CLIENT_ID),
+        ])
+        .send()
+        .await?;
+    read_codex_token_response(resp, Some(old)).await
+}
+
+async fn read_codex_token_response(
+    resp: reqwest::Response,
+    previous: Option<OAuthEntry>,
+) -> Result<OAuthEntry> {
+    let resp = super::check_status(resp)
+        .await
+        .context("Codex token request failed")?;
+    let j: Value = resp.json().await?;
+    let access = j
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("Missing access_token in Codex token response"))?
+        .to_string();
+    let refresh = j
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        // A server that does not rotate the token may leave it out (RFC 6749, 6).
+        .or_else(|| previous.as_ref().map(|old| old.refresh.clone()))
+        .ok_or_else(|| anyhow!("Missing refresh_token in Codex token response"))?;
+    let expires_in = j.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
+    let mut extra = previous.map(|old| old.extra).unwrap_or_default();
+    if let Some(acc) = extract_chatgpt_account_id(&access) {
+        extra.insert("accountId".into(), json!(acc));
+    }
+    Ok(OAuthEntry {
+        auth_type: "oauth".into(),
+        access,
+        refresh,
+        expires: now_epoch_ms() + expires_in * 1000,
+        extra,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_chatgpt_account_id_from_jwt() {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_12345"}}"#);
+        let jwt = format!("hdr.{payload}.sig");
+        assert_eq!(
+            extract_chatgpt_account_id(&jwt).as_deref(),
+            Some("acct_12345")
+        );
+    }
+
+    #[tokio::test]
+    async fn login_callback_ignores_spare_connections_and_other_paths() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let waiting = tokio::spawn(wait_for_oauth_callback(listener));
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        for path in ["/favicon.ico", "/auth/callback?code=abc&state=xyz"] {
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            let _ = socket.read_to_end(&mut reply).await;
+        }
+        let (code, state) = waiting.await.unwrap().unwrap();
+        assert_eq!((code.as_str(), state.as_deref()), ("abc", Some("xyz")));
+    }
+
+    #[test]
+    fn pkce_challenge_is_base64url_sha256() {
+        let (v, c) = generate_pkce();
+        assert_eq!(v.len(), 64);
+        assert!(!c.contains('='));
+        assert!(!c.contains('+'));
+        assert!(!c.contains('/'));
+    }
+
+    #[test]
+    fn reads_retry_after_as_seconds_or_date() {
+        let now = chrono::DateTime::parse_from_rfc2822("Tue, 22 Dec 2026 10:00:00 GMT")
+            .unwrap()
+            .to_utc();
+        assert_eq!(retry_after_secs("7", now), Some(7));
+        assert_eq!(
+            retry_after_secs("Tue, 22 Dec 2026 10:01:30 GMT", now),
+            Some(90)
+        );
+        assert_eq!(retry_after_secs("Tue, 22 Dec 2026 09:00:00 GMT", now), None);
+        assert_eq!(retry_after_secs("soon", now), None);
+    }
+
+    #[test]
+    fn distinguishes_terminal_quota_errors() {
+        assert!(is_terminal_rate_limit_error("Error: insufficient_quota"));
+        assert!(is_terminal_rate_limit_error("Monthly usage limit reached"));
+        assert!(!is_terminal_rate_limit_error(
+            "rate_limit_exceeded, try again in 2s"
+        ));
+    }
+
+    #[test]
+    fn merges_pi_codex_catalog_without_downgrading_newer_builtin_models() {
+        let old_store = json!({
+            "openai-codex": {
+                "lastModified": BUILTIN_CATALOG_MS - 10_000,
+                "models": [
+                    {"id": "gpt-6.1-sol", "name": "Old 6.1", "api": "openai-codex-responses", "contextWindow": 272000, "type": "chat"},
+                    {"id": "gpt-legacy-extra", "name": "Extra", "api": "openai-codex-responses", "contextWindow": 200000, "type": "chat"},
+                    {"id": "gpt-image-1", "name": "Img", "api": "openai-images", "type": "image"}
+                ]
+            }
+        });
+        let merged = merge_codex_catalogs(builtin_codex_models(), Some(&old_store), None);
+        assert_eq!(merged[0].id, "gpt-6.3-astra");
+        assert_eq!(
+            merged
+                .iter()
+                .find(|m| m.id == "gpt-6.1-sol")
+                .unwrap()
+                .context_window,
+            500_000,
+            "older store must not overwrite newer builtin context window"
+        );
+        assert!(merged.iter().any(|m| m.id == "gpt-legacy-extra"));
+        assert!(!merged.iter().any(|m| m.id == "gpt-image-1"));
+
+        let newer_store = json!({
+            "openai-codex": {
+                "lastModified": BUILTIN_CATALOG_MS + 10_000,
+                "models": [
+                    {"id": "gpt-6.4-nova", "name": "GPT-6.4 Nova", "api": "openai-codex-responses", "contextWindow": 1000000, "type": "chat"},
+                    {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra+", "api": "openai-codex-responses", "contextWindow": 500000, "type": "chat"}
+                ]
+            }
+        });
+        let config = json!({
+            "providers": {
+                "openai-codex": {
+                    "modelOverrides": {
+                        "gpt-6.4-nova": { "contextWindow": 750000 }
+                    }
+                }
+            }
+        });
+        let merged =
+            merge_codex_catalogs(builtin_codex_models(), Some(&newer_store), Some(&config));
+        assert_eq!(merged[0].id, "gpt-6.4-nova");
+        assert_eq!(merged[0].context_window, 750_000);
+        assert_eq!(
+            merged
+                .iter()
+                .find(|m| m.id == "gpt-6.3-astra")
+                .unwrap()
+                .context_window,
+            500_000
+        );
+    }
+
+    #[test]
+    fn normalizes_reasoning_effort_for_active_codex_models() {
+        assert_eq!(
+            normalize_reasoning_effort("gpt-6.3-astra", "minimal"),
+            Some("low")
+        );
+        assert_eq!(normalize_reasoning_effort("gpt-6.3-astra", "none"), None);
+        assert_eq!(normalize_reasoning_effort("gpt-6.3-astra", "off"), None);
+        assert_eq!(normalize_reasoning_effort("gpt-6.2-sol", "off"), None);
+        assert_eq!(
+            normalize_reasoning_effort("gpt-6.3-astra", "max"),
+            Some("max")
+        );
+        assert_eq!(
+            normalize_reasoning_effort("gpt-6.3-astra", "xhigh"),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalize_reasoning_effort("gpt-5.5", "minimal"),
+            Some("low")
+        );
+    }
+
+    #[test]
+    fn codex_responses_body_omits_reasoning_when_effort_is_off() {
+        let req = ChatRequest {
+            session_id: "s1".into(),
+            model: "gpt-6.2-sol".into(),
+            system_prompt: "sys".into(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: Vec::new(),
+            tool_choice: crate::provider::types::ToolChoice::Auto,
+            max_tokens: None,
+            reasoning_effort: Some("off".into()),
+        };
+        let body = build_codex_responses_body(&req);
+        assert!(body.get("reasoning").is_none(), "{body}");
+    }
+
+    #[test]
+    fn codex_responses_body_serializes_tool_images_as_input_image() {
+        use crate::provider::types::ImageAttachment;
+
+        let req = ChatRequest {
+            session_id: "s1".into(),
+            model: "gpt-6.2-sol".into(),
+            system_prompt: "sys".into(),
+            messages: vec![ChatMessage::Tool {
+                tool_call_id: "call_1".into(),
+                tool_name: "read".into(),
+                content: "Read image file [image/png]".into(),
+                is_error: false,
+                images: vec![ImageAttachment {
+                    mime_type: "image/png".into(),
+                    data: "AAAA".into(),
+                }],
+            }],
+            tools: Vec::new(),
+            tool_choice: crate::provider::types::ToolChoice::Auto,
+            max_tokens: None,
+            reasoning_effort: None,
+        };
+        let body = build_codex_responses_body(&req);
+        let output = &body["input"][1]["output"];
+        assert_eq!(body["input"][1]["type"], "function_call_output");
+        assert_eq!(output[0]["type"], "input_text");
+        assert_eq!(output[0]["text"], "Read image file [image/png]");
+        assert_eq!(output[1]["type"], "input_image");
+        assert_eq!(output[1]["detail"], "auto");
+        assert_eq!(output[1]["image_url"], "data:image/png;base64,AAAA");
+    }
+}

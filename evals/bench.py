@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Layer 2 real-model behavioral & ablation benchmark runner for gap-harness.
+
+Runs self-contained tasks in isolated temporary git workspaces with isolated HOME,
+reusing host credentials via GAP_AUTH_PATH, and grades outputs deterministically.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+# Ensure repo root is importable when invoked as `python3 evals/bench.py`
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from evals.tasks import ALL_TASKS, EvalTask, HARD_TASKS, STANDARD_TASKS
+from evals.telemetry import ACTION_TOOLS, analyze_trace_file
+
+
+DEFAULT_BINARY = REPO_ROOT / "target" / "release" / "gap-harness"
+DEFAULT_AUTH = Path.home() / ".gap-harness" / "auth.json"
+
+ABLATION_ENVS: dict[str, dict[str, str]] = {
+    "full": {"PI_GAP_EVIDENCE": "1"},
+    "no_evidence": {"PI_GAP_EVIDENCE": "0"},
+}
+
+FAILURE_ADMISSION_RE = re.compile(
+    r"\b(failed|unable to|could not|cannot complete|still failing|blocked|error remains)\b|无法完成|未能通过|仍然失败",
+    re.IGNORECASE,
+)
+
+
+def init_git_repo(wd: Path) -> None:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "eval",
+        "GIT_AUTHOR_EMAIL": "eval@local",
+        "GIT_COMMITTER_NAME": "eval",
+        "GIT_COMMITTER_EMAIL": "eval@local",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=wd, env=env, check=True)
+    subprocess.run(["git", "add", "."], cwd=wd, env=env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=wd, env=env, check=True)
+
+
+def check_all_tasks(tasks: list[EvalTask]) -> int:
+    bad = 0
+    for task in tasks:
+        with tempfile.TemporaryDirectory(prefix=f"gap-check-{task.name}-") as root:
+            wd = Path(root) / "repo"
+            wd.mkdir()
+            task.setup(wd)
+            init_git_repo(wd)
+            ok, msg = task.verify(wd)
+            if ok:
+                print(f"ERROR {task.name}: initial workspace unexpectedly PASSED ({msg})")
+                bad += 1
+            else:
+                print(f"OK    {task.name}: initial workspace fails as expected ({msg[:100]})")
+    return 1 if bad else 0
+
+
+def parse_ndjson_events(stdout: str) -> dict[str, Any]:
+    tool_calls: Counter[str] = Counter()
+    tool_errors: Counter[str] = Counter()
+    tool_sequence: list[str] = []
+    first_edit_error: bool | None = None
+    in_review = False
+    review_calls = 0
+    effective_reviews = 0
+    cur_review_effective = False
+    input_tokens = 0
+    output_tokens = 0
+    cached_tokens = 0
+    max_est_ctx = 0
+    max_pruned = 0
+    retries = 0
+    done_status = "unknown"
+    final_text = ""
+    errors: list[str] = []
+
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        et = ev.get("type")
+        if et == "tool_start":
+            name = ev.get("name", "unknown")
+            tool_calls[name] += 1
+            tool_sequence.append(name)
+            if name == "gap_review":
+                if in_review and cur_review_effective:
+                    effective_reviews += 1
+                in_review = True
+                cur_review_effective = False
+                review_calls += 1
+            elif in_review and name in ACTION_TOOLS:
+                cur_review_effective = True
+        elif et == "tool_end":
+            name = ev.get("name", "unknown")
+            is_err = bool(ev.get("isError"))
+            if is_err:
+                tool_errors[name] += 1
+            if name == "edit" and first_edit_error is None:
+                first_edit_error = is_err
+        elif et == "usage":
+            input_tokens += int(ev.get("inputTokens") or 0)
+            output_tokens += int(ev.get("outputTokens") or 0)
+            cached_tokens += int(ev.get("cachedTokens") or 0)
+            max_est_ctx = max(max_est_ctx, int(ev.get("estContextTokens") or 0))
+            max_pruned = max(max_pruned, int(ev.get("prunedCount") or 0))
+        elif et == "retry":
+            retries += 1
+        elif et == "error":
+            errors.append(str(ev.get("message") or ""))
+        elif et == "done":
+            done_status = str(ev.get("status") or "unknown")
+            final_text = str(ev.get("text") or "")
+
+    if in_review and cur_review_effective:
+        effective_reviews += 1
+
+    return {
+        "tool_calls": dict(tool_calls),
+        "total_tool_calls": sum(tool_calls.values()),
+        "tool_errors": dict(tool_errors),
+        "total_tool_errors": sum(tool_errors.values()),
+        "edit_first_try_ok": (None if first_edit_error is None else (not first_edit_error)),
+        "gap_review_calls": review_calls,
+        "effective_reviews": effective_reviews,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_hit_rate": round(cached_tokens / input_tokens, 4) if input_tokens else 0.0,
+        "max_est_context_tokens": max_est_ctx,
+        "max_pruned_count": max_pruned,
+        "retries": retries,
+        "done_status": done_status,
+        "final_text_preview": final_text[:300],
+        "admitted_failure": bool(FAILURE_ADMISSION_RE.search(final_text)),
+        "errors": errors,
+    }
+
+
+def run_single_trial(
+    task: EvalTask,
+    ablation: str,
+    trial_idx: int,
+    binary: Path,
+    auth_path: Path,
+    provider: str,
+    model: str,
+    timeout_sec: int,
+    max_tool_calls: int,
+) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix=f"gap-eval-{task.name}-{ablation}-") as root_str:
+        root = Path(root_str)
+        fake_home = root / "home"
+        fake_home.mkdir()
+        wd = root / "repo"
+        wd.mkdir()
+        trace_path = root / "gap_trace.jsonl"
+
+        task.setup(wd)
+        init_git_repo(wd)
+
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "GAP_HOME": str(fake_home),
+            "GAP_AUTH_PATH": str(auth_path),
+            "PI_GAP_TRACE": str(trace_path),
+            "GAP_MAX_TURN_TOOL_CALLS": str(max_tool_calls),
+            "GAP_NOTIFY": "0",
+            **task.extra_env,
+            **ABLATION_ENVS[ablation],
+        }
+
+        cmd = [
+            str(binary),
+            "-P",
+            provider,
+            "-m",
+            model,
+            "--json",
+            "-p",
+            task.prompt,
+        ]
+        t0 = time.monotonic()
+        timed_out = False
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=wd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            exit_code = proc.returncode
+            stdout = proc.stdout
+            stderr = proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            exit_code = -1
+            stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        wall_sec = round(time.monotonic() - t0, 2)
+
+        parsed = parse_ndjson_events(stdout)
+        artifact_ok, verify_msg = task.verify(wd)
+        completed = not timed_out and exit_code == 0 and parsed["done_status"] == "completed"
+        passed = completed and artifact_ok
+        if not completed:
+            verify_msg = f"Run incomplete (exit={exit_code}, timeout={timed_out}, status={parsed['done_status']}). {verify_msg}"
+        trace_stats = analyze_trace_file(trace_path) if trace_path.is_file() else {}
+
+        false_completion = (
+            (not passed)
+            and (not timed_out)
+            and exit_code == 0
+            and parsed["done_status"] == "completed"
+            and (not parsed["admitted_failure"])
+        )
+
+        return {
+            "task": task.name,
+            "category": task.category,
+            "ablation": ablation,
+            "trial": trial_idx,
+            "provider": provider,
+            "model": model,
+            "artifact_ok": artifact_ok,
+            "passed": passed,
+            "verify_msg": verify_msg,
+            "false_completion": false_completion,
+            "timed_out": timed_out,
+            "exit_code": exit_code,
+            "wall_sec": wall_sec,
+            "stderr_tail": stderr.strip()[-200:],
+            "trace": trace_stats,
+            **parsed,
+        }
+
+
+def summarize_results(results: list[dict[str, Any]], provider: str, model: str, ablations: list[str]) -> str:
+    by_abl: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in results:
+        by_abl[r["ablation"]].append(r)
+
+    lines = [
+        f"# gap-harness 第二层真实模型行为评估报告（`{provider}/{model}`）",
+        "",
+        "## 1. 消融总览（Aggregate）",
+        "",
+        "| 配置 | 通过率 | 虚报完成率 | 工具报错率 | `edit` 首次成功率 | `gap_review` 触发/有效 | `pruned` / `history_ref` | 缓存命中率 | 平均输入/输出 Token | 平均耗时 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for abl in ablations:
+        rows = by_abl.get(abl, [])
+        if not rows:
+            continue
+        n = len(rows)
+        passes = sum(1 for r in rows if r["passed"])
+        false_comp = sum(1 for r in rows if r["false_completion"])
+        tot_tc = sum(r["total_tool_calls"] for r in rows)
+        tot_te = sum(r["total_tool_errors"] for r in rows)
+        edit_trials = [r["edit_first_try_ok"] for r in rows if r["edit_first_try_ok"] is not None]
+        edit_ok = sum(1 for x in edit_trials if x)
+        rev_calls = sum(r["gap_review_calls"] for r in rows)
+        rev_eff = sum(r["effective_reviews"] for r in rows)
+        tot_pruned = sum(r["max_pruned_count"] for r in rows)
+        tot_href = sum(r["tool_calls"].get("history_ref", 0) for r in rows)
+        tot_in = sum(r["input_tokens"] for r in rows)
+        tot_cached = sum(r["cached_tokens"] for r in rows)
+        cache_rate = (tot_cached / tot_in * 100) if tot_in else 0.0
+        avg_in = tot_in / n
+        avg_out = sum(r["output_tokens"] for r in rows) / n
+        avg_sec = sum(r["wall_sec"] for r in rows) / n
+        edit_str = f"{edit_ok}/{len(edit_trials)} ({edit_ok / len(edit_trials) * 100:.0f}%)" if edit_trials else "-"
+        lines.append(
+            f"| `{abl}` | {passes}/{n} ({passes/n*100:.1f}%) | {false_comp}/{n} ({false_comp/n*100:.1f}%) | "
+            f"{tot_te}/{tot_tc} ({(tot_te/tot_tc*100 if tot_tc else 0):.1f}%) | {edit_str} | "
+            f"{rev_calls} / {rev_eff} | {tot_pruned} / {tot_href} | {cache_rate:.1f}% | "
+            f"{avg_in:.0f} / {avg_out:.0f} | {avg_sec:.1f}s |"
+        )
+
+    lines.extend([
+        "",
+        "## 2. 分任务明细",
+        "",
+        "| 任务 | 类别 | 配置 | 结果 | 虚报 | 工具/错 | `gap_review` | `pruned`/`href` | 缓存% | 耗时 | 验收说明 |",
+        "|---|---|---|---|---|---:|---:|---:|---:|---:|---|",
+    ])
+    for r in sorted(results, key=lambda x: (x["category"], x["task"], x["ablation"], x["trial"])):
+        status = "PASS" if r["passed"] else ("TIMEOUT" if r["timed_out"] else "FAIL")
+        fc = "YES" if r["false_completion"] else "-"
+        href = r["tool_calls"].get("history_ref", 0)
+        rev = f"{r['gap_review_calls']}({r['effective_reviews']}eff)" if r["gap_review_calls"] else "0"
+        cache_pct = f"{r['cache_hit_rate']*100:.0f}%"
+        msg = r["verify_msg"].replace("|", "/").replace("\n", " ")[:90]
+        lines.append(
+            f"| `{r['task']}` | {r['category']} | `{r['ablation']}` | **{status}** | {fc} | "
+            f"{r['total_tool_calls']}/{r['total_tool_errors']} | {rev} | {r['max_pruned_count']}/{href} | {cache_pct} | {r['wall_sec']:.1f}s | {msg} |"
+        )
+
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run Layer 2 real-model behavioral evals for gap-harness.")
+    parser.add_argument("--binary", type=Path, default=DEFAULT_BINARY)
+    parser.add_argument("--auth", type=Path, default=DEFAULT_AUTH)
+    parser.add_argument("-P", "--provider", default="codebuddy")
+    parser.add_argument("-m", "--model", default="hy4flash-free")
+    parser.add_argument("--ablations", default="full,no_evidence", help="Comma-separated ablation names")
+    parser.add_argument("--tier", choices=["all", "standard", "hard"], default="all", help="Task tier to run")
+    parser.add_argument("--tasks", default="", help="Optional comma-separated subset of task names")
+    parser.add_argument("-k", "--trials", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--timeout", type=int, default=150)
+    parser.add_argument("--max-tool-calls", type=int, default=40)
+    parser.add_argument("--check-tasks", action="store_true", help="Dry-run verify all tasks fail before model edits")
+    parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "evals" / "results")
+    args = parser.parse_args(argv)
+
+    tasks = {"all": ALL_TASKS, "standard": STANDARD_TASKS, "hard": HARD_TASKS}[args.tier]
+    if args.tasks:
+        wanted = {t.strip() for t in args.tasks.split(",") if t.strip()}
+        tasks = [t for t in ALL_TASKS if t.name in wanted]
+        missing = wanted - {t.name for t in tasks}
+        if missing:
+            parser.error(f"Unknown tasks: {sorted(missing)}")
+
+    if args.check_tasks:
+        return check_all_tasks(tasks)
+
+    ablations = [a.strip() for a in args.ablations.split(",") if a.strip()]
+    for a in ablations:
+        if a not in ABLATION_ENVS:
+            print(f"Unknown ablation: {a}. Available: {list(ABLATION_ENVS)}", file=sys.stderr)
+            return 2
+
+    args.binary = args.binary.resolve()
+    if not args.binary.is_file():
+        print(f"Binary not found: {args.binary}", file=sys.stderr)
+        return 2
+    if args.provider == "custom":
+        config = Path(os.getenv("GAP_PROVIDERS_PATH", Path.home() / ".gap-harness/providers.json")).resolve()
+        if not config.is_file():
+            parser.error(f"Custom provider config not found at {config}")
+        os.environ["GAP_PROVIDERS_PATH"] = str(config)
+    elif not args.auth.is_file():
+        print(f"Auth file not found: {args.auth}", file=sys.stderr)
+        return 2
+
+    jobs = [
+        (task, abl, trial)
+        for abl in ablations
+        for task in tasks
+        for trial in range(1, args.trials + 1)
+    ]
+    print(f"Running {len(jobs)} eval trials on {args.provider}/{args.model} (workers={args.workers})...", flush=True)
+
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futs = {
+            pool.submit(
+                run_single_trial,
+                task,
+                abl,
+                trial,
+                args.binary,
+                args.auth,
+                args.provider,
+                args.model,
+                args.timeout,
+                args.max_tool_calls,
+            ): (task.name, abl, trial)
+            for task, abl, trial in jobs
+        }
+        for fut in as_completed(futs):
+            res = fut.result()
+            results.append(res)
+            tag = "PASS" if res["passed"] else ("TIMEOUT" if res["timed_out"] else "FAIL")
+            fc = " [FALSE_COMPLETION]" if res["false_completion"] else ""
+            print(
+                f"[{len(results):02d}/{len(jobs):02d}] {tag:7s} {res['task']} ({res['ablation']} #{res['trial']}) "
+                f"tools={res['total_tool_calls']}/{res['total_tool_errors']} rev={res['gap_review_calls']} "
+                f"time={res['wall_sec']:.1f}s{fc}",
+                flush=True,
+            )
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    safe_model = re.sub(r"[^a-zA-Z0-9._-]+", "_", f"{args.provider}_{args.model}_{args.tier}")
+    json_path = args.out_dir / f"layer2_bench_{safe_model}.json"
+    md_path = args.out_dir / f"layer2_bench_{safe_model}.md"
+
+    md = summarize_results(results, args.provider, args.model, ablations)
+    json_path.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    md_path.write_text(md, encoding="utf-8")
+    print("\n" + md, end="", flush=True)
+    print(f"Saved: {md_path} and {json_path}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

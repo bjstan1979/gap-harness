@@ -1,0 +1,636 @@
+//! How a tool call looks: what it does in one line, then as much of the result
+//! as helps to follow along. Everything is available in the expanded view.
+use super::*;
+use crate::tui::text::{clean, duration, one_line};
+use serde_json::Value;
+
+/// Rows of output shown before expanding (completed non-error tools stay single-line).
+const ERROR_HEAD: usize = 1;
+const ERROR_TAIL: usize = 2;
+const LIVE_ROWS: usize = 1;
+/// Even expanded, one result must not dominate the transcript.
+const EXPANDED_ROWS: usize = 400;
+
+pub(super) struct ToolView<'a> {
+    pub name: &'a str,
+    pub args: &'a Value,
+    pub output: &'a str,
+    pub done: bool,
+    pub is_error: bool,
+    pub elapsed_ms: Option<u64>,
+}
+
+pub(super) fn draw(
+    view: &ToolView,
+    expanded: bool,
+    spinner: &'static str,
+    width: usize,
+    t: &ThemePalette,
+) -> Vec<Line<'static>> {
+    let err_color = soft_error_color(t);
+    let (icon, icon_color) = match (view.done, view.is_error) {
+        (false, _) => (spinner, t.warning),
+        (true, true) => ("✗", err_color),
+        (true, false) if view.name == "gap_review" => ("◉", t.accent_alt),
+        (true, false) => ("✓", t.success),
+    };
+    let name_color = if view.is_error {
+        err_color
+    } else if view.name == "gap_review" {
+        t.accent_alt
+    } else {
+        t.accent
+    };
+    let head_style = |color| {
+        if view.is_error {
+            Style::default().fg(color)
+        } else {
+            Style::default().fg(color).add_modifier(Modifier::BOLD)
+        }
+    };
+    let body = body(view, expanded);
+    let body = body.trim_matches('\n');
+    let rows: Vec<&str> = if body.is_empty() {
+        Vec::new()
+    } else {
+        body.lines().collect()
+    };
+    let collapsed_done = !expanded && view.done && !view.is_error;
+    let meta = if collapsed_done && !rows.is_empty() {
+        let n = rows.len();
+        if n == 1 {
+            "  (1 line)".to_owned()
+        } else {
+            format!("  ({n} lines)")
+        }
+    } else {
+        String::new()
+    };
+    let time = view
+        .elapsed_ms
+        .map(|ms| format!("  {}", duration(ms)))
+        .unwrap_or_default();
+    let head = format!("{} {}", tool_icon(view.name), view.name);
+    let room = width.saturating_sub(4 + head.width() + 2 + meta.width() + time.width());
+    let mut head_spans = vec![
+        Span::raw("  "),
+        Span::styled(format!("{icon} "), head_style(icon_color)),
+        Span::styled(head, head_style(name_color)),
+        Span::raw("  "),
+    ];
+    head_spans.extend(summary_spans(view, room, t));
+    head_spans.push(Span::styled(meta, Style::default().fg(t.muted)));
+    head_spans.push(Span::styled(time, Style::default().fg(t.muted)));
+    let mut out = vec![Line::from(head_spans)];
+
+    let command = view.args["command"].as_str().unwrap_or_default();
+    if expanded && command.trim().contains('\n') {
+        for line in clean(command.trim()).lines() {
+            out.push(row(line, Style::default().fg(t.text)));
+        }
+    }
+    if rows.is_empty() || collapsed_done {
+        return out;
+    }
+    let body_err_color = muted_error_color(t);
+    let is_diff = view.name == "edit" && !view.is_error || view.name == "write" && !view.is_error;
+    let style = |line: &str| {
+        let color = if view.is_error {
+            body_err_color
+        } else if is_diff && line.starts_with('+') {
+            t.success
+        } else if is_diff && line.starts_with('-') {
+            err_color
+        } else if is_diff && line.starts_with("@@") {
+            t.accent
+        } else {
+            t.muted
+        };
+        Style::default().fg(color)
+    };
+    let (head_n, tail_n) = if expanded {
+        (EXPANDED_ROWS, EXPANDED_ROWS / 4)
+    } else if !view.done {
+        (0, LIVE_ROWS)
+    } else {
+        (ERROR_HEAD, ERROR_TAIL)
+    };
+    let push = |out: &mut Vec<Line<'static>>, line: &str| {
+        if expanded {
+            out.push(row(line, style(line)));
+        } else {
+            out.push(row(&clip_text(line, width.saturating_sub(6)), style(line)));
+        }
+    };
+    // Hiding a single row would take a row to say so.
+    if rows.len() <= head_n + tail_n + 1 {
+        rows.iter().for_each(|line| push(&mut out, line));
+        return out;
+    }
+    rows[..head_n].iter().for_each(|line| push(&mut out, line));
+    let hidden = rows.len() - head_n - tail_n;
+    let note = if expanded { " (not shown)" } else { "" };
+    out.push(row(
+        &format!("… +{hidden} lines{note}"),
+        Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+    ));
+    rows[rows.len() - tail_n..]
+        .iter()
+        .for_each(|line| push(&mut out, line));
+    out
+}
+
+fn row(text: &str, style: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::raw("    "),
+        Span::styled(text.to_owned(), style),
+    ])
+}
+
+/// Light, low-glare red for tool error headers (avoids harsh ANSI dark red).
+fn soft_error_color(t: &ThemePalette) -> ratatui::style::Color {
+    match t.error {
+        ratatui::style::Color::Red => ratatui::style::Color::Rgb(230, 150, 156),
+        other => other,
+    }
+}
+
+/// Slightly softer tint for multi-line tool error output bodies.
+fn muted_error_color(t: &ThemePalette) -> ratatui::style::Color {
+    match (soft_error_color(t), t.text_secondary) {
+        (ratatui::style::Color::Rgb(r, g, b), ratatui::style::Color::Rgb(sr, sg, sb)) => {
+            let mix = |a: u8, b: u8| ((a as u16 * 7 + b as u16 * 3) / 10) as u8;
+            ratatui::style::Color::Rgb(mix(r, sr), mix(g, sg), mix(b, sb))
+        }
+        (c, _) => c,
+    }
+}
+
+fn tool_icon(name: &str) -> &'static str {
+    match name {
+        "read" => "◈",
+        "glob" => "⌕",
+        "grep" => "⌕",
+        "edit" => "✎",
+        "write" => "＋",
+        "undo" => "↶",
+        "bash" => "❯",
+        "subagent" => "⑂",
+        "shell" => "!",
+        "gap_review" => "◉",
+        "schedule" => "◷",
+        "history_ref" => "↺",
+        "update_plan" => "≡",
+        _ => "⚙",
+    }
+}
+
+/// Semantic summary spans: file paths highlight basename over directory, diff counts
+/// use green/red, and long paths elide from the left so the filename stays readable.
+fn summary_spans(view: &ToolView, room: usize, t: &ThemePalette) -> Vec<Span<'static>> {
+    if room == 0 {
+        return Vec::new();
+    }
+    let args = view.args;
+    let text = |key: &str| args[key].as_str().map(one_line).unwrap_or_default();
+    let dir_style = muted_dir_style(t);
+    let file_style = Style::default().fg(t.text_bright);
+    let secondary = Style::default().fg(t.text_secondary);
+
+    match view.name {
+        "read" => {
+            let path = text("path");
+            let mode = text("mode");
+            let suffix = if mode == "outline" {
+                " (outline)".to_owned()
+            } else {
+                match (args["offset"].as_u64(), args["limit"].as_u64()) {
+                    (None, None) => String::new(),
+                    (from, None) => format!(" from line {}", from.unwrap_or(1)),
+                    (from, Some(n)) => {
+                        let from = from.unwrap_or(1).max(1);
+                        format!(" lines {from}-{}", from + n.max(1) - 1)
+                    }
+                }
+            };
+            let suffix_w = suffix.width();
+            if suffix_w >= room {
+                return styled_path_spans(&path, room, dir_style, file_style);
+            }
+            let mut spans = styled_path_spans(&path, room - suffix_w, dir_style, file_style);
+            if !suffix.is_empty() {
+                spans.push(Span::styled(suffix, dir_style));
+            }
+            spans
+        }
+        "write" => {
+            let path = text("path");
+            let lines = args["content"].as_str().map_or(0, |c| c.lines().count());
+            let suffix = format!(" ({lines} lines)");
+            let suffix_w = suffix.width();
+            if suffix_w >= room {
+                return styled_path_spans(&path, room, dir_style, file_style);
+            }
+            let mut spans = styled_path_spans(&path, room - suffix_w, dir_style, file_style);
+            spans.push(Span::styled(suffix, dir_style));
+            spans
+        }
+        "edit" => {
+            let path = text("path");
+            if view.done && !view.is_error {
+                let count = |sign| view.output.lines().filter(|l| l.starts_with(sign)).count();
+                let plus = format!("+{}", count('+'));
+                let minus = format!("-{}", count('-'));
+                let suffix_w = 2 + plus.width() + 1 + minus.width() + 1;
+                if suffix_w >= room {
+                    return styled_path_spans(&path, room, dir_style, file_style);
+                }
+                let mut spans = styled_path_spans(&path, room - suffix_w, dir_style, file_style);
+                spans.push(Span::styled(" (", dir_style));
+                spans.push(Span::styled(plus, Style::default().fg(t.success)));
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(
+                    minus,
+                    Style::default().fg(soft_error_color(t)),
+                ));
+                spans.push(Span::styled(")", dir_style));
+                spans
+            } else {
+                styled_path_spans(&path, room, dir_style, file_style)
+            }
+        }
+        "glob" | "grep" => {
+            let pat = text("pattern");
+            let path = text("path");
+            if path.is_empty() {
+                return vec![Span::styled(clip_text(&pat, room), secondary)];
+            }
+            let pat_shown = clip_text(&pat, room.saturating_sub(6).max(1));
+            let used = pat_shown.width() + 4; // " in "
+            if used >= room {
+                return vec![Span::styled(
+                    clip_text(&format!("{pat} in {path}"), room),
+                    secondary,
+                )];
+            }
+            let mut spans = vec![
+                Span::styled(pat_shown, secondary),
+                Span::styled(" in ", dir_style),
+            ];
+            spans.extend(styled_path_spans(&path, room - used, dir_style, file_style));
+            spans
+        }
+        "undo" => {
+            let action = if text("action").is_empty() {
+                "undo".to_owned()
+            } else {
+                text("action")
+            };
+            let path = text("path");
+            if path.is_empty() {
+                return vec![Span::styled(clip_text(&action, room), secondary)];
+            }
+            let prefix = format!("{action} ");
+            if prefix.width() >= room {
+                return vec![Span::styled(clip_text(&prefix, room), secondary)];
+            }
+            let mut spans = vec![Span::styled(prefix.clone(), secondary)];
+            spans.extend(styled_path_spans(
+                &path,
+                room - prefix.width(),
+                dir_style,
+                file_style,
+            ));
+            spans
+        }
+        _ => vec![Span::styled(clip_text(&summary(view), room), secondary)],
+    }
+}
+
+/// The part of the arguments a person would mention.
+fn summary(view: &ToolView) -> String {
+    let args = view.args;
+    let text = |key: &str| args[key].as_str().map(one_line).unwrap_or_default();
+    match view.name {
+        "bash" | "shell" => {
+            let command = args["command"].as_str().unwrap_or_default().trim();
+            let first = one_line(command.lines().next().unwrap_or_default());
+            let more = command.lines().count().saturating_sub(1);
+            let mut out = first;
+            if more > 0 {
+                out.push_str(&format!(" … (+{more} lines)"));
+            }
+            if !text("cwd").is_empty() {
+                out.push_str(&format!("  in {}", text("cwd")));
+            }
+            out
+        }
+        "read" => {
+            let mode = text("mode");
+            if mode == "outline" {
+                format!("{} (outline)", text("path"))
+            } else {
+                match (args["offset"].as_u64(), args["limit"].as_u64()) {
+                    (None, None) => text("path"),
+                    (from, None) => format!("{} from line {}", text("path"), from.unwrap_or(1)),
+                    (from, Some(n)) => {
+                        let from = from.unwrap_or(1).max(1);
+                        format!("{} lines {from}-{}", text("path"), from + n.max(1) - 1)
+                    }
+                }
+            }
+        }
+        "glob" => {
+            if text("path").is_empty() {
+                text("pattern")
+            } else {
+                format!("{} in {}", text("pattern"), text("path"))
+            }
+        }
+        "grep" => {
+            if text("path").is_empty() {
+                text("pattern")
+            } else {
+                format!("{} in {}", text("pattern"), text("path"))
+            }
+        }
+        "write" => {
+            let lines = args["content"].as_str().map_or(0, |c| c.lines().count());
+            format!("{} ({lines} lines)", text("path"))
+        }
+        "edit" => {
+            let count = |sign| view.output.lines().filter(|l| l.starts_with(sign)).count();
+            if view.done && !view.is_error {
+                format!("{} (+{} -{})", text("path"), count('+'), count('-'))
+            } else {
+                text("path")
+            }
+        }
+        "bg_task" => {
+            let what = if text("command").is_empty() {
+                text("id")
+            } else {
+                text("command")
+            };
+            let state = serde_json::from_str::<Value>(view.output)
+                .ok()
+                .and_then(|v| Some(format!(" → {}", v["status"].as_str()?)))
+                .unwrap_or_default();
+            format!("{} {what}{state}", text("action"))
+        }
+        "schedule" => {
+            let result = serde_json::from_str::<Value>(view.output).unwrap_or_default();
+            let when = match result["due"].as_str() {
+                Some(due) => format!(" → {}", one_line(due)),
+                None => String::new(),
+            };
+            let what = if text("message").is_empty() {
+                text("id")
+            } else {
+                text("message")
+            };
+            format!("{}{when} {what}", text("action")).trim().to_owned()
+        }
+        "undo" => {
+            let action = if text("action").is_empty() {
+                "undo".to_owned()
+            } else {
+                text("action")
+            };
+            format!("{action} {}", text("path")).trim().to_owned()
+        }
+        "subagent" => {
+            if let Some(tasks) = args["tasks"].as_array() {
+                format!("{} parallel task(s)", tasks.len())
+            } else {
+                let mode = if text("mode").is_empty() {
+                    "explore".to_owned()
+                } else {
+                    text("mode")
+                };
+                let label = if text("name").is_empty() {
+                    text("prompt")
+                } else {
+                    text("name")
+                };
+                format!("{mode} {label}").trim().to_owned()
+            }
+        }
+        "history_ref" => text("entryId"),
+        "update_plan" => {
+            if let Some(steps) = args["steps"].as_array() {
+                let total = steps.len();
+                let done = steps
+                    .iter()
+                    .filter(|s| s["status"].as_str() == Some("completed"))
+                    .count();
+                let active = steps
+                    .iter()
+                    .find(|s| s["status"].as_str() == Some("in_progress"))
+                    .and_then(|s| s["id"].as_str().or_else(|| s["goal"].as_str()));
+                match active {
+                    Some(cur) => format!("{done}/{total} completed · {cur}"),
+                    None => format!("{done}/{total} completed"),
+                }
+            } else {
+                String::new()
+            }
+        }
+        _ if args.as_object().is_none_or(|o| o.is_empty()) => String::new(),
+        _ => one_line(&args.to_string()),
+    }
+}
+
+fn body<'a>(view: &ToolView<'a>, expanded: bool) -> std::borrow::Cow<'a, str> {
+    let output = view.output;
+    if view.is_error {
+        return clean(output.strip_prefix("Error: ").unwrap_or(output));
+    }
+    match view.name {
+        // The first line repeats the path; the rest is the diff.
+        "edit" => clean(output.split_once('\n').map_or("", |(_, diff)| diff)),
+        "write" if expanded => {
+            let content = clean(view.args["content"].as_str().unwrap_or_default());
+            let added: String = content.lines().map(|l| format!("+ {l}\n")).collect();
+            format!(
+                "{added}{}",
+                clean(output.split_once('\n').map_or("", |(_, note)| note))
+            )
+            .into()
+        }
+        // Notes, such as having replaced unseen content, are always shown.
+        "write" => clean(output.split_once('\n').map_or("", |(_, note)| note)),
+        "bash" | "shell" if output == "(no output)" => "".into(),
+        "bash" | "shell" => clean(output),
+        _ if expanded => clean(output),
+        _ => "".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn show(name: &str, args: Value, output: &str, is_error: bool, expanded: bool) -> Vec<String> {
+        let view = ToolView {
+            name,
+            args: &args,
+            output,
+            done: true,
+            is_error,
+            elapsed_ms: Some(5),
+        };
+        draw(&view, expanded, "*", 80, &ThemeId::default().palette())
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn calls_read_like_actions_and_long_output_stays_compact_until_expanded() {
+        let output: String = (1..=50).map(|i| format!("row {i}\n")).collect();
+        let rows = show(
+            "bash",
+            json!({"command": "make test\necho x"}),
+            &output,
+            false,
+            false,
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].contains("❯ bash")
+                && rows[0].contains("(50 lines)")
+                && !rows[0].contains("Ctrl+O")
+                && rows[0].ends_with("5ms"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            show("bash", json!({"command": "true"}), &output, false, true).len(),
+            51
+        );
+        let rows = show(
+            "read",
+            json!({"path": "a.rs", "offset": 5, "limit": 10}),
+            "File: …\nx",
+            false,
+            false,
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("a.rs lines 5-14"));
+    }
+
+    #[test]
+    fn errors_and_diffs_stay_bounded_when_collapsed() {
+        let err_output: String = (1..=20).map(|i| format!("err {i}\n")).collect();
+        let rows = show("bash", json!({"command": "x"}), &err_output, true, false);
+        assert_eq!(rows.len(), 1 + ERROR_HEAD + 1 + ERROR_TAIL);
+        assert!(rows[1].contains("err 1") && rows.last().unwrap().contains("err 20"));
+
+        let diff_lines: String = (1..=20).map(|i| format!("+   {i} | line\n")).collect();
+        let diff = format!("Applied 1 edit(s) to /w/a.rs:\n{diff_lines}");
+        let collapsed = show("edit", json!({"path": "a.rs"}), &diff, false, false);
+        assert_eq!(collapsed.len(), 1, "{collapsed:?}");
+        assert!(
+            collapsed[0].contains("a.rs (+20 -0)")
+                && collapsed[0].contains("(20 lines)")
+                && !collapsed[0].contains("Ctrl+O")
+        );
+        let expanded = show("edit", json!({"path": "a.rs"}), &diff, false, true);
+        assert_eq!(expanded.len(), 21);
+    }
+
+    #[test]
+    fn edits_show_their_diff_when_expanded_and_errors_show_their_reason() {
+        let diff = "Applied 1 edit(s) to /w/a.rs:\n@@ -2,1 +2,1 @@\n-   2 | a\n+   2 | b\n";
+        let collapsed = show("edit", json!({"path": "a.rs"}), diff, false, false);
+        assert_eq!(collapsed.len(), 1, "{collapsed:?}");
+        assert!(
+            collapsed[0].contains("a.rs (+1 -1)")
+                && collapsed[0].contains("(3 lines)")
+                && !collapsed[0].contains("Ctrl+O")
+        );
+        let expanded = show("edit", json!({"path": "a.rs"}), diff, false, true);
+        assert!(
+            expanded[0].contains("a.rs (+1 -1)") && expanded[2].contains("-   2 | a"),
+            "{expanded:?}"
+        );
+        let rows = show(
+            "bash",
+            json!({"command": "x"}),
+            "Error: Command exited with code 2\n\u{1b}[31moops",
+            true,
+            false,
+        );
+        assert_eq!(rows[1..], ["    Command exited with code 2", "    oops"]);
+        for theme in ThemeId::ALL {
+            let p = theme.palette();
+            let view = ToolView {
+                name: "bash",
+                args: &json!({"command": "x"}),
+                output: "Error: boom",
+                done: true,
+                is_error: true,
+                elapsed_ms: Some(5),
+            };
+            let lines = draw(&view, false, "*", 80, &p);
+            assert_ne!(
+                lines[0].spans[1].style.fg,
+                Some(ratatui::style::Color::Red),
+                "harsh dark red in {theme:?}"
+            );
+            assert!(
+                !lines[0].spans[2]
+                    .style
+                    .add_modifier
+                    .contains(Modifier::BOLD)
+            );
+        }
+    }
+
+    #[test]
+    fn tool_paths_highlight_basename_elide_left_and_color_diff_counts() {
+        let p = ThemeId::TokyoNight.palette();
+        let diff =
+            "Applied 1 edit(s) to src/agent/runner_dispatch.rs:\n@@ -1,1 +1,1 @@\n- a\n+ b\n";
+        let view = ToolView {
+            name: "edit",
+            args: &json!({"path": "src/agent/subagent/runner_dispatch.rs"}),
+            output: diff,
+            done: true,
+            is_error: false,
+            elapsed_ms: Some(5),
+        };
+        let lines = draw(&view, false, "*", 80, &p);
+        let spans = &lines[0].spans;
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "runner_dispatch.rs" && s.style.fg == Some(p.text_bright)),
+            "{spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content.ends_with('/') && s.style.fg == Some(p.muted)),
+            "{spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "+1" && s.style.fg == Some(p.success)),
+            "{spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "-1" && s.style.fg == Some(soft_error_color(&p))),
+            "{spans:?}"
+        );
+
+        // Narrow terminal elides from the left so basename stays visible.
+        let narrow = draw(&view, false, "*", 58, &p);
+        let joined: String = narrow[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(joined.contains("…/runner_dispatch.rs"), "{joined}");
+    }
+}

@@ -1,0 +1,672 @@
+//! User-defined endpoints speaking the OpenAI Chat Completions protocol.
+//!
+//! `~/.gap-harness/providers.json` names the endpoints; a model is addressed as
+//! `<endpoint>/<model>`. The file is read again for every request, so an edit
+//! takes effect without a restart.
+use crate::model_default::{THINKING_LEVELS, clamp_to};
+use crate::provider::chat_wire::{
+    ReasoningField, build_openai_completions_body, parse_openai_sse_stream,
+};
+use crate::provider::types::{ChatMessage, ChatRequest, ModelInfo, ProviderKind, StreamEvent};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// Levels offered when the configuration does not name any.
+const DEFAULT_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+/// The harness depends on these; overriding them would break the conversation.
+const RESERVED_FIELDS: [&str; 4] = ["model", "messages", "stream", "tools"];
+const DEFAULT_MAX_OUTPUT_TOKENS: usize = 32_000;
+
+type Fields = Map<String, Value>;
+
+#[derive(Debug, Default)]
+pub struct Config {
+    endpoints: BTreeMap<String, Endpoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    providers: BTreeMap<String, RawEndpoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEndpoint {
+    base_url: String,
+    api_key: Option<String>,
+    api_key_env: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    defaults: ModelSpec,
+    models: Option<Vec<Value>>,
+}
+
+#[derive(Debug, Clone)]
+struct Endpoint {
+    base_url: String,
+    api_key: Option<String>,
+    api_key_env: Option<String>,
+    headers: BTreeMap<String, String>,
+    defaults: ModelSpec,
+    /// `None` asks the endpoint itself.
+    models: Option<Vec<ModelSpec>>,
+}
+
+/// One model, or the `defaults` of an endpoint, which have no `id`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ModelSpec {
+    id: String,
+    name: Option<String>,
+    context_window: Option<usize>,
+    max_output_tokens: Option<u32>,
+    max_tokens_field: Option<String>,
+    efforts: Option<Efforts>,
+    vision: Option<bool>,
+    replay_reasoning: Option<bool>,
+    extra_body: Option<Fields>,
+}
+
+/// What each thinking level adds to the request, in canonical order.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(try_from = "Value")]
+struct Efforts(Vec<(String, Fields)>);
+
+impl TryFrom<Value> for Efforts {
+    type Error = anyhow::Error;
+
+    /// `["low", "high"]` sends the level as `reasoning_effort`. An object maps a
+    /// level to another `reasoning_effort` value or to the fields to send.
+    fn try_from(value: Value) -> Result<Self> {
+        let mut given: BTreeMap<String, Fields> = BTreeMap::new();
+        match value {
+            Value::Array(levels) => {
+                for level in levels {
+                    let level = level
+                        .as_str()
+                        .context("efforts must be level names")?
+                        .to_owned();
+                    let fields = effort_fields(&level);
+                    given.insert(level, fields);
+                }
+            }
+            Value::Object(map) => {
+                for (level, spec) in map {
+                    let fields = match spec {
+                        Value::Object(fields) => fields,
+                        Value::String(name) => {
+                            Fields::from_iter([("reasoning_effort".into(), json!(name))])
+                        }
+                        Value::Null => effort_fields(&level),
+                        _ => bail!("effort '{level}' must be a string, an object or null"),
+                    };
+                    check_fields(&fields)?;
+                    given.insert(level, fields);
+                }
+            }
+            _ => bail!("efforts must be a list of levels or an object"),
+        }
+        if let Some(bad) = given
+            .keys()
+            .find(|l| !THINKING_LEVELS.contains(&l.as_str()))
+        {
+            bail!(
+                "unknown effort level '{bad}'; use {}",
+                THINKING_LEVELS.join(", ")
+            );
+        }
+        Ok(Self(
+            THINKING_LEVELS
+                .iter()
+                .filter_map(|&l| given.remove_entry(l))
+                .collect(),
+        ))
+    }
+}
+
+fn effort_fields(level: &str) -> Fields {
+    if level == "off" {
+        return Fields::new();
+    }
+    Fields::from_iter([("reasoning_effort".into(), json!(level))])
+}
+
+fn check_fields(fields: &Fields) -> Result<()> {
+    match RESERVED_FIELDS.iter().find(|f| fields.contains_key(**f)) {
+        Some(field) => bail!("'{field}' is set by gap-harness and cannot be overridden"),
+        None => Ok(()),
+    }
+}
+
+fn check_spec(spec: &ModelSpec) -> Result<()> {
+    if let Some(fields) = &spec.extra_body {
+        check_fields(fields)?;
+    }
+    if let Some(field) = &spec.max_tokens_field {
+        ensure!(
+            matches!(field.as_str(), "max_tokens" | "max_completion_tokens"),
+            "max_tokens_field must be max_tokens or max_completion_tokens"
+        );
+    }
+    ensure!(
+        spec.context_window != Some(0),
+        "context_window must be positive"
+    );
+    ensure!(
+        spec.max_output_tokens != Some(0),
+        "max_output_tokens must be positive"
+    );
+    Ok(())
+}
+
+pub fn config_path() -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("GAP_PROVIDERS_PATH")
+        && !path.trim().is_empty()
+    {
+        return Ok(PathBuf::from(path.trim()));
+    }
+    Ok(crate::agent::home_dir()
+        .context("Home directory unavailable")?
+        .join(".gap-harness/providers.json"))
+}
+
+impl Config {
+    /// A missing file is an empty configuration.
+    pub fn load() -> Result<Self> {
+        let path = config_path()?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(anyhow!("Cannot read {}: {e}", path.display())),
+        };
+        Self::parse(&text).map_err(|e| anyhow!("Invalid {}: {e:#}", path.display()))
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let raw: RawConfig = serde_json::from_str(text)?;
+        let mut endpoints = BTreeMap::new();
+        for (name, raw) in raw.providers {
+            let endpoint =
+                Endpoint::from_raw(&name, raw).with_context(|| format!("provider '{name}'"))?;
+            endpoints.insert(name, endpoint);
+        }
+        Ok(Self { endpoints })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.endpoints.is_empty()
+    }
+
+    /// Whether the endpoint of a model is still configured.
+    pub fn knows(&self, model: &str) -> bool {
+        self.route(model).is_ok()
+    }
+
+    /// The first model named in the file.
+    pub fn first_model(&self) -> Option<String> {
+        self.endpoints.iter().find_map(|(name, e)| {
+            let first = e.models.as_ref()?.first()?;
+            Some(format!("{name}/{}", first.id))
+        })
+    }
+
+    fn route<'a>(&'a self, model: &'a str) -> Result<Route<'a>> {
+        let (name, id) = model
+            .trim()
+            .split_once('/')
+            .filter(|(name, id)| !name.is_empty() && !id.is_empty())
+            .ok_or_else(|| {
+                anyhow!("'{model}' is not a custom model; use <endpoint>/<model> or pick one with /model")
+            })?;
+        let endpoint = self.endpoints.get(name).ok_or_else(|| {
+            let known: Vec<&str> = self.endpoints.keys().map(String::as_str).collect();
+            anyhow!(
+                "Unknown custom endpoint '{name}'. Configured: {}",
+                if known.is_empty() {
+                    "none".into()
+                } else {
+                    known.join(", ")
+                }
+            )
+        })?;
+        let spec = endpoint
+            .models
+            .iter()
+            .flatten()
+            .find(|m| m.id == id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(Route {
+            name,
+            id,
+            endpoint,
+            spec,
+        })
+    }
+}
+
+impl Endpoint {
+    fn from_raw(name: &str, raw: RawEndpoint) -> Result<Self> {
+        ensure!(
+            !name.is_empty() && !name.contains('/') && !name.contains(char::is_whitespace),
+            "the name must not be empty or contain '/' or spaces"
+        );
+        ensure!(
+            !matches!(name, "custom" | "codex" | "codebuddy"),
+            "this name belongs to a built-in provider"
+        );
+        let base_url = raw.base_url.trim().trim_end_matches('/');
+        let base_url = base_url
+            .strip_suffix("/chat/completions")
+            .unwrap_or(base_url)
+            .to_owned();
+        ensure!(
+            base_url.starts_with("http://") || base_url.starts_with("https://"),
+            "base_url must start with http:// or https://"
+        );
+        ensure!(
+            raw.api_key.is_none() || raw.api_key_env.is_none(),
+            "use either api_key or api_key_env"
+        );
+        ensure!(
+            raw.defaults.id.is_empty(),
+            "defaults apply to every model and take no id"
+        );
+        check_spec(&raw.defaults).context("defaults")?;
+        let models = raw
+            .models
+            .map(|list| {
+                list.into_iter()
+                    .enumerate()
+                    .map(|(i, value)| parse_model(value).with_context(|| format!("models[{i}]")))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let endpoint = Self {
+            base_url,
+            api_key: raw.api_key,
+            api_key_env: raw.api_key_env,
+            headers: raw.headers,
+            defaults: raw.defaults,
+            models,
+        };
+        endpoint.extra_headers()?;
+        Ok(endpoint)
+    }
+
+    fn extra_headers(&self) -> Result<HeaderMap> {
+        let mut headers = HeaderMap::new();
+        for (name, value) in &self.headers {
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| anyhow!("invalid header name '{name}'"))?,
+                HeaderValue::from_str(value)
+                    .map_err(|_| anyhow!("invalid value for header '{name}'"))?,
+            );
+        }
+        Ok(headers)
+    }
+
+    /// Configured headers come last, so that they can replace `Authorization`.
+    fn request_headers(&self, name: &str) -> Result<HeaderMap> {
+        let key = match &self.api_key_env {
+            Some(var) => Some(
+                std::env::var(var)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .ok_or_else(|| anyhow!("{name}: environment variable {var} is not set"))?,
+            ),
+            None => self.api_key.clone(),
+        };
+        let mut headers = HeaderMap::new();
+        if let Some(key) = key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| anyhow!("{name}: the API key contains invalid characters"))?;
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
+        }
+        headers.extend(self.extra_headers()?);
+        Ok(headers)
+    }
+
+    fn info(&self, name: &str, spec: &ModelSpec, discovered_window: Option<usize>) -> ModelInfo {
+        let route = Route {
+            name,
+            id: &spec.id,
+            endpoint: self,
+            spec: spec.clone(),
+        };
+        ModelInfo {
+            id: format!("{name}/{}", spec.id),
+            name: spec.name.clone().unwrap_or_else(|| spec.id.clone()),
+            provider: ProviderKind::Custom,
+            context_window: spec
+                .context_window
+                .or(discovered_window)
+                .or(self.defaults.context_window)
+                .unwrap_or_else(|| ProviderKind::Custom.default_context_window()),
+            max_output_tokens: route
+                .pick(|s| s.max_output_tokens)
+                .map_or(DEFAULT_MAX_OUTPUT_TOKENS, |n| n as usize),
+            supports_reasoning: route.levels().len() > 1,
+        }
+    }
+}
+
+fn parse_model(value: Value) -> Result<ModelSpec> {
+    let spec = match value {
+        Value::String(id) => ModelSpec {
+            id,
+            ..ModelSpec::default()
+        },
+        other => serde_json::from_value(other)?,
+    };
+    ensure!(!spec.id.trim().is_empty(), "a model needs an id");
+    check_spec(&spec)?;
+    Ok(spec)
+}
+
+/// Where a model is served and how it wants to be asked.
+struct Route<'a> {
+    name: &'a str,
+    id: &'a str,
+    endpoint: &'a Endpoint,
+    spec: ModelSpec,
+}
+
+impl Route<'_> {
+    fn pick<T>(&self, get: impl Fn(&ModelSpec) -> Option<T>) -> Option<T> {
+        get(&self.spec).or_else(|| get(&self.endpoint.defaults))
+    }
+
+    fn efforts(&self) -> Vec<(String, Fields)> {
+        self.pick(|s| s.efforts.clone())
+            .map(|e| e.0)
+            .unwrap_or_else(|| {
+                DEFAULT_LEVELS
+                    .map(|l| (l.to_owned(), effort_fields(l)))
+                    .to_vec()
+            })
+    }
+
+    fn levels(&self) -> Vec<String> {
+        let levels: Vec<String> = self.efforts().into_iter().map(|(l, _)| l).collect();
+        if levels.is_empty() {
+            vec!["off".into()]
+        } else {
+            levels
+        }
+    }
+
+    fn body(&self, mut req: ChatRequest, learned: Option<ReasoningField>) -> Value {
+        // Without an explicit setting, follow what the endpoint has shown.
+        let replay = self.pick(|s| s.replay_reasoning).unwrap_or_else(|| match learned {
+            Some(field) => field == ReasoningField::ReasoningContent,
+            None => req.messages.iter().any(
+                |m| matches!(m, ChatMessage::Assistant { thinking, .. } if !thinking.trim().is_empty()),
+            ),
+        });
+        if self.pick(|s| s.vision) == Some(false) {
+            drop_images(&mut req.messages);
+        }
+        let limit = self.pick(|s| s.max_output_tokens);
+        let max_tokens = match (req.max_tokens.take(), limit) {
+            (Some(wanted), Some(limit)) => Some(wanted.min(limit)),
+            (wanted, limit) => wanted.or(limit),
+        };
+        let effort = req.reasoning_effort.take();
+        req.model = self.id.to_owned();
+
+        let mut body = build_openai_completions_body(&req, replay);
+        if let Some(n) = max_tokens {
+            let field = self.pick(|s| s.max_tokens_field.clone());
+            body[field.as_deref().unwrap_or("max_tokens")] = json!(n);
+        }
+        for spec in [&self.endpoint.defaults, &self.spec] {
+            if let Some(fields) = &spec.extra_body {
+                merge_patch(&mut body, fields);
+            }
+        }
+        if let Some(effort) = effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !matches!(*e, "" | "default"))
+        {
+            let level = clamp_to(&self.levels(), effort);
+            if let Some((_, fields)) = self.efforts().iter().find(|(l, _)| *l == level) {
+                merge_patch(&mut body, fields);
+            }
+        }
+        body
+    }
+}
+
+/// JSON Merge Patch (RFC 7396): objects merge, `null` removes a field.
+fn merge_patch(target: &mut Value, patch: &Fields) {
+    if !target.is_object() {
+        *target = json!({});
+    }
+    let Some(target) = target.as_object_mut() else {
+        return;
+    };
+    for (key, value) in patch {
+        match value {
+            Value::Null => {
+                target.remove(key);
+            }
+            Value::Object(inner) => {
+                merge_patch(target.entry(key.clone()).or_insert(Value::Null), inner)
+            }
+            other => {
+                target.insert(key.clone(), other.clone());
+            }
+        }
+    }
+}
+
+/// A text-only endpoint refuses every later request once an image is in the history.
+fn drop_images(messages: &mut [ChatMessage]) {
+    for message in messages {
+        if let ChatMessage::Tool {
+            content, images, ..
+        }
+        | ChatMessage::User { content, images } = message
+            && !images.is_empty()
+        {
+            images.clear();
+            content.push_str("\n[Image not shown: this model accepts text only.]");
+        }
+    }
+}
+
+/// Thinking levels of a model; the defaults apply while the file is unreadable.
+pub fn thinking_levels(model: &str) -> Vec<String> {
+    Config::load()
+        .and_then(|c| c.route(model).map(|r| r.levels()))
+        .unwrap_or_else(|_| DEFAULT_LEVELS.map(str::to_owned).to_vec())
+}
+
+/// Only auto-apply adaptive `low` on custom endpoints when the model or endpoint
+/// explicitly declared `efforts` including `"low"` (never inject unexpected
+/// `reasoning_effort` fields into arbitrary third-party endpoints by default).
+pub fn supports_default_adaptive_low(model: &str) -> bool {
+    let Ok(cfg) = Config::load() else {
+        return false;
+    };
+    let Ok(route) = cfg.route(model) else {
+        return false;
+    };
+    route.pick(|s| s.efforts.clone()).is_some() && route.levels().iter().any(|l| l == "low")
+}
+
+/// The model's own setting, then what was known when it was chosen, then the
+/// endpoint's default.
+pub fn context_window(model: &str, saved: Option<usize>) -> usize {
+    let config = Config::load().unwrap_or_default();
+    let route = config.route(model).ok();
+    route
+        .as_ref()
+        .and_then(|r| r.spec.context_window)
+        .or(saved)
+        .or_else(|| {
+            route
+                .as_ref()
+                .and_then(|r| r.endpoint.defaults.context_window)
+        })
+        .unwrap_or_else(|| ProviderKind::Custom.default_context_window())
+}
+
+#[derive(Clone)]
+pub struct CustomProvider {
+    http: reqwest::Client,
+    /// How each model returned its reasoning so far.
+    learned: Arc<Mutex<HashMap<String, ReasoningField>>>,
+}
+
+impl CustomProvider {
+    pub fn new() -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent(concat!("gap-harness/", env!("CARGO_PKG_VERSION")))
+            // A redirect turns POST into GET and may carry key headers elsewhere.
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Self {
+            http,
+            learned: Arc::default(),
+        })
+    }
+
+    pub fn endpoints(&self) -> Result<Vec<String>> {
+        let config = Config::load()?;
+        if config.is_empty() {
+            bail!(
+                "No custom endpoints configured. Add one to {}",
+                config_path()?.display()
+            );
+        }
+        Ok(config.endpoints.into_keys().collect())
+    }
+
+    pub async fn list_endpoint(&self, name: &str) -> Result<Vec<ModelInfo>> {
+        let config = Config::load()?;
+        let endpoint = config.endpoints.get(name).context("no longer configured")?;
+        match &endpoint.models {
+            Some(models) => Ok(models
+                .iter()
+                .map(|m| endpoint.info(name, m, None))
+                .collect()),
+            None => self.discover(name, endpoint).await,
+        }
+    }
+
+    async fn discover(&self, name: &str, endpoint: &Endpoint) -> Result<Vec<ModelInfo>> {
+        let hint = "list the models in providers.json instead";
+        let resp = self
+            .http
+            .get(format!("{}/models", endpoint.base_url))
+            .headers(endpoint.request_headers(name)?)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await?;
+        let body: Value = super::check_status(resp)
+            .await?
+            .json()
+            .await
+            .map_err(|_| anyhow!("/models did not return JSON; {hint}"))?;
+        let entries = body
+            .get("data")
+            .unwrap_or(&body)
+            .as_array()
+            .ok_or_else(|| anyhow!("/models returned no list; {hint}"))?;
+        let models: Vec<ModelInfo> = entries
+            .iter()
+            .filter_map(|m| {
+                let id = m.get("id")?.as_str().filter(|id| !id.is_empty())?;
+                let spec = ModelSpec {
+                    id: id.to_owned(),
+                    name: m.get("name").and_then(Value::as_str).map(str::to_owned),
+                    ..ModelSpec::default()
+                };
+                Some(endpoint.info(name, &spec, advertised_window(m)))
+            })
+            .collect();
+        ensure!(!models.is_empty(), "/models returned an empty list; {hint}");
+        Ok(models)
+    }
+
+    pub async fn stream_chat(
+        &self,
+        req: ChatRequest,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+    ) -> Result<()> {
+        let config = Config::load()?;
+        let model = req.model.clone();
+        let route = config.route(&model)?;
+        let headers = route.endpoint.request_headers(route.name)?;
+        let learned = self.learned.lock().unwrap().get(&model).copied();
+        let body = route.body(req, learned);
+        let url = format!("{}/chat/completions", route.endpoint.base_url);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await?;
+        let resp = super::check_status(resp).await?;
+
+        // A wrong base_url often answers 200 with a web page, and some gateways
+        // report errors that way. Neither gets better by retrying.
+        let kind = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if kind.starts_with("text/html") || kind.starts_with("application/json") {
+            let text: String = resp
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(400)
+                .collect();
+            bail!(
+                "{} did not answer with an event stream. Check base_url ({url}): {text}",
+                route.name
+            );
+        }
+        if let Some(field) = parse_openai_sse_stream(resp, tx, route.name).await? {
+            self.learned.lock().unwrap().insert(model, field);
+        }
+        Ok(())
+    }
+}
+
+/// Names used by OpenRouter, Groq, vLLM and LM Studio.
+fn advertised_window(model: &Value) -> Option<usize> {
+    [
+        "context_length",
+        "context_window",
+        "max_model_len",
+        "max_context_length",
+    ]
+    .iter()
+    .find_map(|key| model.get(*key)?.as_u64())
+    .filter(|&n| n > 0)
+    .map(|n| n as usize)
+}
+
+#[cfg(test)]
+#[path = "custom_tests.rs"]
+mod tests;

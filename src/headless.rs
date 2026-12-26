@@ -1,0 +1,455 @@
+//! Turns without a terminal: signals in, text or NDJSON out, exit code as verdict.
+use crate::agent::jobs;
+use crate::agent::runner::{AgentEvent, AgentRuntime, Recovery};
+use crate::agent::schedule;
+use crate::agent::session::RunStatus;
+use crate::agent::shell::cancelled;
+use crate::provider::ProviderClient;
+use crate::provider::types::Usage;
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+
+/// The run stopped but its session can continue with `--recover`.
+pub const EXIT_INTERRUPTED: i32 = 75;
+pub const EXIT_CANCELLED: i32 = 130;
+
+pub enum Start {
+    Prompt(String),
+    Recover,
+    /// Nothing to do yet; only sensible with `stay`.
+    Wait,
+}
+
+/// Returns the process exit code. With `stay` the process remains after a turn
+/// for as long as an alarm or a background job is going to wake the agent.
+pub async fn run(
+    mut runtime: AgentRuntime,
+    client: &ProviderClient,
+    start: Start,
+    json_mode: bool,
+    result_only: bool,
+    stay: bool,
+) -> Result<i32> {
+    if let Some(text) = runtime.session.torn_notice() {
+        note(&format!("[session] {text}"));
+    }
+    if stay {
+        schedule::process_will_wake();
+        // Two processes must not both wait for the same alarms.
+        runtime.session.begin_write()?;
+    }
+    let mut work = match start {
+        Start::Prompt(prompt) => Some(Recovery::Continue(prompt)),
+        // A restarted worker may have died while it was only waiting.
+        Start::Recover
+            if stay
+                && !matches!(
+                    runtime.last_run(),
+                    Some(RunStatus::Running | RunStatus::Interrupted)
+                ) =>
+        {
+            None
+        }
+        Start::Recover => Some(runtime.recovery_prompt(client.kind())?),
+        Start::Wait => {
+            if matches!(
+                runtime.last_run(),
+                Some(RunStatus::Running | RunStatus::Interrupted)
+            ) {
+                note(
+                    "[session] the last turn did not finish and is left as it is; add --recover to continue it",
+                );
+            }
+            None
+        }
+    };
+    if json_mode && !result_only {
+        line(&json!({
+            "type": "session",
+            "sessionId": runtime.session.session_id,
+            "provider": client.kind().as_str(),
+            "model": runtime.model,
+            "cwd": runtime.cwd.display().to_string()
+        }));
+    }
+    let mut cancel = watch_signals(Arc::clone(&runtime.shutdown));
+    loop {
+        if let Some(work) = work.take() {
+            let code = turn(
+                &mut runtime,
+                client,
+                work,
+                json_mode,
+                result_only,
+                cancel.clone(),
+            )
+            .await;
+            // A wake-up is a separate turn. It must not hide a failure or run
+            // before an interrupted turn has been recovered.
+            if !stay || code != 0 || runtime.session.is_write_failed() {
+                return Ok(code);
+            }
+        }
+        match next_wake(&mut runtime, &mut cancel).await {
+            Wait::Ring(prompt) => work = Some(Recovery::Continue(prompt)),
+            Wait::NothingLeft => return Ok(0),
+            Wait::Stopped => {
+                return Ok(if runtime.shutdown.load(Ordering::Relaxed) {
+                    EXIT_INTERRUPTED
+                } else {
+                    EXIT_CANCELLED
+                });
+            }
+        }
+    }
+}
+
+enum Wait {
+    Ring(String),
+    NothingLeft,
+    Stopped,
+}
+
+async fn next_wake(runtime: &mut AgentRuntime, cancel: &mut watch::Receiver<bool>) -> Wait {
+    let mut announced = None;
+    loop {
+        if let Some(prompt) = runtime.take_alarm() {
+            note(&format!("\n{prompt}"));
+            return Wait::Ring(prompt);
+        }
+        // An unreadable job directory says nothing about work to wait for.
+        let records = jobs::list(&jobs::root(&runtime.session)).unwrap_or_default();
+        if let Some(prompt) = jobs::pending(&runtime.session, &records) {
+            note(&format!("\n{prompt}"));
+            return Wait::Ring(prompt);
+        }
+        let running = records
+            .iter()
+            .filter(|job| jobs::active(job) && job["callback"] == true)
+            .count();
+        let next = runtime.alarms().first().map(|a| a.due);
+        if next.is_none() && running == 0 {
+            return Wait::NothingLeft;
+        }
+        if announced != Some((next, running)) {
+            announced = Some((next, running));
+            let alarm = next.map_or("none".into(), schedule::show);
+            note(&format!(
+                "[waiting] next alarm: {alarm} · background jobs: {running}"
+            ));
+        }
+        // The clock is read again each time: it may be set, or have slept.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = cancelled(cancel) => return Wait::Stopped,
+        }
+    }
+}
+
+async fn turn(
+    runtime: &mut AgentRuntime,
+    client: &ProviderClient,
+    work: Recovery,
+    json_mode: bool,
+    result_only: bool,
+    cancel: watch::Receiver<bool>,
+) -> i32 {
+    let session_id = runtime.session.session_id.clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let printer = tokio::spawn(async move {
+        if json_mode {
+            print_json(rx, &session_id, result_only).await;
+        } else {
+            print_text(rx).await;
+        }
+    });
+    let result = match work {
+        Recovery::Continue(prompt) => runtime.run_turn(client, prompt, tx, cancel).await,
+        Recovery::AlreadyAnswered(answer, status) => {
+            let _ = tx.send(AgentEvent::TextDelta(answer));
+            let _ = tx.send(AgentEvent::StepCommitted);
+            let _ = tx.send(AgentEvent::TurnDone { status });
+            Ok(status)
+        }
+    };
+    // The verdict belongs to the run. A reader that went away does not change it.
+    let _ = printer.await;
+    match result {
+        Ok(RunStatus::Completed) => 0,
+        Ok(RunStatus::Cancelled) => EXIT_CANCELLED,
+        Ok(RunStatus::BudgetExhausted) => 3,
+        Ok(RunStatus::Interrupted) => EXIT_INTERRUPTED,
+        Err(ref e) if crate::provider::retryable(e) => EXIT_INTERRUPTED,
+        _ => 1,
+    }
+}
+
+/// Ctrl+C is the user's decision and final. SIGTERM comes from a service
+/// manager or a shutdown, so the run is left recoverable.
+fn watch_signals(shutdown: Arc<AtomicBool>) -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if result.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+            _ = terminated() => shutdown.store(true, Ordering::Relaxed),
+        }
+        let _ = tx.send(true);
+        // Keep the channel open: its closing is not a cancellation.
+        std::future::pending::<()>().await;
+    });
+    rx
+}
+
+pub async fn terminated() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        term.recv().await;
+    }
+    #[cfg(windows)]
+    // Windows has no SIGTERM. CTRL_CLOSE_EVENT / CTRL_SHUTDOWN_EVENT are
+    // observed through the console control handler registered here; --supervise
+    // handles taskkill / ctrl-c through its own paths.
+    {
+        std::future::pending::<()>().await;
+    }
+    #[cfg(not(any(unix, windows)))]
+    std::future::pending::<()>().await;
+}
+
+// Output may go to a closed pipe or a terminal that hung up. `println!` would
+// panic there and take a healthy unattended run down with it.
+fn line(value: &Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{value}");
+    let _ = out.flush();
+}
+
+pub fn note(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+async fn print_text(mut rx: mpsc::UnboundedReceiver<AgentEvent>) {
+    let mut mid_line = false;
+    while let Some(ev) = rx.recv().await {
+        // Tool notes go to stderr, so remarks between calls would run together.
+        if mid_line && matches!(ev, AgentEvent::ToolCallStart { .. }) {
+            let _ = writeln!(std::io::stdout());
+            mid_line = false;
+        }
+        match ev {
+            AgentEvent::TextDelta(t) => {
+                mid_line = !t.ends_with('\n');
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(t.as_bytes());
+                let _ = out.flush();
+            }
+            AgentEvent::ToolCallStart {
+                name, args_preview, ..
+            } if !args_preview.is_empty() => {
+                note(&format!("\n[tool] {name} {args_preview}"));
+            }
+            AgentEvent::ToolCallEnd { name, is_error, .. } => {
+                note(&format!(
+                    "[tool] {name} -> {}",
+                    if is_error { "error" } else { "ok" }
+                ));
+            }
+            AgentEvent::Retry(text) => note(&format!("\n[retry] {text}")),
+            AgentEvent::Error(e) => note(&format!("\n[error] {e}")),
+            AgentEvent::TurnDone { .. } => {
+                let _ = writeln!(std::io::stdout());
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn print_json(
+    mut rx: mpsc::UnboundedReceiver<AgentEvent>,
+    session_id: &str,
+    result_only: bool,
+) {
+    // The answer, not the remarks made on the way to it: what a recovered run
+    // reports, and the same whether or not a request had to be retried.
+    let mut draft = String::new();
+    let mut answer = String::new();
+    // A caller that reads only the last line still learns what the run used.
+    let mut total = Usage::default();
+    let mut requests = 0;
+    let mut error: Option<String> = None;
+    let mut telemetry: Option<Value> = None;
+    while let Some(ev) = rx.recv().await {
+        let value = match ev {
+            AgentEvent::TextDelta(t) => {
+                draft.push_str(&t);
+                json!({ "type": "text_delta", "text": t })
+            }
+            AgentEvent::ThinkingDelta(t) => json!({ "type": "thinking_delta", "text": t }),
+            AgentEvent::ToolCallStart { args_preview, .. } if args_preview.is_empty() => continue,
+            AgentEvent::ToolCallStart {
+                id,
+                name,
+                args_preview,
+                ..
+            } => {
+                draft.clear();
+                answer.clear();
+                json!({ "type": "tool_start", "id": id, "name": name, "args": args_preview })
+            }
+            AgentEvent::ToolCallEnd {
+                id,
+                name,
+                is_error,
+                output_preview,
+                ..
+            } => json!({
+                "type": "tool_end",
+                "id": id,
+                "name": name,
+                "isError": is_error,
+                "output": output_preview
+            }),
+            AgentEvent::Usage {
+                usage,
+                est_context_tokens,
+                pruned_count,
+            } => {
+                // An empty one only announces a new context size.
+                if usage != Usage::default() {
+                    total.add(&usage);
+                    requests += 1;
+                }
+                json!({
+                    "type": "usage",
+                    "inputTokens": usage.input_tokens,
+                    "outputTokens": usage.output_tokens,
+                    "cachedTokens": usage.cached_tokens,
+                    "estContextTokens": est_context_tokens,
+                    "prunedCount": pruned_count
+                })
+            }
+            AgentEvent::CompactionUsage(usage) => {
+                total.add(&usage);
+                requests += 1;
+                json!({
+                    "type": "compaction_usage",
+                    "inputTokens": usage.input_tokens,
+                    "outputTokens": usage.output_tokens,
+                    "cachedTokens": usage.cached_tokens
+                })
+            }
+            AgentEvent::ToolProgress { .. } => continue,
+            AgentEvent::StepCommitted => {
+                answer = std::mem::take(&mut draft);
+                continue;
+            }
+            AgentEvent::Alarms(alarms) => json!({
+                "type": "alarms",
+                "count": alarms.len(),
+                "next": alarms.first().map(|a| a.due)
+            }),
+            AgentEvent::Plan(plan) => match plan {
+                Some(p) => json!({
+                    "type": "plan",
+                    "completed": p.completed_count(),
+                    "total": p.steps.len(),
+                    "steps": p.steps,
+                    "progress": p.progress
+                }),
+                None => json!({
+                    "type": "plan",
+                    "completed": 0,
+                    "total": 0,
+                    "steps": []
+                }),
+            },
+            AgentEvent::GapStatus(s) => json!({ "type": "gap_status", "status": s }),
+            AgentEvent::Steered(text) => json!({ "type": "steered", "text": text }),
+            AgentEvent::Error(e) => {
+                error = Some(e.clone());
+                if result_only {
+                    continue;
+                }
+                json!({ "type": "error", "message": e })
+            }
+            AgentEvent::Retry(text) => {
+                draft.clear();
+                json!({ "type": "retry", "message": text })
+            }
+            AgentEvent::Telemetry(t) => {
+                telemetry = Some(t);
+                continue;
+            }
+            AgentEvent::TurnDone { status } => {
+                print_done(
+                    Some(session_id),
+                    status,
+                    &answer,
+                    &total,
+                    requests,
+                    error,
+                    telemetry,
+                );
+                break;
+            }
+        };
+        if !result_only {
+            line(&value);
+        }
+    }
+}
+
+pub fn startup_failure(session_id: Option<&str>, err: &anyhow::Error) {
+    print_done(
+        session_id,
+        RunStatus::Failed,
+        "",
+        &Usage::default(),
+        0,
+        Some(format!("{err:#}")),
+        None,
+    );
+}
+
+fn print_done(
+    session_id: Option<&str>,
+    status: RunStatus,
+    answer: &str,
+    total: &Usage,
+    requests: u64,
+    error: Option<String>,
+    telemetry: Option<Value>,
+) {
+    let answered = matches!(status, RunStatus::Completed | RunStatus::BudgetExhausted);
+    let mut done = json!({
+        "type": "done",
+        "aborted": status != RunStatus::Completed,
+        "status": status,
+        "sessionId": session_id,
+        "text": if answered { answer } else { "" },
+        "usage": {
+            "requests": requests,
+            "inputTokens": total.input_tokens,
+            "outputTokens": total.output_tokens,
+            "cachedTokens": total.cached_tokens
+        }
+    });
+    if let Some(t) = telemetry {
+        done["telemetry"] = t;
+    }
+    if let Some(err) = error {
+        done["error"] = Value::String(err);
+    }
+    line(&done);
+}

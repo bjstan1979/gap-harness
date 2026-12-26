@@ -1,0 +1,444 @@
+use super::recovery::ROLLED_BACK;
+use super::*;
+use crate::agent::session::SessionStore;
+use crate::provider::types::{ChatMessage, ToolCall};
+use std::fs;
+
+fn test_runtime(dir: &std::path::Path) -> AgentRuntime {
+    let ws = dir.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let session = SessionStore::open_at(dir.join("session.jsonl")).unwrap();
+    AgentRuntime::assemble_isolated(ws, "test-model".into(), session).unwrap()
+}
+
+#[test]
+fn shared_slash_commands_stay_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+
+    let status = rt.handle_gap_command("");
+    assert!(status.contains("goal: none"));
+
+    let set = rt.handle_gap_command("Keep all unit tests green");
+    assert!(set.contains("updated"));
+    assert!(
+        rt.handle_gap_command("status")
+            .contains("Keep all unit tests green")
+    );
+
+    let cleared = rt.handle_gap_command("clear");
+    assert!(cleared.contains("Cleared"));
+    assert!(rt.goal.is_none());
+
+    let undo_list = rt.handle_undo_command("list");
+    assert!(undo_list.contains("No file edits recorded"));
+
+    let cm = rt.handle_compact_model_command("mini-fast");
+    assert!(cm.contains("mini-fast"));
+    assert!(
+        rt.handle_compact_model_command("status")
+            .contains("mini-fast")
+    );
+    let cm_clear = rt.handle_compact_model_command("clear");
+    assert!(cm_clear.contains("Cleared"));
+    assert!(rt.compaction_model.is_none());
+}
+
+#[test]
+fn undo_command_handles_empty_and_missing_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+    assert!(rt.handle_undo_command("list").contains("No file edits"));
+    let msg = rt.handle_undo_command("does-not-exist.txt");
+    assert!(msg.contains("Undo failed"));
+}
+
+#[test]
+fn dangling_tool_calls_and_recovery_detect_already_answered_and_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+
+    rt.record_run(ProviderKind::Codex, RunStatus::Running)
+        .unwrap();
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::user("hello"),
+        })
+        .unwrap();
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::Assistant {
+                content: "done".into(),
+                thinking: String::new(),
+                tool_calls: Vec::new(),
+            },
+        })
+        .unwrap();
+
+    assert!(rt.recovery_prompt(ProviderKind::CodeBuddy).is_err());
+    match rt.recovery_prompt(ProviderKind::Codex).unwrap() {
+        Recovery::AlreadyAnswered(text, _) => assert_eq!(text, "done"),
+        _ => panic!("expected AlreadyAnswered"),
+    }
+
+    // Dangling tool call gets settled with OUTCOME_UNKNOWN.
+    let mut rt2 = test_runtime(&dir.path().join("r2"));
+    rt2.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::Assistant {
+                content: String::new(),
+                thinking: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "tc-1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            },
+        })
+        .unwrap();
+    assert_eq!(dangling_tool_calls(&rt2.session).len(), 1);
+    settle_interrupted_calls(&mut rt2.session, OUTCOME_UNKNOWN).unwrap();
+    assert!(dangling_tool_calls(&rt2.session).is_empty());
+}
+
+#[test]
+fn next_attempt_bounds_overflow_and_rejected_retries() {
+    let mut turn = Turn::new("task".into());
+    let overflow = anyhow::anyhow!("context_length_exceeded");
+    for expected in 1..=MAX_REDUCTION_LEVEL {
+        assert!(next_attempt(&overflow, &mut turn).is_some());
+        assert_eq!(turn.reduction_level, expected);
+    }
+    // Overflow beyond MAX_REDUCTION_LEVEL is fatal.
+    assert!(next_attempt(&overflow, &mut turn).is_none());
+
+    let mut turn2 = Turn::new("task".into());
+    let rejected = crate::provider::rejected_for_test("bad tool args");
+    let limit = crate::provider::correction_limit();
+    if limit > 0 {
+        assert!(next_attempt(&rejected, &mut turn2).is_some());
+    }
+    turn2.corrections = limit;
+    assert!(next_attempt(&rejected, &mut turn2).is_none());
+}
+
+#[test]
+fn messages_since_last_compaction_tracks_cooldown_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+    assert_eq!(rt.session.messages_since_last_compaction(), None);
+
+    rt.session
+        .append(SessionPayload::Compaction {
+            summary: "## Key Decisions\n- keep stdlib".into(),
+            kept_from_index: 0,
+            source_map: String::new(),
+        })
+        .unwrap();
+    assert_eq!(rt.session.messages_since_last_compaction(), Some(0));
+
+    for i in 0..AUTO_COMPACT_COOLDOWN_MESSAGES {
+        rt.session
+            .append(SessionPayload::Message {
+                message: ChatMessage::user(format!("msg {i}")),
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        rt.session.messages_since_last_compaction(),
+        Some(AUTO_COMPACT_COOLDOWN_MESSAGES)
+    );
+}
+
+#[test]
+fn a_request_counts_as_present_only_when_it_stands_on_its_own() {
+    assert!(carries_request("go on", "go on"));
+    assert!(carries_request("[header]\ngo on\nmore", "go on"));
+    assert!(carries_request("note\nOriginal request: go on", "go on"));
+    assert!(!carries_request(
+        "[Compacted Session Summary]\n- decided to go on with sqlite",
+        "go on"
+    ));
+    assert!(!carries_request("继续优化解析器", "继续"));
+}
+
+#[test]
+fn an_interjection_keeps_the_task_and_what_was_done_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let status = |rt: &mut AgentRuntime, s| rt.record_run(ProviderKind::Codex, s).unwrap();
+    rt.begin_user_request("finished work".into(), &tx, false)
+        .unwrap();
+    status(&mut rt, RunStatus::Completed);
+
+    let turn = rt
+        .begin_user_request("port the parser".into(), &tx, false)
+        .unwrap();
+    assert!(turn.earlier.is_empty());
+    status(&mut rt, RunStatus::Running);
+    let args = serde_json::json!({"path": "parser.rs"});
+    let cwd = rt.cwd.clone();
+    rt.gate.on_tool_result("write", &args, false, "ok", &cwd);
+    let turn = rt
+        .begin_user_request("keep the old API".into(), &tx, true)
+        .unwrap();
+    assert_eq!(turn.earlier, ["port the parser"]);
+    let snap = rt.gate.tracker.snapshot(&cwd, None, None);
+    assert_eq!(snap.modified_via_tools, ["parser.rs"]);
+
+    // The task and the newest additions survive a long string of remarks.
+    for i in 0..9 {
+        rt.begin_user_request(format!("remark {i}"), &tx, true)
+            .unwrap();
+    }
+    let last = rt.session.entries.len() - 1;
+    let earlier = rt.earlier_requests(last);
+    assert_eq!(earlier.first().unwrap(), "port the parser");
+    assert_eq!(earlier.last().unwrap(), "remark 7");
+    assert!(earlier.len() <= MAX_EARLIER_REQUESTS + 1);
+
+    // An unrelated request starts clean.
+    status(&mut rt, RunStatus::Completed);
+    let turn = rt
+        .begin_user_request("something else".into(), &tx, false)
+        .unwrap();
+    assert!(turn.earlier.is_empty());
+    assert!(
+        rt.gate
+            .tracker
+            .snapshot(&cwd, None, None)
+            .modified_via_tools
+            .is_empty()
+    );
+}
+
+#[test]
+fn record_run_persists_bounded_error_and_omits_when_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+
+    rt.record_run_with_error(
+        ProviderKind::CodeBuddy,
+        RunStatus::Interrupted,
+        Some("stream read timed out after 100s".into()),
+    )
+    .unwrap();
+    rt.record_run_with_error(
+        ProviderKind::CodeBuddy,
+        RunStatus::Failed,
+        Some("x".repeat(2_500)),
+    )
+    .unwrap();
+    rt.record_run(ProviderKind::CodeBuddy, RunStatus::Completed)
+        .unwrap();
+
+    let raw = std::fs::read_to_string(&rt.session.path).unwrap();
+    let lines: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[0]["status"], "interrupted");
+    assert_eq!(lines[0]["error"], "stream read timed out after 100s");
+    assert_eq!(lines[1]["status"], "failed");
+    let trunc = lines[1]["error"].as_str().unwrap();
+    assert!(trunc.ends_with('…'));
+    assert_eq!(trunc.chars().count(), 2_001);
+    assert_eq!(lines[2]["status"], "completed");
+    assert!(lines[2].get("error").is_none());
+
+    // Old run records without `error` remain deserializable.
+    let legacy: SessionPayload = serde_json::from_value(serde_json::json!({
+        "type": "run",
+        "status": "interrupted",
+        "provider": "codebuddy",
+        "model": "hy4flash-free"
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy,
+        SessionPayload::Run {
+            status: RunStatus::Interrupted,
+            error: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn recovery_after_self_rollback_keeps_current_turn_and_earlier_interjections() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+
+    // Case A: First turn rolls back to "last" (leaving only the rollback note + Running marker).
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::user(format!(
+                "{ROLLED_BACK}You just rolled back...{ORIGINAL_REQUEST}Build parser"
+            )),
+        })
+        .unwrap();
+    rt.record_run(ProviderKind::Codex, RunStatus::Running)
+        .unwrap();
+    match rt.recovery_prompt(ProviderKind::Codex).unwrap() {
+        Recovery::Continue(req) => assert_eq!(req, "Build parser"),
+        _ => panic!("expected Continue"),
+    }
+
+    // Case B: Turn 1 finished, Turn 2 (with interjection) rolled back past its start and crashed.
+    let mut rt2 = test_runtime(&dir.path().join("r2"));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    rt2.begin_user_request("Old completed task".into(), &tx, false)
+        .unwrap();
+    rt2.record_run(ProviderKind::Codex, RunStatus::Completed)
+        .unwrap();
+    rt2.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::user(format!(
+                "{ROLLED_BACK}You just rolled back...{ORIGINAL_REQUEST}Refactor engine{ORIGINAL_REQUEST}Keep public API"
+            )),
+        })
+        .unwrap();
+    rt2.record_run(ProviderKind::Codex, RunStatus::Interrupted)
+        .unwrap();
+    match rt2.recovery_prompt(ProviderKind::Codex).unwrap() {
+        Recovery::Continue(req) => assert_eq!(req, "Keep public API"),
+        _ => panic!("expected Continue"),
+    }
+    let idx = rt2.resume_entry.unwrap();
+    assert_eq!(rt2.earlier_requests(idx), vec!["Refactor engine"]);
+}
+
+#[test]
+fn file_undo_command_restores_previous_version_without_touching_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+    let file = rt.cwd.join("calc.txt");
+    std::fs::write(&file, "v0\n").unwrap();
+
+    rt.undo
+        .lock()
+        .unwrap()
+        .write_and_record(&file, b"try1\n", None, "write")
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "try1\n");
+
+    let listed = rt.handle_undo_command("list");
+    assert!(listed.contains("calc.txt"), "{listed}");
+
+    let undone = rt.handle_undo_command("");
+    assert!(undone.contains("restored"), "{undone}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "v0\n");
+}
+
+#[test]
+fn looks_like_raw_tool_call_detects_markup_without_false_positives() {
+    assert!(looks_like_raw_tool_call(
+        "<tool_calls:6124c78e><tool_call:6124c78e>bash"
+    ));
+    assert!(looks_like_raw_tool_call(
+        "\n  <tool_call:abc>read</tool_call:abc>"
+    ));
+    assert!(looks_like_raw_tool_call(
+        "<|tool_calls_section_begin|><|tool_call_begin|>bash"
+    ));
+    assert!(!looks_like_raw_tool_call(
+        "Summary: fixed the parser. Mentioning `<tool_calls:123>` inline is normal prose."
+    ));
+    assert!(!looks_like_raw_tool_call("All tests passed."));
+}
+
+#[test]
+fn resume_request_ignores_errors_from_earlier_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::user("turn 1"),
+        })
+        .unwrap();
+    rt.record_run_with_error(
+        ProviderKind::Codex,
+        RunStatus::Failed,
+        Some("ANCIENT_ERROR".into()),
+    )
+    .unwrap();
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::user("turn 2"),
+        })
+        .unwrap();
+    rt.record_run(ProviderKind::Codex, RunStatus::Completed)
+        .unwrap();
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::user("turn 3"),
+        })
+        .unwrap();
+    let idx = rt.session.entries.len() - 1;
+    rt.record_run(ProviderKind::Codex, RunStatus::Running)
+        .unwrap();
+
+    let notice = rt.resume_request(idx);
+    assert!(!notice.contains("ANCIENT_ERROR"), "{notice}");
+
+    rt.record_run_with_error(
+        ProviderKind::Codex,
+        RunStatus::Interrupted,
+        Some("CURRENT_OUTAGE".into()),
+    )
+    .unwrap();
+    let notice = rt.resume_request(idx);
+    assert!(notice.contains("CURRENT_OUTAGE"), "{notice}");
+}
+
+#[test]
+fn child_prompt_is_frozen_at_construction_for_both_modes() {
+    for mode in [SubagentMode::Explore, SubagentMode::Worker] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("child");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(cwd.join("initial.txt"), "").unwrap();
+        let rt = AgentRuntime::new_subagent(
+            cwd.clone(),
+            "test".into(),
+            SessionStore::open_at(dir.path().join("child.jsonl")).unwrap(),
+            mode,
+            1,
+            String::new(),
+            5,
+        )
+        .unwrap();
+        fs::remove_file(cwd.join("initial.txt")).unwrap();
+        let prompt = rt.system_prompt();
+        assert!(prompt.contains("initial.txt"));
+        fs::write(cwd.join("later.txt"), "").unwrap();
+        assert_eq!(rt.system_prompt(), prompt);
+    }
+}
+
+#[test]
+fn harness_frame_does_not_start_a_turn_or_override_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    rt.begin_user_request("keep this".into(), &tx, false)
+        .unwrap();
+    let index = rt.session.entries.len();
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::Harness {
+                content: format!("{ROLLED_BACK}{ORIGINAL_REQUEST}not the request"),
+            },
+        })
+        .unwrap();
+    rt.record_run(ProviderKind::Codex, RunStatus::Running)
+        .unwrap();
+    assert!(!recovery::starts_turn(&rt.session.entries, index));
+    assert_eq!(rt.earlier_requests(index + 1), ["keep this"]);
+    assert!(matches!(rt.recovery_prompt(ProviderKind::Codex).unwrap(),
+        Recovery::Continue(req) if req == "keep this"));
+    rt.session.truncate_to(index).unwrap();
+    assert!(matches!(rt.session.active_messages_with_ids().last(),
+        Some((_, ChatMessage::User { content, .. })) if content == "keep this"));
+}
