@@ -99,7 +99,18 @@ pub fn duration(ms: u64) -> String {
         0..1000 => format!("{ms}ms"),
         1000..60_000 => format!("{:.1}s", ms as f64 / 1000.0),
         60_000..3_600_000 => format!("{}m {:02}s", ms / 60_000, ms / 1000 % 60),
-        _ => format!("{}h {:02}m", ms / 3_600_000, ms / 60_000 % 60),
+        3_600_000..86_400_000 => format!("{}h {:02}m", ms / 3_600_000, ms / 60_000 % 60),
+        _ => format!("{}d {:02}h", ms / 86_400_000, (ms / 3_600_000) % 24),
+    }
+}
+
+/// Format top-bar turn elapsed time with adaptive units (s -> m -> h -> d).
+pub fn turn_duration(ms: u64) -> String {
+    match ms {
+        0..60_000 => format!("{:.1}s", ms as f64 / 1000.0),
+        60_000..3_600_000 => format!("{}m {:02}s", ms / 60_000, ms / 1000 % 60),
+        3_600_000..86_400_000 => format!("{}h {:02}m", ms / 3_600_000, ms / 60_000 % 60),
+        _ => format!("{}d {:02}h", ms / 86_400_000, (ms / 3_600_000) % 24),
     }
 }
 
@@ -139,5 +150,12 @@ mod tests {
         assert_eq!(duration(2_540), "2.5s");
         assert_eq!(duration(125_000), "2m 05s");
         assert_eq!(duration(3_720_000), "1h 02m");
+        assert_eq!(duration(97_200_000), "1d 03h");
+
+        assert_eq!(turn_duration(450), "0.5s");
+        assert_eq!(turn_duration(12_340), "12.3s");
+        assert_eq!(turn_duration(125_000), "2m 05s");
+        assert_eq!(turn_duration(3_720_000), "1h 02m");
+        assert_eq!(turn_duration(97_200_000), "1d 03h");
     }
 }

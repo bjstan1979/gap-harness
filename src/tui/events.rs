@@ -232,6 +232,9 @@ impl AppState {
                     .turn_started_at
                     .take()
                     .map(|at| at.elapsed().as_millis() as u64);
+                if let Some(ms) = took {
+                    self.last_turn_elapsed_ms = Some(ms);
+                }
                 if matches!(
                     self.blocks.last(),
                     Some(UiBlock::Assistant { text, thinking })

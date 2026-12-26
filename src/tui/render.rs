@@ -341,6 +341,41 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         )
     });
 
+    let (right_text, right_style, reserve_right) = if let Some(toast) = toast_right {
+        (toast.0, toast.1, true)
+    } else if app.last_request.is_empty() && !app.auto_scroll && app.max_scroll > 0 {
+        let pct = ((app.scroll as f64) / (app.max_scroll as f64) * 100.0).round() as u16;
+        (
+            format!("↑ {pct}% · End to bottom "),
+            Style::default()
+                .fg(t.scroll_badge_fg)
+                .bg(t.scroll_badge_bg)
+                .add_modifier(Modifier::BOLD),
+            false,
+        )
+    } else if let Some(started) = app.turn_started_at {
+        let spin = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
+        let elapsed = crate::tui::text::turn_duration(started.elapsed().as_millis() as u64);
+        (
+            format!("{spin} {elapsed} "),
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            true,
+        )
+    } else if let Some(elapsed_ms) = app.last_turn_elapsed_ms {
+        let elapsed = crate::tui::text::turn_duration(elapsed_ms);
+        (
+            format!(" {elapsed} "),
+            Style::default().fg(t.text_secondary),
+            true,
+        )
+    } else {
+        (
+            " / commands · /hotkeys ".to_string(),
+            Style::default().fg(t.muted),
+            false,
+        )
+    };
+
     let width = usize::from(area.width);
     if !app.last_request.is_empty() {
         // Allocate timestamp + request before scroll-dependent indicators so scrolling never shifts them.
@@ -353,11 +388,12 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, app: &AppState) {
             left.push(Span::raw(" "));
         }
         let prefix_w: usize = left.iter().map(|s| s.content.width()).sum();
-        let toast_reserve = toast_right
-            .as_ref()
-            .map(|(s, _)| s.width() + 2)
-            .unwrap_or(0);
-        let room = width.saturating_sub(prefix_w + badges_w + toast_reserve + 1);
+        let right_reserve = if reserve_right {
+            right_text.width() + 2
+        } else {
+            0
+        };
+        let room = width.saturating_sub(prefix_w + badges_w + right_reserve + 1);
         if room > 0 {
             left.push(Span::styled(
                 clip_text(&app.last_request, room),
@@ -366,30 +402,6 @@ fn draw_top_bar(frame: &mut Frame, area: Rect, app: &AppState) {
         }
     }
     left.extend(badges);
-
-    let (right_text, right_style) = if let Some(toast) = toast_right {
-        toast
-    } else if app.last_request.is_empty() && !app.auto_scroll && app.max_scroll > 0 {
-        let pct = ((app.scroll as f64) / (app.max_scroll as f64) * 100.0).round() as u16;
-        (
-            format!("↑ {pct}% · End to bottom "),
-            Style::default()
-                .fg(t.scroll_badge_fg)
-                .bg(t.scroll_badge_bg)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else if let Some(started) = app.turn_started_at {
-        let spin = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
-        (
-            format!("{spin} {:.1}s ", started.elapsed().as_secs_f64()),
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        )
-    } else {
-        (
-            " / commands · /hotkeys ".to_string(),
-            Style::default().fg(t.muted),
-        )
-    };
 
     let left_w: usize = left.iter().map(|s| s.content.width()).sum();
     let right_w = right_text.width();
@@ -877,6 +889,48 @@ mod tests {
         let toast_top = top_row(&terminal);
         assert!(toast_top.contains("✓ Copied 12 chars"));
         assert!(toast_top.contains("第一行请求"));
+    }
+
+    #[test]
+    fn top_bar_retains_last_turn_duration_with_adaptive_units() {
+        use crate::provider::types::ProviderKind;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = AppState::new(
+            "/home/user/projects/gap-harness".into(),
+            ProviderKind::Codex,
+            "gpt-6.2-sol".into(),
+            "gap: auto".into(),
+        );
+        app.set_last_request(
+            "一个很长的用户请求文本用来确保右上角的耗时不会被长请求挤掉并且保持可见",
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let top_row = |term: &Terminal<TestBackend>| -> String {
+            let buf = term.backend().buffer();
+            let mut out = String::new();
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, 0)].symbol();
+                out.push_str(sym);
+                x += sym.width().max(1) as u16;
+            }
+            out
+        };
+
+        for (ms, expected) in [
+            (12_400, "12.4s"),
+            (125_000, "2m 05s"),
+            (3_720_000, "1h 02m"),
+            (97_200_000, "1d 03h"),
+        ] {
+            app.last_turn_elapsed_ms = Some(ms);
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let row = top_row(&terminal);
+            assert!(row.contains(expected), "expected {expected} in {row:?}");
+            assert!(!row.contains("/ commands"), "unexpected fallback in {row:?}");
+        }
     }
 
     #[test]

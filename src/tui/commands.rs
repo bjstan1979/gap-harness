@@ -1171,6 +1171,7 @@ fn reset_session_view(app: &mut AppState) {
 fn reset_history(app: &mut AppState) {
     app.last_request.clear();
     app.last_request_at = None;
+    app.last_turn_elapsed_ms = None;
     app.input_history = app.saved_history.clone();
     app.history_index = None;
     app.history_draft.clear();
