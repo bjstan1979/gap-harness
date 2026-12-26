@@ -275,6 +275,12 @@ pub(super) fn prepare_edits(
     };
 
     let mut spans: Vec<ResolvedSpan> = Vec::new();
+    let mut fragments = FragmentBatch {
+        source: &normalized,
+        hits: Vec::new(),
+        count: 0,
+        skipped: 0,
+    };
     for (idx, op) in edits.iter().enumerate() {
         // Models often populate unused optional schema fields with type defaults
         // ("" or 0). Treat empty oldText and 0-valued 1-based line fields as unset
@@ -312,6 +318,7 @@ pub(super) fn prepare_edits(
                 near_line,
                 op.replace_all,
                 &mut trailing_newline,
+                &mut fragments,
             )?;
             spans.extend(resolved);
         } else if op.start_line == Some(0)
@@ -436,9 +443,10 @@ pub(super) fn prepare_edits(
         }
     }
 
-    let total_spans = spans.len();
+    let total_spans = spans.len() + fragments.count + fragments.skipped;
     spans.retain(|s| !s.no_op);
-    let real_edits = spans.len();
+    let real_edits = spans.len() + fragments.count;
+    fragments.merge(&mut spans, &mut trailing_newline)?;
     if real_edits == 0 {
         bail!("All edits are no-ops; nothing written.");
     }
@@ -600,6 +608,7 @@ fn resolve_text_edit(
     near_line: Option<usize>,
     replace_all: bool,
     trailing_newline: &mut bool,
+    fragments: &mut FragmentBatch<'_>,
 ) -> Result<Vec<ResolvedSpan>> {
     let near_line = near_line.filter(|&n| n > 0);
     let needle_norm = old_text.replace("\r\n", "\n");
@@ -627,17 +636,8 @@ fn resolve_text_edit(
         }
     }
 
-    if matches.is_empty()
-        && let Some(spans) = resolve_fragment_edit(
-            lines,
-            &needle_norm,
-            new_text,
-            near_line,
-            replace_all,
-            trailing_newline,
-        )?
-    {
-        return Ok(spans);
+    if matches.is_empty() && fragments.resolve(&needle_norm, new_text, near_line, replace_all)? {
+        return Ok(Vec::new());
     }
 
     if matches.is_empty() {
@@ -726,101 +726,116 @@ fn resolve_text_edit(
     Ok(out)
 }
 
-/// Exact text that starts or ends inside a line. Tried only after every
-/// whole-line tier failed, so it never changes how whole lines resolve.
-fn resolve_fragment_edit(
-    lines: &[String],
-    needle: &str,
-    new_text: &str,
-    near_line: Option<usize>,
-    replace_all: bool,
-    trailing_newline: &mut bool,
-) -> Result<Option<Vec<ResolvedSpan>>> {
-    let joined = lines.join("\n");
-    let line_of = |byte: usize| joined[..byte].matches('\n').count();
-    let replacement = new_text.replace("\r\n", "\n");
-    // Each hit: (byte_offset, line_idx, match_len, is_eof_trailing_nl_hit)
-    let mut hits: Vec<(usize, usize, usize, bool)> = joined
-        .match_indices(needle)
-        .map(|(at, _)| (at, line_of(at), needle.len(), false))
-        .collect();
-    // If the file ends with a trailing newline, a fragment ending in `\n` can
-    // also match the suffix of the final line (whose `\n` was stripped into `trailing_newline`).
-    if *trailing_newline
-        && let Some(core) = needle.strip_suffix('\n')
-        && !core.is_empty()
-        && joined.ends_with(core)
-    {
-        let at = joined.len() - core.len();
-        let overlaps_prev = hits
-            .last()
-            .is_some_and(|&(prev_at, _, prev_len, _)| at < prev_at + prev_len);
-        if !overlaps_prev {
-            hits.push((at, line_of(at), core.len(), true));
-        }
-    }
-    if hits.is_empty() {
-        return Ok(None);
-    }
-    if hits.len() > 1 && !replace_all {
-        let mut listed: Vec<String> = hits
-            .iter()
-            .map(|(_, l, _, _)| (l + 1).to_string())
+struct FragmentHit {
+    start: usize,
+    end: usize,
+    line: usize,
+    replacement: std::sync::Arc<str>,
+}
+
+struct FragmentBatch<'a> {
+    // Normalized original bytes, including any final newline.
+    source: &'a str,
+    hits: Vec<FragmentHit>,
+    count: usize,
+    skipped: usize,
+}
+
+impl FragmentBatch<'_> {
+    /// Only used after all whole-line tiers failed.
+    fn resolve(
+        &mut self,
+        needle: &str,
+        new_text: &str,
+        near_line: Option<usize>,
+        replace_all: bool,
+    ) -> Result<bool> {
+        let replacement: std::sync::Arc<str> = new_text.replace("\r\n", "\n").into();
+        let mut line = 0;
+        let mut prev = 0;
+        let mut hits: Vec<_> = self
+            .source
+            .match_indices(needle)
+            .map(|(at, _)| {
+                line += self.source[prev..at].matches('\n').count();
+                prev = at;
+                (at, line)
+            })
             .collect();
-        listed.truncate(12);
-        if let Some(near) = near_line {
-            hits.sort_by_key(|(_, line, _, _)| line.abs_diff(near.saturating_sub(1)));
+        if hits.is_empty() {
+            return Ok(false);
         }
-        let distance = |i: usize| near_line.map(|n| hits[i].1.abs_diff(n.saturating_sub(1)));
-        anyhow::ensure!(
-            near_line.is_some() && distance(0) < distance(1),
-            "Ambiguous oldText: found {} occurrences inside lines {}. Retry with `nearLine` or more surrounding context.",
-            hits.len(),
-            listed.join(", ")
-        );
-        hits.truncate(1);
-    }
-    let mut spans: Vec<ResolvedSpan> = Vec::new();
-    let mut i = 0;
-    while i < hits.len() {
-        // Merge occurrences that share a line into one span.
-        let start_line = hits[i].1;
-        let mut cursor = joined[..hits[i].0].rfind('\n').map_or(0, |n| n + 1);
-        let mut text = String::new();
-        let mut end_line = start_line;
-        let mut stripped_eof_nl = false;
-        while i < hits.len() && hits[i].1 <= end_line {
-            let (at, _, match_len, is_eof_nl) = hits[i];
-            text.push_str(&joined[cursor..at]);
-            if is_eof_nl {
-                if let Some(stripped) = replacement.strip_suffix('\n') {
-                    text.push_str(stripped);
-                } else {
-                    text.push_str(&replacement);
-                    *trailing_newline = false;
-                    stripped_eof_nl = true;
-                }
-            } else {
-                text.push_str(&replacement);
+        if hits.len() > 1 && !replace_all {
+            let listed: Vec<String> = hits
+                .iter()
+                .take(12)
+                .map(|(_, l)| (l + 1).to_string())
+                .collect();
+            if let Some(near) = near_line {
+                hits.sort_by_key(|(_, line)| line.abs_diff(near.saturating_sub(1)));
             }
-            cursor = at + match_len;
-            end_line = line_of(cursor);
-            i += 1;
+            let distance = |i: usize| near_line.map(|n| hits[i].1.abs_diff(n.saturating_sub(1)));
+            anyhow::ensure!(
+                near_line.is_some() && distance(0) < distance(1),
+                "Ambiguous oldText: found {} occurrences inside lines {}. Retry with `nearLine` or more surrounding context.",
+                hits.len(),
+                listed.join(", ")
+            );
+            hits.truncate(1);
         }
-        let tail = joined[cursor..]
-            .find('\n')
-            .map_or(joined.len(), |n| cursor + n);
-        text.push_str(&joined[cursor..tail]);
-        let replacement_lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-        let no_op = !stripped_eof_nl && lines[start_line..=end_line] == replacement_lines[..];
-        spans.push(ResolvedSpan {
-            start_line,
-            end_line: end_line + 1,
-            replacement_lines,
-            no_op,
-        });
+        if replacement.as_ref() == needle {
+            self.skipped += 1;
+            return Ok(true);
+        }
+        self.count += 1;
+        self.hits
+            .extend(hits.into_iter().map(|(start, line)| FragmentHit {
+                start,
+                end: start + needle.len(),
+                line,
+                replacement: replacement.clone(),
+            }));
+        Ok(true)
     }
-    Ok(Some(spans))
+
+    // Expand to whole-line diff hunks only after checking original byte intervals.
+    fn merge(mut self, spans: &mut Vec<ResolvedSpan>, trailing_newline: &mut bool) -> Result<()> {
+        self.hits.sort_unstable_by_key(|h| h.start);
+        let source = self.source.strip_suffix('\n').unwrap_or(self.source);
+        let mut hits = self.hits.iter().peekable();
+        while let Some(first) = hits.peek() {
+            let start_line = first.line;
+            let mut end_line = start_line;
+            let mut cursor = source[..first.start].rfind('\n').map_or(0, |n| n + 1);
+            let mut text = String::new();
+            while let Some(hit) = hits.next_if(|h| h.line <= end_line) {
+                if hit.start < cursor {
+                    bail!("Overlapping edits at line {}", hit.line + 1);
+                }
+                text.push_str(&source[cursor..hit.start]);
+                cursor = hit.end.min(source.len());
+                end_line = hit.line + source[hit.start..cursor].matches('\n').count();
+                if hit.end > source.len() {
+                    *trailing_newline = hit.replacement.ends_with('\n');
+                    text.push_str(
+                        hit.replacement
+                            .strip_suffix('\n')
+                            .unwrap_or(&hit.replacement),
+                    );
+                } else {
+                    text.push_str(&hit.replacement);
+                }
+            }
+            text.push_str(source[cursor..].split('\n').next().unwrap());
+            spans.push(ResolvedSpan {
+                start_line,
+                end_line: end_line + 1,
+                replacement_lines: text.split('\n').map(str::to_string).collect(),
+                no_op: false,
+            });
+        }
+        Ok(())
+    }
 }
 
 fn find_matches(lines: &[String], needle: &[&str], tier: u8) -> Vec<(usize, isize)> {
@@ -1170,6 +1185,28 @@ mod tests {
         assert!(apply_edits(&file, &[near], false, &mut views).is_err());
     }
 
+    #[test]
+    fn batch_fragments_share_original_byte_offsets_across_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        let mut views = FileViewTracker::default();
+        let original = "甲🙂甲a\r\nb末尾\r\n";
+        fs::write(&file, original).unwrap();
+        let mut all = text_edit("甲", "较长");
+        all.replace_all = true;
+        let overlap = [all.clone(), text_edit("🙂甲", "x")];
+        let err = apply_edits(&file, &overlap, false, &mut views).unwrap_err();
+        assert!(err.to_string().contains("Overlapping edits"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        let edits = [
+            text_edit("尾\n", "!"),
+            text_edit("a\nb", "X\nY"),
+            all,
+            text_edit("🙂", ""),
+        ];
+        apply_edits(&file, &edits, false, &mut views).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "较长较长X\r\nY末!");
+    }
     #[test]
     fn partial_reads_follow_edits_without_exposing_unread_lines() {
         let dir = tempfile::tempdir().unwrap();
