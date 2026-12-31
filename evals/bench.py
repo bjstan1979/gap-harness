@@ -25,7 +25,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from evals.tasks import ALL_TASKS, EvalTask, HARD_TASKS, STANDARD_TASKS
-from evals.telemetry import ACTION_TOOLS, analyze_trace_file
+from evals.telemetry import ACTION_TOOLS, analyze_trace_file, pressure_counts
 
 
 DEFAULT_BINARY = REPO_ROOT / "target" / "release" / "gap-harness"
@@ -149,6 +149,7 @@ def parse_ndjson_events(stdout: str) -> dict[str, Any]:
     cached_tokens = telemetry.get("total_cached_tokens", cached_tokens) + compact_tokens["cachedTokens"]
     return {
         "telemetry": telemetry,
+        "pressure": pressure_counts(telemetry["pressure_events"]) if "pressure_events" in telemetry else None,
         "compactions": compactions,
         "requests": telemetry["total_requests"] + compactions if "total_requests" in telemetry else None,
         "tool_calls": dict(tool_calls),

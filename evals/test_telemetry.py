@@ -102,3 +102,14 @@ class TelemetryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PressureTests(unittest.TestCase):
+    def test_only_exact_ranges_crossing_a_boundary(self):
+        from evals.telemetry import pressure_counts
+        read = dict(kind="read", file=0, start=1, end=8)
+        events = [read, dict(kind="compact"), dict(read, file=1),
+                  dict(read, start=2), read, read]
+        self.assertEqual(pressure_counts(events), dict(
+            ranged_reads=5, checkpoints=1, repeated_ranges=2,
+            repeats_across_checkpoints=1))

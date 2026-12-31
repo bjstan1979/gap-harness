@@ -134,3 +134,60 @@ mod tests {
         assert!(!p.should_compact(&items, None, 6));
     }
 }
+
+/// Ordered root journal events. File numbers identify raw path spellings only
+/// within this run. No paths, tool bodies or summary text leave the journal.
+pub fn pressure_events(entries: &[SessionEntry]) -> Vec<serde_json::Value> {
+    let mut files = std::collections::HashMap::new();
+    entries
+        .iter()
+        .filter_map(|e| {
+            let event = match &e.payload {
+                SessionPayload::Compaction {
+                    kept_from_index, ..
+                } => serde_json::json!({"kind":"compact","kept_from_index":kept_from_index}),
+                SessionPayload::Message {
+                    message:
+                        ChatMessage::Tool {
+                            tool_name,
+                            content,
+                            is_error: false,
+                            ..
+                        },
+                } if tool_name == "read" => {
+                    let (path, start, end) = returned_range(content)?;
+                    let next = files.len();
+                    let file = *files.entry(path).or_insert(next);
+                    serde_json::json!({"kind":"read","file":file,"start":start,"end":end,
+                    "truncated":content.contains("… [line truncated:")})
+                }
+                _ => return None,
+            };
+            Some(event)
+        })
+        .collect()
+}
+
+fn returned_range(content: &str) -> Option<(&str, usize, usize)> {
+    let header = content.lines().next()?.strip_prefix("File: ")?;
+    let (path, total) = header.rsplit_once(" (")?;
+    let (total, range) = total.split_once(" lines, showing ")?;
+    let (start, end) = range.split_once("..")?;
+    let start = start.parse().ok()?;
+    let end = end
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    (start > 0 && start <= end && end <= total.parse::<usize>().ok()?).then_some((path, start, end))
+}
+
+#[test]
+fn pressure_uses_returned_inclusive_ranges() {
+    assert_eq!(
+        returned_range("File: a (b) (12 lines, showing 3..9, CRLF)\nsecret"),
+        Some(("a (b)", 3, 9))
+    );
+    assert_eq!(returned_range("File: a (0 lines, showing 1..0)"), None);
+    assert_eq!(returned_range("outline"), None);
+}
