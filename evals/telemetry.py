@@ -447,3 +447,21 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def pressure_counts(events):
+    """Exact repeated line coordinates, not proof of unchanged file content."""
+    seen = {}
+    checkpoints = reads = repeats = across = 0
+    for event in events:
+        if event["kind"] == "compact":
+            checkpoints += 1
+        elif event["kind"] == "read":
+            reads += 1
+            key = event["file"], event["start"], event["end"]
+            if key in seen:
+                repeats += 1
+                across += seen[key] < checkpoints
+            seen[key] = checkpoints
+    return dict(ranged_reads=reads, checkpoints=checkpoints,
+                repeated_ranges=repeats, repeats_across_checkpoints=across)

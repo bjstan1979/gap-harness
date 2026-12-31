@@ -667,6 +667,7 @@ impl AgentRuntime {
         if self.subagent_mode == SubagentMode::Root {
             self.telemetry.reset_turn();
         }
+        let journal_start = self.session.entries.len();
         let result = self
             .drive_turn(provider, user_input, event_tx.clone(), cancel_rx, steer_rx)
             .await;
@@ -710,7 +711,19 @@ impl AgentRuntime {
             .flatten();
         let telemetry_summary = (self.subagent_mode == SubagentMode::Root)
             .then(|| self.telemetry.summary_json())
-            .flatten();
+            .flatten()
+            .map(|mut summary| {
+                let events = super::context::pressure_events(
+                    self.session
+                        .entries
+                        .get(journal_start..)
+                        .unwrap_or_default(),
+                );
+                if !events.is_empty() {
+                    summary["pressure_events"] = events.into();
+                }
+                summary
+            });
         let saved = self.record_run_with_details(
             provider.kind(),
             status,
