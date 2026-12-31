@@ -3,9 +3,11 @@ use crate::agent::mcp_hub::ClientServers;
 use crate::agent::runner::{AgentEvent, AgentRuntime, UserMessage, classify_user_message};
 use crate::agent::session::{RunStatus, SessionStore};
 use crate::agent::shell::cancelled;
+use crate::agent::tool::Tool;
 use crate::gap::prompt::GapState;
 use crate::model_default::{
-    ModelDefault, ModelThinkingLevels, apply_effort_command, supported_thinking_levels,
+    ModelDefault, ModelSettings, ModelThinkingLevels, apply_effort_command,
+    supported_thinking_levels,
 };
 use crate::provider::auth_store::AuthStore;
 use crate::provider::types::{ChatMessage, ImageAttachment, ModelInfo, ProviderKind};
@@ -35,7 +37,7 @@ async fn load_runtime(
     sessions: &Mutex<HashMap<String, AcpSession>>,
     cwd: PathBuf,
     sid: &str,
-    default_model: &str,
+    models: ModelSettings,
     initial_goal: Option<GapState>,
 ) -> Result<Arc<Mutex<AgentRuntime>>> {
     let path = SessionStore::find_by_id_or_prefix(&cwd, sid)?;
@@ -64,7 +66,7 @@ async fn load_runtime(
         anyhow::bail!("Unknown sessionId: {sid}");
     };
     // Validate the replacement before touching the open session or its writer.
-    let mut rt = AgentRuntime::open_session_at(cwd, default_model.to_owned(), path, None)?;
+    let mut rt = AgentRuntime::open_session_at(cwd, models, path, None)?;
     let already_open = match existing {
         Some(runtime) => runtime.lock().await.session.path == rt.session.path,
         None => false,
@@ -81,43 +83,23 @@ async fn load_runtime(
 /// kept apart from it and takes effect with the next prompt.
 struct Settings {
     provider: Arc<ProviderClient>,
-    model: String,
-    window: usize,
-    effort: Option<String>,
+    current: ModelSettings,
     /// Known so far; servers are still being asked.
     models: Vec<ModelInfo>,
-    provider_changed: bool,
 }
 
 impl Settings {
     fn new(provider: Arc<ProviderClient>, model: String, saved: Option<&ModelDefault>) -> Self {
-        let kind = provider.kind();
         Self {
-            window: ModelDefault::context_window_for(saved, kind, &model),
-            effort: ModelThinkingLevels::resolve(kind, &model),
+            current: ModelSettings::load(provider.kind(), &model, saved, None),
             provider,
-            model,
             models: Vec::new(),
-            provider_changed: false,
-        }
-    }
-
-    fn apply(&mut self, rt: &mut AgentRuntime) {
-        rt.model = self.model.clone();
-        rt.context_window = self.window;
-        rt.reasoning_effort = self.effort.clone();
-        if std::mem::take(&mut self.provider_changed) {
-            let defaults =
-                crate::model_default::SubagentModelDefaults::load_for(self.provider.kind());
-            rt.subagent_model = defaults.subagent;
-            rt.worker_model = defaults.worker;
-            rt.fast_model = defaults.fast;
         }
     }
 
     fn options(&self) -> Value {
         let kind = self.provider.kind();
-        let current = format!("{}/{}", kind.as_str(), self.model);
+        let current = format!("{}/{}", kind.as_str(), self.current.model);
         let mut models: Vec<Value> = self
             .models
             .iter()
@@ -127,7 +109,7 @@ impl Settings {
             })
             .collect();
         if !models.iter().any(|m| m["value"] == current.as_str()) {
-            models.insert(0, json!({ "value": current, "name": self.model }));
+            models.insert(0, json!({ "value": current, "name": self.current.model }));
         }
         let mut options = vec![json!({
             "id": MODEL_OPTION,
@@ -137,7 +119,7 @@ impl Settings {
             "currentValue": current,
             "options": models
         })];
-        let levels = supported_thinking_levels(kind, &self.model);
+        let levels = supported_thinking_levels(kind, &self.current.model);
         if levels.len() > 1 {
             let choices: Vec<Value> = std::iter::once(DEFAULT_EFFORT)
                 .chain(
@@ -153,7 +135,7 @@ impl Settings {
                 "name": "Thinking effort",
                 "category": "thought_level",
                 "type": "select",
-                "currentValue": self.effort.as_deref().unwrap_or(DEFAULT_EFFORT),
+                "currentValue": self.current.effort.as_deref().unwrap_or(DEFAULT_EFFORT),
                 "options": choices
             }));
         }
@@ -182,9 +164,14 @@ impl Settings {
         );
         let kind = self.provider.kind();
         if option == EFFORT_OPTION {
-            let outcome =
-                apply_effort_command(kind, &self.model, self.effort.as_deref(), value, false);
-            self.effort = outcome
+            let outcome = apply_effort_command(
+                kind,
+                &self.current.model,
+                self.current.effort.as_deref(),
+                value,
+                false,
+            );
+            self.current.effort = outcome
                 .current_effort
                 .with_context(|| outcome.message.clone())?;
             return Ok(());
@@ -197,13 +184,16 @@ impl Settings {
             .map(|m| m.context_window);
         if next != kind {
             self.provider = Arc::new(ProviderClient::new(next, auth_store.clone())?);
-            self.provider_changed = true;
         }
-        self.window = known
-            .filter(|&w| w > 0)
-            .unwrap_or_else(|| ModelDefault::context_window_for(saved, next, model));
-        self.effort = ModelThinkingLevels::resolve(next, model);
-        self.model = model.to_owned();
+        let mut chosen = ModelSettings::load(next, model, saved, None);
+        if let Some(window) = known.filter(|&w| w > 0) {
+            chosen.context_window = window;
+        }
+        if next == kind {
+            // Choices for this session outlive a change of the main model.
+            chosen.subagents = std::mem::take(&mut self.current.subagents);
+        }
+        self.current = chosen;
         Ok(())
     }
 }
@@ -232,10 +222,10 @@ fn load_models(
                 if settings.models != models {
                     if let Some(found) = models.iter().find(|m| {
                         m.provider == settings.provider.kind()
-                            && m.id == settings.model
+                            && m.id == settings.current.model
                             && m.context_window > 0
                     }) {
-                        settings.window = found.context_window;
+                        settings.current.context_window = found.context_window;
                     }
                     settings.models = models;
                     send_config_options(&tx, &sid, &settings);
@@ -264,9 +254,9 @@ pub async fn run_acp_server(
     let with_effort = |mut settings: Settings| {
         if let Some(level) = initial_effort.as_deref()
             && settings.provider.kind() == provider.kind()
-            && settings.model == default_model
+            && settings.current.model == default_model
         {
-            settings.effort =
+            settings.current.effort =
                 ModelThinkingLevels::initial(provider.kind(), &default_model, Some(level));
         }
         settings
@@ -360,12 +350,12 @@ pub async fn run_acp_server(
                         continue;
                     }
                 };
-                match AgentRuntime::new(cwd, model.clone(), initial_goal.clone()) {
+                let settings = Settings::new(session_provider, model, saved_model.as_ref());
+                let settings = with_effort(settings);
+                match AgentRuntime::new(cwd, settings.current.clone(), initial_goal.clone()) {
                     Ok(mut rt) => {
                         let sid = rt.session.session_id.clone();
                         rt.mcp_servers = client_servers(&sid, &params);
-                        let settings = Settings::new(session_provider, model, saved_model.as_ref());
-                        let settings = with_effort(settings);
                         let options = settings.options();
                         let settings = Arc::new(std::sync::Mutex::new(settings));
                         sessions.lock().await.insert(
@@ -398,8 +388,14 @@ pub async fn run_acp_server(
                     .and_then(|v| v.as_str())
                     .map(PathBuf::from)
                     .unwrap_or_else(|| default_cwd.clone());
-                match load_runtime(&sessions, cwd, sid, &default_model, initial_goal.clone()).await
-                {
+                // Replaced below, once the session says which model it used last.
+                let models = Settings::new(
+                    Arc::clone(&provider),
+                    default_model.clone(),
+                    saved_model.as_ref(),
+                )
+                .current;
+                match load_runtime(&sessions, cwd, sid, models, initial_goal.clone()).await {
                     Ok(runtime) => {
                         let mut rt = runtime.lock().await;
                         rt.mcp_servers = client_servers(&rt.session.session_id, &params);
@@ -550,15 +546,15 @@ pub async fn run_acp_server(
                 };
 
                 // Spawn turn so stdin loop remains responsive to session/cancel notifications.
-                let prov = Arc::clone(&settings.lock().unwrap().provider);
+                let (prov, models) = {
+                    let settings = settings.lock().unwrap();
+                    (Arc::clone(&settings.provider), settings.current.clone())
+                };
                 let tx_out = out_tx.clone();
                 let sessions_ref = Arc::clone(&sessions);
                 active_tasks.retain(|h| !h.is_finished());
                 active_tasks.push(tokio::spawn(async move {
-                    {
-                        let mut rt = rt_arc.lock().await;
-                        settings.lock().unwrap().apply(&mut rt);
-                    }
+                    rt_arc.lock().await.apply_models(models);
                     // /compact calls the model, so it has to be cancellable too.
                     let slash = tokio::select! {
                         reply = try_handle_acp_slash(&rt_arc, &prov, &prompt_text) => reply,
@@ -571,12 +567,23 @@ pub async fn run_acp_server(
                         }
                     };
                     if let Some(reply) = slash {
-                        let effort = rt_arc.lock().await.reasoning_effort.clone();
+                        // These commands change the runtime. Keep the change, or
+                        // the next prompt would apply the old settings again.
+                        let (effort, subagents) = {
+                            let rt = rt_arc.lock().await;
+                            (rt.reasoning_effort.clone(), rt.subagent_models.clone())
+                        };
                         {
                             let mut settings = settings.lock().unwrap();
-                            if prompt_text.starts_with("/effort") && settings.effort != effort {
-                                settings.effort = effort;
-                                send_config_options(&tx_out, &sid, &settings);
+                            match prompt_text.split_whitespace().next() {
+                                Some("/effort") if settings.current.effort != effort => {
+                                    settings.current.effort = effort;
+                                    send_config_options(&tx_out, &sid, &settings);
+                                }
+                                Some("/subagent-model" | "/worker-model" | "/fast-model") => {
+                                    settings.current.subagents = subagents;
+                                }
+                                _ => {}
                             }
                         }
                         send_session_update(
@@ -624,7 +631,7 @@ pub async fn run_acp_server(
                                             "sessionUpdate": "tool_call",
                                             "toolCallId": id,
                                             "title": name,
-                                            "kind": acp_tool_kind(&name),
+                                            "kind": Tool::parse(&name).map_or("other", |tool| tool.traits().acp_kind),
                                             "status": "in_progress",
                                             "rawInput": args
                                         }),
@@ -1072,18 +1079,6 @@ fn extract_prompt_text(params: &Value) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string()
-}
-
-fn acp_tool_kind(name: &str) -> &'static str {
-    match name {
-        "read" | "history_ref" => "read",
-        "glob" | "grep" | "repo_map" | "web_search" => "search",
-        "web_fetch" => "fetch",
-        "edit" | "undo" => "edit",
-        "bash" | "bg_task" | "script_call" => "execute",
-        "update_plan" => "think",
-        _ => "other",
-    }
 }
 
 fn send_result(tx: &mpsc::UnboundedSender<String>, id: Value, result: Value) {

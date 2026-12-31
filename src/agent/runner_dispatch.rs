@@ -78,7 +78,7 @@ fn emit_tool_end(
     call: &ToolCall,
     out: &ToolOutput,
 ) {
-    if call.name == "bash"
+    if call.name == Tool::Bash.name()
         && !out.is_error
         && out
             .process
@@ -110,7 +110,7 @@ pub(super) struct EarlyTask {
 pub(super) fn allow_shell_yield(call: &mut ToolCall) {
     use crate::agent::shell;
     use serde_json::json;
-    if call.name != "bash" {
+    if call.name != Tool::Bash.name() {
         return;
     }
     let Ok(mut args @ Value::Object(_)) = serde_json::from_str(&call.arguments) else {
@@ -148,7 +148,7 @@ pub(super) fn allow_shell_yield(call: &mut ToolCall) {
         args["timeout"] = json!(timeout);
     }
     args["yield_ms"] = json!(wait);
-    call.name = "bg_task".into();
+    call.name = Tool::BgTask.name().into();
     call.arguments = args.to_string();
 }
 
@@ -157,7 +157,7 @@ pub(super) fn allow_shell_yield(call: &mut ToolCall) {
 pub(super) fn canonical_call(mut call: ToolCall) -> ToolCall {
     // Some providers fill every optional edit field. An empty draft ID
     // denotes a fresh edit, never a request to replay a previous write.
-    if call.name == "edit"
+    if call.name == Tool::Edit.name()
         && let Ok(Value::Object(mut fields)) = serde_json::from_str(&call.arguments)
     {
         // Some models send a single operation next to path. Only lift it
@@ -227,14 +227,14 @@ pub(super) fn canonical_call(mut call: ToolCall) -> ToolCall {
             call.arguments = Value::Object(fields).to_string();
         }
     }
-    if call.name == "bash"
+    if call.name == Tool::Bash.name()
         && let Ok(Value::Object(mut args)) = serde_json::from_str(&call.arguments)
         && args.get("background") == Some(&Value::Bool(true))
         && !args.contains_key("action")
     {
         args.remove("background");
         args.insert("action".into(), Value::String("start".into()));
-        call.name = "bg_task".into();
+        call.name = Tool::BgTask.name().into();
         call.arguments = Value::Object(args).to_string();
     }
     call
@@ -507,20 +507,32 @@ fn is_readonly_git(args: &[&str]) -> bool {
 }
 
 fn classify_call(name: &str, args: &Value) -> WaveKind {
-    match name {
-        "update_plan" | "tool_search" => WaveKind::Control,
-        "read" | "glob" | "grep" | "repo_map" | "web_fetch" | "web_search" | "skill"
-        | "mcp_search" | "history_ref" => WaveKind::Read,
-        "bash" if is_readonly_bash(args) => WaveKind::Read,
-        "bg_task" if matches!(args["action"].as_str(), Some("list" | "status" | "wait")) => {
+    let Some(tool) = Tool::parse(name) else {
+        return WaveKind::Exclusive;
+    };
+    match tool {
+        Tool::UpdatePlan | Tool::ToolSearch => WaveKind::Control,
+        Tool::Read
+        | Tool::Glob
+        | Tool::Grep
+        | Tool::RepoMap
+        | Tool::WebFetch
+        | Tool::WebSearch
+        | Tool::Skill
+        | Tool::McpSearch
+        | Tool::HistoryRef => WaveKind::Read,
+        Tool::Bash if is_readonly_bash(args) => WaveKind::Read,
+        Tool::BgTask if matches!(args["action"].as_str(), Some("list" | "status" | "wait")) => {
             WaveKind::Read
         }
-        "undo" if args["action"].as_str() == Some("list") => WaveKind::Read,
-        "edit" if !args["verify"].is_null() => WaveKind::Exclusive,
-        "edit" => WaveKind::Write,
-        "subagent" if subagent_needs_exclusive(args) => WaveKind::Exclusive,
-        "bash" | "bg_task" | "subagent" | "mcp_call" | "script_call" => WaveKind::Exec,
-        _ => WaveKind::Exclusive,
+        Tool::Undo if args["action"].as_str() == Some("list") => WaveKind::Read,
+        Tool::Edit if !args["verify"].is_null() => WaveKind::Exclusive,
+        Tool::Edit => WaveKind::Write,
+        Tool::Subagent if subagent_needs_exclusive(args) => WaveKind::Exclusive,
+        Tool::Bash | Tool::BgTask | Tool::Subagent | Tool::McpCall | Tool::ScriptCall => {
+            WaveKind::Exec
+        }
+        Tool::Undo | Tool::Schedule | Tool::ToolRegister => WaveKind::Exclusive,
     }
 }
 
@@ -533,24 +545,39 @@ impl PreparedCall {
     }
 
     fn access(&self, cwd: &Path) -> Access {
-        match self.tc.name.as_str() {
-            "read" | "edit" => {
+        let Some(tool) = Tool::parse(&self.tc.name) else {
+            return Access::Unknown;
+        };
+        match tool {
+            Tool::Read | Tool::Edit => {
                 self.target(cwd)
                     .and_then(|p| scoped_path(&p))
                     .map_or(Access::Unknown, |path| {
-                        if self.tc.name == "read" && path.is_dir() {
+                        if tool == Tool::Read && path.is_dir() {
                             Access::Tree(path)
                         } else {
                             Access::File(path)
                         }
                     })
             }
-            "glob" | "grep" | "repo_map" => {
+            Tool::Glob | Tool::Grep | Tool::RepoMap => {
                 let path = self.target(cwd).unwrap_or_else(|| cwd.to_path_buf());
                 scoped_path(&path).map_or(Access::Unknown, Access::Tree)
             }
-            "web_fetch" | "web_search" => Access::Independent,
-            _ => Access::Unknown,
+            Tool::WebFetch | Tool::WebSearch => Access::Independent,
+            Tool::Bash
+            | Tool::BgTask
+            | Tool::ToolSearch
+            | Tool::HistoryRef
+            | Tool::Skill
+            | Tool::McpSearch
+            | Tool::McpCall
+            | Tool::ToolRegister
+            | Tool::ScriptCall
+            | Tool::Subagent
+            | Tool::UpdatePlan
+            | Tool::Undo
+            | Tool::Schedule => Access::Unknown,
         }
     }
 }
@@ -582,7 +609,7 @@ fn plan_batch(
     let (control_calls, mut data) = prepare_calls(tool_calls);
     for item in &mut data {
         let Ok(request) = &item.parsed else { continue };
-        if item.tc.name != "edit" || request["retry"].is_null() {
+        if item.tc.name != Tool::Edit.name() || request["retry"].is_null() {
             continue;
         }
         use crate::agent::edit_retry::{INVALID, resolve};
@@ -593,10 +620,9 @@ fn plan_batch(
                 "{INVALID}Send one edit retry alone to revalidate the whole batch."
             ))
         };
-        item.kind = item
-            .parsed
-            .as_ref()
-            .map_or(WaveKind::Exclusive, |args| classify_call("edit", args));
+        item.kind = item.parsed.as_ref().map_or(WaveKind::Exclusive, |args| {
+            classify_call(Tool::Edit.name(), args)
+        });
     }
     (control_calls, data)
 }
@@ -691,9 +717,7 @@ impl AgentRuntime {
             parent_request: turn.delegation_request().into(),
             constraints: self.constraints.clone(),
             parent_model: self.model.clone(),
-            parent_subagent_model: self.subagent_model.clone(),
-            parent_worker_model: self.worker_model.clone(),
-            parent_fast_model: self.fast_model.clone(),
+            parent_subagent_models: self.subagent_models.clone(),
             parent_context_window: self.context_window,
             parent_reasoning_effort: self.reasoning_effort.clone(),
             parent_session_id: self.session.session_id.clone(),
@@ -852,7 +876,7 @@ impl AgentRuntime {
             else {
                 unreachable!("only tool messages enter ordered slots");
             };
-            has_subagent |= tool_name == "subagent";
+            has_subagent |= tool_name == Tool::Subagent.name();
             if batch.is_empty() {
                 single_id = Some(tool_call_id.clone());
             } else {
@@ -966,7 +990,7 @@ impl AgentRuntime {
         let queued_at = Instant::now();
         let total = tool_calls.len();
         let can_yield_check =
-            self.subagent_mode == SubagentMode::Root && self.is_tool_allowed("bg_task");
+            self.subagent_mode == SubagentMode::Root && self.is_tool_allowed(Tool::BgTask.name());
         let (control_calls, mut data) = plan_batch(tool_calls, &self.session.entries);
         let mut slots: Vec<Option<ChatMessage>> = vec![None; total];
         let mut next_persist = 0usize;
@@ -1095,7 +1119,7 @@ impl AgentRuntime {
             // Snapshot evidence baseline at most once before any check-like bash calls in this wave.
             if self.gate.armed && self.gate.enable_evidence {
                 for (item, decision) in wave.iter().zip(&decisions) {
-                    if item.tc.name == "bash"
+                    if item.tc.name == Tool::Bash.name()
                         && *decision == Some(ToolAdmission::Allow)
                         && let Ok(ref args) = item.parsed
                     {
@@ -1112,7 +1136,10 @@ impl AgentRuntime {
 
             let outputs = {
                 let subagent_ctx = provider
-                    .filter(|_| wave.iter().any(|item| item.tc.name == "subagent"))
+                    .filter(|_| {
+                        wave.iter()
+                            .any(|item| item.tc.name == Tool::Subagent.name())
+                    })
                     .map(|prov| self.build_subagent_ctx(prov, turn, cancel_rx, Some(event_tx)));
                 let env = SharedToolEnv {
                     cwd: &self.cwd,
@@ -1181,7 +1208,7 @@ impl AgentRuntime {
                                     let started = Instant::now();
                                     let out = if can_yield_check
                                         && item.orig_idx + 1 == total
-                                        && item.tc.name == "bash"
+                                        && item.tc.name == Tool::Bash.name()
                                         && jobs::can_yield_check(args)
                                     {
                                         jobs::run_check(
@@ -1215,7 +1242,7 @@ impl AgentRuntime {
                                 }
                                 (_, None, _) => unreachable!(),
                             };
-                            if item.tc.name == "edit"
+                            if item.tc.name == Tool::Edit.name()
                                 && decision.as_ref() == Some(&ToolAdmission::Allow)
                             {
                                 crate::agent::shell::bound_edit_output(
@@ -1343,7 +1370,7 @@ impl AgentRuntime {
         }
 
         let (mut out, undone_paths) = match decision {
-            ToolAdmission::Allow if item.tc.name == "tool_search" => {
+            ToolAdmission::Allow if item.tc.name == Tool::ToolSearch.name() => {
                 let started = Instant::now();
                 let content = self.tool_face.execute_search(&args, builtin_tool_specs());
                 emit_timing(event_tx, "tool_body", Some(&item.tc.id), started);
@@ -1357,7 +1384,7 @@ impl AgentRuntime {
                     Vec::new(),
                 )
             }
-            ToolAdmission::Allow if item.tc.name == "tool_register" => {
+            ToolAdmission::Allow if item.tc.name == Tool::ToolRegister.name() => {
                 let started = Instant::now();
                 let out = match crate::agent::script_tools::exec_tool_register(&args) {
                     Ok(content) => ToolOutput {
@@ -1376,7 +1403,7 @@ impl AgentRuntime {
                 emit_timing(event_tx, "tool_body", Some(&item.tc.id), started);
                 (out, Vec::new())
             }
-            ToolAdmission::Allow if item.tc.name == "subagent" => match provider {
+            ToolAdmission::Allow if item.tc.name == Tool::Subagent.name() => match provider {
                 Some(prov) => {
                     let parent_ctx = self.build_subagent_ctx(prov, turn, cancel_rx, Some(event_tx));
                     let started = Instant::now();
@@ -1512,8 +1539,9 @@ impl AgentRuntime {
             ToolAdmission::Block { reason } => (blocked_tool_output(&reason), Vec::new()),
         };
 
-        let verify = item.tc.name == "edit" && !out.is_error && args["verify"].is_string();
-        if item.tc.name == "edit" {
+        let verify =
+            item.tc.name == Tool::Edit.name() && !out.is_error && args["verify"].is_string();
+        if item.tc.name == Tool::Edit.name() {
             crate::agent::shell::bound_edit_output(&self.session.path, &mut out.content).await;
         }
         time_finalization(event_tx, &item.tc.id, &mut self.session, |persist| {
@@ -1603,10 +1631,10 @@ impl AgentRuntime {
         }
         let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
         emit_tool_end(event_tx, &self.telemetry, &item.tc, &out);
-        if item.tc.name == "schedule" && !out.is_error {
+        if item.tc.name == Tool::Schedule.name() && !out.is_error {
             let _ = event_tx.send(AgentEvent::Alarms(self.alarms()));
         }
-        if item.tc.name == "update_plan" && !out.is_error {
+        if item.tc.name == Tool::UpdatePlan.name() && !out.is_error {
             let _ = event_tx.send(AgentEvent::Plan(self.session.latest_plan()));
         }
         Ok(ChatMessage::Tool {

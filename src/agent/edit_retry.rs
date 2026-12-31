@@ -182,12 +182,7 @@ pub(crate) fn resolve(entries: &[SessionEntry], request: &Value) -> Result<Value
                     break;
                 }
             }
-            ChatMessage::Tool { tool_name, .. }
-                if !matches!(
-                    tool_name.as_str(),
-                    "read" | "glob" | "grep" | "repo_map" | "history_ref" | "tool_search"
-                ) =>
-            {
+            ChatMessage::Tool { tool_name, .. } if !super::tool::is_harmless(tool_name) => {
                 break;
             }
             ChatMessage::Assistant { tool_calls, .. } if expected.is_some() => {

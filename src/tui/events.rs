@@ -1,5 +1,6 @@
 use crate::agent::runner::AgentEvent;
 use crate::agent::session::RunStatus;
+use crate::agent::tool::Tool;
 use crate::tui::app::{AgentUiState, AppState, UiBlock};
 use std::time::Instant;
 
@@ -130,11 +131,11 @@ impl AppState {
                     entry.fails = entry.fails.saturating_add(1);
                 }
                 entry.last_used = Some(Instant::now());
-                if name == "tool_search" && !is_error {
-                    for cat in crate::agent::tool_face::TOOL_CATALOG {
-                        let needle = format!("`{}`", cat.name);
+                if name == Tool::ToolSearch.name() && !is_error {
+                    for tool in Tool::ALL {
+                        let needle = format!("`{}`", tool.name());
                         if output.contains(&needle) {
-                            self.mounted_tools.insert(cat.name.to_owned());
+                            self.mounted_tools.insert(tool.name().to_owned());
                         }
                     }
                 }

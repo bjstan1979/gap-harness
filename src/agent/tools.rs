@@ -11,6 +11,7 @@ use crate::agent::session::SessionStore;
 use crate::agent::shell;
 use crate::agent::skill_tools::exec_skill;
 use crate::agent::subagent::ParentSubagentCtx;
+use crate::agent::tool::{OnCancel, Tool};
 use crate::agent::undo::{FileUndoStack, UndoOutcome};
 use crate::agent::web_tools::{exec_web_fetch, exec_web_search};
 use crate::gap::gate::GapGate;
@@ -174,272 +175,222 @@ pub struct ExclusiveToolContext<'a> {
     pub mcp_servers: &'a ClientServers,
 }
 
-/// Only pure read-only tools (no `FileViewTracker` / `ContextBroker` mutation)
-/// may run speculatively before the model stream finishes and commits.
-pub(super) fn supports_early_readonly(name: &str) -> bool {
-    matches!(name, "glob" | "grep" | "repo_map")
+fn tool_result(result: anyhow::Result<String>) -> ToolOutput {
+    let is_error = result.is_err();
+    ToolOutput {
+        process: None,
+        content: result.unwrap_or_else(|e| format!("Error: {e:#}")),
+        images: Vec::new(),
+        is_error,
+    }
 }
 
-pub(super) async fn execute_readonly_tool(
-    name: &str,
+/// Keeps file system work off the threads that serve the interface.
+async fn blocking<T: Send + 'static>(
+    tool: Tool,
+    work: impl FnOnce(&Value, &Path) -> anyhow::Result<T> + Send + 'static,
     args: &Value,
     cwd: &Path,
-    views: &Arc<Mutex<FileViewTracker>>,
-    context_broker: Option<&ContextBroker>,
-) -> ToolOutput {
-    let mut images: Vec<ImageAttachment> = Vec::new();
-    let res: anyhow::Result<String> = match name {
-        "read" => {
-            let args = args.clone();
-            let cwd = cwd.to_path_buf();
-            let views = Arc::clone(views);
-            let context_broker = context_broker.cloned();
-            match tokio::task::spawn_blocking(move || {
-                let mut imgs = Vec::new();
-                let res = exec_read(&args, &cwd, &views, context_broker.as_ref(), &mut imgs);
-                (res, imgs)
-            })
-            .await
-            {
-                Ok((r, imgs)) => {
-                    images = imgs;
-                    r
-                }
-                Err(e) => Err(anyhow::anyhow!("read task panicked: {e}")),
-            }
-        }
-        "glob" => {
-            let args = args.clone();
-            let cwd = cwd.to_path_buf();
-            match tokio::task::spawn_blocking(move || exec_glob(&args, &cwd)).await {
-                Ok(r) => r,
-                Err(e) => Err(anyhow::anyhow!("glob task panicked: {e}")),
-            }
-        }
-        "grep" => {
-            let args = args.clone();
-            let cwd = cwd.to_path_buf();
-            match tokio::task::spawn_blocking(move || exec_grep(&args, &cwd)).await {
-                Ok(r) => r,
-                Err(e) => Err(anyhow::anyhow!("grep task panicked: {e}")),
-            }
-        }
-        "repo_map" => {
-            let args = args.clone();
-            let cwd = cwd.to_path_buf();
-            match tokio::task::spawn_blocking(move || exec_repo_map(&args, &cwd)).await {
-                Ok(r) => r,
-                Err(e) => Err(anyhow::anyhow!("repo_map task panicked: {e}")),
-            }
-        }
-        "web_fetch" => exec_web_fetch(args).await,
-        "web_search" => exec_web_search(args).await,
+) -> anyhow::Result<T> {
+    let (args, cwd) = (args.clone(), cwd.to_path_buf());
+    tokio::task::spawn_blocking(move || work(&args, &cwd))
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("{} task panicked: {e}", tool.name())))
+}
+
+/// Starts a call before the model's response is complete. It gets nothing it
+/// could leave a trace in, because the response may yet be discarded.
+pub(super) async fn run_speculative(tool: Tool, args: &Value, cwd: &Path) -> ToolOutput {
+    tool_result(match tool {
+        Tool::Glob => blocking(tool, exec_glob, args, cwd).await,
+        Tool::Grep => blocking(tool, exec_grep, args, cwd).await,
+        Tool::RepoMap => blocking(tool, exec_repo_map, args, cwd).await,
         _ => Err(anyhow::anyhow!(
-            "Tool '{name}' is not eligible for early readonly dispatch"
+            "Tool '{}' cannot run speculatively",
+            tool.name()
         )),
-    };
-    match res {
-        Ok(content) => ToolOutput {
-            process: None,
-            content,
-            images,
-            is_error: false,
-        },
-        Err(e) => ToolOutput {
-            process: None,
-            content: format!("Error: {e:#}"),
-            images: Vec::new(),
-            is_error: true,
-        },
-    }
+    })
 }
 
 /// Execute a tool that does not mutate `SessionStore` or `GapGate` directly.
 /// Safe to run concurrently across a wave with `futures::future::join_all`.
+///
+/// Every call passes through here, so the table alone decides what an
+/// interrupt does to it.
 pub async fn execute_concurrent_tool(
     call_id: &str,
     name: &str,
     args: &Value,
     env: &SharedToolEnv<'_>,
+    cancel_rx: watch::Receiver<bool>,
+) -> ToolOutput {
+    let aborted = || tool_result(Err(anyhow::anyhow!("Command aborted")));
+    if *cancel_rx.borrow() {
+        return aborted();
+    }
+    let Some(tool) = Tool::parse(name) else {
+        return tool_result(Err(anyhow::anyhow!("Unknown tool: {name}")));
+    };
+    let mut interrupted = cancel_rx.clone();
+    let work = run_tool(tool, call_id, args, env, cancel_rx);
+    match tool.traits().on_cancel {
+        OnCancel::StopWaiting => tokio::select! {
+            biased;
+            _ = shell::cancelled(&mut interrupted) => aborted(),
+            out = work => out,
+        },
+        // These see the signal themselves, or are over before it matters.
+        OnCancel::CleanUp | OnCancel::Finish => work.await,
+    }
+}
+
+async fn run_tool(
+    tool: Tool,
+    call_id: &str,
+    args: &Value,
+    env: &SharedToolEnv<'_>,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> ToolOutput {
-    if *cancel_rx.borrow() {
-        return ToolOutput {
-            process: None,
-            content: "Error: Command aborted".into(),
-            images: Vec::new(),
-            is_error: true,
-        };
-    }
-    if matches!(name, "read" | "web_fetch" | "web_search") || supports_early_readonly(name) {
-        // Nothing here has side effects, so an abort may simply stop waiting.
-        return tokio::select! {
-            biased;
-            _ = super::shell::cancelled(&mut cancel_rx) => ToolOutput {
-                process: None,
-                content: "Error: Command aborted".into(),
-                images: Vec::new(),
-                is_error: true,
-            },
-            out = execute_readonly_tool(name, args, env.cwd, env.views, env.context_broker) => out,
-        };
-    }
-    if name == "mcp_call" {
-        return match exec_mcp_call(
-            args,
-            env.cwd,
-            &env.session.path,
-            env.mcp_servers,
-            &mut cancel_rx,
-        )
-        .await
-        {
-            Ok(out) => out,
-            Err(e) => ToolOutput {
-                process: None,
-                content: format!("Error: {e:#}"),
-                images: Vec::new(),
-                is_error: true,
-            },
-        };
-    }
-    if name == "subagent" {
-        let result = match env.subagent_ctx.as_ref() {
+    let result = match tool {
+        Tool::Glob | Tool::Grep | Tool::RepoMap => {
+            return run_speculative(tool, args, env.cwd).await;
+        }
+        Tool::Read => {
+            let views = Arc::clone(env.views);
+            let broker = env.context_broker.cloned();
+            let read = move |args: &Value, cwd: &Path| {
+                let mut images = Vec::new();
+                let content = exec_read(args, cwd, &views, broker.as_ref(), &mut images)?;
+                Ok((content, images))
+            };
+            match blocking(tool, read, args, env.cwd).await {
+                Ok((content, images)) => {
+                    return ToolOutput {
+                        images,
+                        ..tool_result(Ok(content))
+                    };
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Tool::Edit => return run_edit(call_id, args, env).await,
+        Tool::Bash => match exec_bash(call_id, args, env, &mut cancel_rx).await {
+            Ok(out) => {
+                return ToolOutput {
+                    is_error: out.process.exit_code.is_none(),
+                    process: Some(out.process),
+                    ..tool_result(Ok(out.text))
+                };
+            }
+            Err(e) => Err(e),
+        },
+        Tool::BgTask => {
+            let result = run_bg_task(args, env, &mut cancel_rx).await;
+            let process = result.as_ref().ok().and_then(|content| {
+                let status: Value = serde_json::from_str(content).ok()?;
+                serde_json::from_value(status.get("process")?.clone()).ok()
+            });
+            return ToolOutput {
+                process,
+                ..tool_result(result)
+            };
+        }
+        Tool::HistoryRef => exec_history_ref(args, env.session),
+        Tool::WebFetch => exec_web_fetch(args).await,
+        Tool::WebSearch => exec_web_search(args).await,
+        Tool::Skill => blocking(tool, exec_skill, args, env.cwd).await,
+        Tool::McpSearch => exec_mcp_search(args, env.cwd, env.mcp_servers).await,
+        Tool::McpCall => {
+            let session = &env.session.path;
+            return exec_mcp_call(args, env.cwd, session, env.mcp_servers, &mut cancel_rx)
+                .await
+                .unwrap_or_else(|e| tool_result(Err(e)));
+        }
+        Tool::ScriptCall => {
+            exec_script_call(args, env.cwd, &env.session.path, &mut cancel_rx).await
+        }
+        Tool::Subagent => match env.subagent_ctx.as_ref() {
             Some(parent) => {
-                super::subagent::execute(call_id, args, env.cwd, parent, cancel_rx, env.events)
-                    .await
+                return super::subagent::execute(
+                    call_id, args, env.cwd, parent, cancel_rx, env.events,
+                )
+                .await
+                .unwrap_or_else(|e| tool_result(Err(e)));
             }
             None => Err(anyhow::anyhow!(
                 "subagent tool is unavailable without an active provider context"
             )),
-        };
-        return result.unwrap_or_else(|e| ToolOutput {
-            process: None,
-            content: format!("Error: {e:#}"),
-            images: Vec::new(),
-            is_error: true,
-        });
-    }
-    let mut process = None;
-    let res: anyhow::Result<String> = match name {
-        "skill" => {
-            let args = args.clone();
-            let cwd = env.cwd.to_path_buf();
-            match tokio::task::spawn_blocking(move || exec_skill(&args, &cwd)).await {
-                Ok(r) => r,
-                Err(e) => Err(anyhow::anyhow!("skill task panicked: {e}")),
-            }
-        }
-        "mcp_search" => tokio::select! {
-            biased;
-            _ = super::shell::cancelled(&mut cancel_rx) => {
-                Err(anyhow::anyhow!("Command aborted"))
-            }
-            found = exec_mcp_search(args, env.cwd, env.mcp_servers) => found,
         },
-        "script_call" => exec_script_call(args, env.cwd, &env.session.path, &mut cancel_rx).await,
-        "edit" => {
-            let original = args;
-            let args = args.clone();
-            let cwd = env.cwd.to_path_buf();
-            let views = Arc::clone(env.views);
-            let undo = Arc::clone(env.undo);
-            match tokio::task::spawn_blocking(move || exec_edit(&args, &cwd, &views, &undo)).await {
-                Ok(Ok(diff))
-                    if original["dryRun"]
-                        .as_bool()
-                        .or_else(|| original["dry_run"].as_bool())
-                        == Some(true) =>
-                {
-                    Ok(super::edit_retry::preview(call_id, &diff))
-                }
-                Ok(Err(e)) if e.is::<EditPreflight>() => {
-                    let problem = e.downcast::<EditPreflight>().unwrap();
-                    let mut content = super::edit_retry::hint(
-                        call_id,
-                        original,
-                        problem.file,
-                        &problem.to_string(),
-                    );
-                    // Publish only after the entire batch has been checked.
-                    // A later hard error or a truncated report must never
-                    // authorize edits to lines the model didn't receive.
-                    if !problem.pending.is_empty() {
-                        if content.len() <= super::shell::EDIT_PREVIEW_BYTES {
-                            for (path, gap) in problem.pending {
-                                gap.publish(&path, env.views);
-                            }
-                        } else {
-                            content.insert_str(
-                                content.find(']').map_or(0, |n| n + 1),
-                                " Report too long. Read missing ranges explicitly before retrying.",
-                            );
-                        }
-                    }
-                    return ToolOutput {
-                        process: None,
-                        content,
-                        images: Vec::new(),
-                        is_error: true,
-                    };
-                }
-                Ok(r) => r,
-                Err(e) => Err(anyhow::anyhow!("edit task panicked: {e}")),
-            }
-        }
-        "bash" => exec_bash(call_id, args, env, &mut cancel_rx)
-            .await
-            .map(|out| {
-                process = Some(out.process);
-                out.text
-            }),
-        "bg_task" => {
-            if args["action"] == "start" {
-                match super::jobs::start(args, env.cwd, env.session) {
-                    Ok(path) => {
-                        super::jobs::await_start(
-                            &path,
-                            args["yield_ms"].as_u64().unwrap_or(0),
-                            &mut cancel_rx,
-                        )
-                        .await
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                super::jobs::inspect(&super::jobs::root(env.session), args, &mut cancel_rx).await
-            }
-        }
-        "history_ref" => exec_history_ref(args, env.session),
-        "undo" => {
+        Tool::Undo => {
             // Only read-only list runs in concurrent path; mutating undo runs exclusively.
             let stack = env.undo.lock().unwrap_or_else(|e| e.into_inner());
             Ok(stack.format_list(env.cwd))
         }
-        _ => Err(anyhow::anyhow!("Unknown tool: {name}")),
+        // They change the runtime or the session, which are only shared here.
+        Tool::ToolSearch | Tool::ToolRegister | Tool::UpdatePlan | Tool::Schedule => Err(
+            anyhow::anyhow!("{} needs exclusive access to the session", tool.name()),
+        ),
     };
+    tool_result(result)
+}
 
-    if name == "bg_task"
-        && let Ok(content) = &res
-    {
-        process = serde_json::from_str::<Value>(content)
-            .ok()
-            .and_then(|v| serde_json::from_value(v.get("process")?.clone()).ok());
+async fn run_bg_task(
+    args: &Value,
+    env: &SharedToolEnv<'_>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> anyhow::Result<String> {
+    if args["action"] != "start" {
+        return super::jobs::inspect(&super::jobs::root(env.session), args, cancel_rx).await;
     }
-    match res {
-        Ok(content) => ToolOutput {
-            is_error: name == "bash" && process.as_ref().is_some_and(|s| s.exit_code.is_none()),
-            process,
-            content,
-            images: Vec::new(),
-        },
-        Err(e) => ToolOutput {
-            process: None,
-            content: format!("Error: {e:#}"),
-            images: Vec::new(),
-            is_error: true,
-        },
-    }
+    let path = super::jobs::start(args, env.cwd, env.session)?;
+    super::jobs::await_start(&path, args["yield_ms"].as_u64().unwrap_or(0), cancel_rx).await
+}
+
+async fn run_edit(call_id: &str, original: &Value, env: &SharedToolEnv<'_>) -> ToolOutput {
+    let args = original.clone();
+    let cwd = env.cwd.to_path_buf();
+    let views = Arc::clone(env.views);
+    let undo = Arc::clone(env.undo);
+    let result =
+        match tokio::task::spawn_blocking(move || exec_edit(&args, &cwd, &views, &undo)).await {
+            Ok(Ok(diff))
+                if original["dryRun"]
+                    .as_bool()
+                    .or_else(|| original["dry_run"].as_bool())
+                    == Some(true) =>
+            {
+                Ok(super::edit_retry::preview(call_id, &diff))
+            }
+            Ok(Err(e)) if e.is::<EditPreflight>() => {
+                let problem = e.downcast::<EditPreflight>().unwrap();
+                let mut content =
+                    super::edit_retry::hint(call_id, original, problem.file, &problem.to_string());
+                // Publish only after the entire batch has been checked.
+                // A later hard error or a truncated report must never
+                // authorize edits to lines the model didn't receive.
+                if !problem.pending.is_empty() {
+                    if content.len() <= super::shell::EDIT_PREVIEW_BYTES {
+                        for (path, gap) in problem.pending {
+                            gap.publish(&path, env.views);
+                        }
+                    } else {
+                        content.insert_str(
+                            content.find(']').map_or(0, |n| n + 1),
+                            " Report too long. Read missing ranges explicitly before retrying.",
+                        );
+                    }
+                }
+                return ToolOutput {
+                    process: None,
+                    content,
+                    images: Vec::new(),
+                    is_error: true,
+                };
+            }
+            Ok(r) => r,
+            Err(e) => Err(anyhow::anyhow!("edit task panicked: {e}")),
+        };
+    tool_result(result)
 }
 
 /// Execute a barrier tool that mutates `SessionStore`, `GapGate`, or undo state.
@@ -461,10 +412,10 @@ pub async fn execute_exclusive_tool(
         );
     }
     let mut undone_paths = Vec::new();
-    let res = match name {
-        "schedule" => super::schedule::execute(args, ctx.session),
-        "update_plan" => super::plan::execute(ctx.call_id, args, ctx.session),
-        "undo" => {
+    let res = match Tool::parse(name) {
+        Some(Tool::Schedule) => super::schedule::execute(args, ctx.session),
+        Some(Tool::UpdatePlan) => super::plan::execute(ctx.call_id, args, ctx.session),
+        Some(Tool::Undo) => {
             let args = args.clone();
             let cwd = ctx.cwd.to_path_buf();
             let views = Arc::clone(ctx.views);
@@ -500,21 +451,7 @@ pub async fn execute_exclusive_tool(
         }
     };
 
-    let output = match res {
-        Ok(content) => ToolOutput {
-            process: None,
-            content,
-            images: Vec::new(),
-            is_error: false,
-        },
-        Err(e) => ToolOutput {
-            process: None,
-            content: format!("Error: {e:#}"),
-            images: Vec::new(),
-            is_error: true,
-        },
-    };
-    (output, undone_paths)
+    (tool_result(res), undone_paths)
 }
 
 /// Apply post-execution evidence tracking and boundary event logging

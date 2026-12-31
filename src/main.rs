@@ -380,25 +380,19 @@ async fn run(mut cli: Cli) -> Result<()> {
         let client = ProviderClient::new(provider_kind, auth_store)?;
         let (mut runtime, _) = AgentRuntime::start(
             cwd.clone(),
-            model.clone(),
+            model_default::ModelSettings::load(
+                provider_kind,
+                &model,
+                saved.as_ref(),
+                cli.effort.as_deref(),
+            ),
             goal,
             cli.continue_session,
             cli.session_id.as_deref(),
             startup_session,
         )?;
-        runtime.context_window =
-            model_default::ModelDefault::context_window_for(saved.as_ref(), provider_kind, &model);
-        runtime.reasoning_effort = model_default::ModelThinkingLevels::initial(
-            provider_kind,
-            &model,
-            cli.effort.as_deref(),
-        );
         runtime.max_requests_override = cli.max_requests;
         runtime.no_tools = cli.no_tools;
-        let saved_subagents = model_default::SubagentModelDefaults::load_for(provider_kind);
-        runtime.subagent_model = saved_subagents.subagent;
-        runtime.worker_model = saved_subagents.worker;
-        runtime.fast_model = saved_subagents.fast;
         let start = match cli.prompt {
             _ if cli.recover => headless::Start::Recover,
             Some(prompt) => headless::Start::Prompt(prompt),

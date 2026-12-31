@@ -29,7 +29,7 @@ use crate::agent::jobs;
 use crate::agent::runner::{AgentEvent, AgentRuntime};
 use crate::agent::session::{RunStatus, SessionListCache, SessionStore};
 use crate::gap::prompt::GapState;
-use crate::model_default::ModelDefault;
+use crate::model_default::{ModelDefault, ModelSettings};
 use crate::provider::ProviderClient;
 use crate::provider::auth_store::AuthStore;
 use crate::provider::types::{ModelInfo, ProviderKind};
@@ -174,9 +174,15 @@ pub async fn run_tui(
     let frame_writer = FrameWriter::new(io::stdout());
     let mut screen = Terminal::new(EmojiSafe::new(frame_writer.clone()))?;
 
-    let (mut rt_instance, resumed) = AgentRuntime::start(
+    let models = ModelSettings::load(
+        initial_provider,
+        &initial_model,
+        saved.as_ref(),
+        initial_effort.as_deref(),
+    );
+    let (rt_instance, resumed) = AgentRuntime::start(
         cwd,
-        initial_model.clone(),
+        models.clone(),
         initial_goal,
         continue_session,
         session_id.as_deref(),
@@ -196,22 +202,8 @@ pub async fn run_tui(
     app.active_account = crate::provider::auth_store::provider_auth_key(app.provider)
         .and_then(|k| auth_store.active_account(k))
         .map(|a| a.name);
-    app.context_window = ModelDefault::context_window_for(saved.as_ref(), app.provider, &app.model);
-    app.effort = crate::model_default::ModelThinkingLevels::initial(
-        app.provider,
-        &app.model,
-        initial_effort.as_deref(),
-    );
-    let saved_subagents = crate::model_default::SubagentModelDefaults::load_for(app.provider);
-    app.subagent_model = saved_subagents.subagent.clone();
-    app.worker_model = saved_subagents.worker.clone();
-    app.fast_model = saved_subagents.fast.clone();
-    app.saved_subagent_models = saved_subagents;
-    rt_instance.context_window = app.context_window;
-    rt_instance.reasoning_effort = app.effort.clone();
-    rt_instance.subagent_model = app.subagent_model.clone();
-    rt_instance.worker_model = app.worker_model.clone();
-    rt_instance.fast_model = app.fast_model.clone();
+    app.saved_subagent_models = models.subagents.clone();
+    app.show_settings(models);
     app.saved_model = saved;
     app.session_id = session_id_full;
     app.attach(&rt_instance);
@@ -1029,21 +1021,7 @@ impl Frontend {
                     }
                 }
                 let id = model.id.clone();
-                match target {
-                    ModelPickerTarget::Subagent => {
-                        self.app.subagent_model = Some(id.clone());
-                        self.configure(move |rt| rt.subagent_model = Some(id)).await;
-                    }
-                    ModelPickerTarget::Worker => {
-                        self.app.worker_model = Some(id.clone());
-                        self.configure(move |rt| rt.worker_model = Some(id)).await;
-                    }
-                    ModelPickerTarget::Fast => {
-                        self.app.fast_model = Some(id.clone());
-                        self.configure(move |rt| rt.fast_model = Some(id)).await;
-                    }
-                    _ => unreachable!(),
-                }
+                self.set_role_model(role, Some(id)).await;
                 let verb = if persist {
                     "default saved"
                 } else {
@@ -1068,21 +1046,7 @@ impl Frontend {
         {
             self.app.saved_subagent_models = saved;
         }
-        match target {
-            ModelPickerTarget::Subagent => {
-                self.app.subagent_model = None;
-                self.configure(|rt| rt.subagent_model = None).await;
-            }
-            ModelPickerTarget::Worker => {
-                self.app.worker_model = None;
-                self.configure(|rt| rt.worker_model = None).await;
-            }
-            ModelPickerTarget::Fast => {
-                self.app.fast_model = None;
-                self.configure(|rt| rt.fast_model = None).await;
-            }
-            _ => {}
-        }
+        self.set_role_model(role, None).await;
         self.app
             .push_system(format!("Cleared {} model (now inheriting).", role.label()));
     }

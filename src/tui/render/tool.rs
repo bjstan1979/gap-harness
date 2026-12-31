@@ -1,6 +1,7 @@
 //! How a tool call looks: what it does in one line, then as much of the result
 //! as helps to follow along. Everything is available in the expanded view.
 use super::*;
+use crate::agent::tool::Tool;
 use crate::tui::text::{clean, duration, one_line};
 use serde_json::Value;
 
@@ -36,7 +37,7 @@ pub(super) fn draw(
         (true, false, true) => ("▲", t.warning),
         (true, false, false) => ("✓", t.success),
     };
-    let read_only = is_read_only_tool(view.name);
+    let read_only = crate::agent::tool::is_harmless(view.name);
     let name_color = if view.is_error {
         err_color
     } else if non_zero_exit {
@@ -178,13 +179,6 @@ fn shell_exit_code(view: &ToolView) -> Option<i32> {
     (code != 0).then_some(code)
 }
 
-fn is_read_only_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "read" | "glob" | "grep" | "history_ref" | "update_plan"
-    )
-}
-
 fn row(text: &str, style: Style) -> Line<'static> {
     Line::from(vec![
         Span::raw("    "),
@@ -212,20 +206,13 @@ fn muted_error_color(t: &ThemePalette) -> ratatui::style::Color {
 }
 
 fn tool_icon(name: &str) -> &'static str {
-    match name {
-        "read" => "◈",
-        "glob" => "⌕",
-        "grep" => "⌕",
-        "edit" => "✎",
-        "write" => "＋",
-        "undo" => "↶",
-        "bash" => "❯",
-        "subagent" => "⑂",
-        "shell" => "!",
-        "schedule" => "◷",
-        "history_ref" => "↺",
-        "update_plan" => "≡",
-        _ => "⚙",
+    match Tool::parse(name) {
+        Some(tool) => tool.traits().icon,
+        None => match name {
+            "shell" => "!",  // `!command` typed by the user.
+            "write" => "＋", // Of earlier versions, still found in old sessions.
+            _ => "⚙",
+        },
     }
 }
 

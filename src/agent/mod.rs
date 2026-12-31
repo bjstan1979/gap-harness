@@ -23,6 +23,7 @@ pub mod skill_tools;
 pub mod storage;
 pub mod subagent;
 pub mod telemetry;
+pub mod tool;
 pub mod tool_face;
 pub mod tools;
 pub mod undo;

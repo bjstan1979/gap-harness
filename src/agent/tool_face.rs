@@ -6,129 +6,10 @@
 //!   and mount their full JSON schema onto the wire when requested via `tool_search`
 //!   (or automatically if invoked directly for backward compatibility).
 
+use super::tool::{Tool, ToolTier};
 use crate::provider::types::ToolSpec;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolTier {
-    Resident,
-    Deferred,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ToolCatalogEntry {
-    pub name: &'static str,
-    pub tier: ToolTier,
-    pub capability: &'static str,
-}
-
-/// Canonical root tool catalog. Ordering here is deterministic so the system prompt
-/// roster stays byte-identical across turns and preserves upstream prompt KV-cache.
-pub const TOOL_CATALOG: &[ToolCatalogEntry] = &[
-    // Resident tools (always on the wire for Root)
-    ToolCatalogEntry {
-        name: "read",
-        tier: ToolTier::Resident,
-        capability: "read a text file (with line numbers or outline), image or directory summary",
-    },
-    ToolCatalogEntry {
-        name: "glob",
-        tier: ToolTier::Resident,
-        capability: "find workspace files by glob pattern",
-    },
-    ToolCatalogEntry {
-        name: "grep",
-        tier: ToolTier::Resident,
-        capability: "search text or declaration names by regex or literal text",
-    },
-    ToolCatalogEntry {
-        name: "repo_map",
-        tier: ToolTier::Resident,
-        capability: "inspect directory skeleton or per-file symbol map",
-    },
-    ToolCatalogEntry {
-        name: "edit",
-        tier: ToolTier::Resident,
-        capability: "create and patch files, optionally run verification",
-    },
-    ToolCatalogEntry {
-        name: "bash",
-        tier: ToolTier::Resident,
-        capability: "run shell commands (foreground or background=true)",
-    },
-    ToolCatalogEntry {
-        name: "bg_task",
-        tier: ToolTier::Resident,
-        capability: "manage background shell jobs (start, list, status, wait, extend, cancel)",
-    },
-    ToolCatalogEntry {
-        name: "tool_search",
-        tier: ToolTier::Resident,
-        capability: "load schemas for deferred tools on demand",
-    },
-    ToolCatalogEntry {
-        name: "history_ref",
-        tier: ToolTier::Resident,
-        capability: "recover historical text or archived shell and edit output",
-    },
-    // Deferred tools (named-only at init; mounted via tool_search)
-    ToolCatalogEntry {
-        name: "web_fetch",
-        tier: ToolTier::Deferred,
-        capability: "fetch an http/https web page as clean plain text (auto-loads web_search too)",
-    },
-    ToolCatalogEntry {
-        name: "web_search",
-        tier: ToolTier::Deferred,
-        capability: "search the web concurrently for up-to-date facts and URLs (auto-loads web_fetch too)",
-    },
-    ToolCatalogEntry {
-        name: "skill",
-        tier: ToolTier::Deferred,
-        capability: "list, search, or load local SKILL.md instructions on demand",
-    },
-    ToolCatalogEntry {
-        name: "mcp_search",
-        tier: ToolTier::Deferred,
-        capability: "search configured persistent MCP servers and inspect schemas (auto-loads mcp_call too)",
-    },
-    ToolCatalogEntry {
-        name: "mcp_call",
-        tier: ToolTier::Deferred,
-        capability: "invoke 1..8 tool calls on persistent in-process MCP servers (auto-loads mcp_search too)",
-    },
-    ToolCatalogEntry {
-        name: "tool_register",
-        tier: ToolTier::Deferred,
-        capability: "register, list, or remove direct-exec script tools (auto-loads script_call too)",
-    },
-    ToolCatalogEntry {
-        name: "script_call",
-        tier: ToolTier::Deferred,
-        capability: "run a registered script tool directly via argv without bash (auto-loads tool_register too)",
-    },
-    ToolCatalogEntry {
-        name: "subagent",
-        tier: ToolTier::Resident,
-        capability: "run 1..12 concurrent subagents (default read-only explore; mode=worker for edits)",
-    },
-    ToolCatalogEntry {
-        name: "update_plan",
-        tier: ToolTier::Deferred,
-        capability: "track working plan steps and progress",
-    },
-    ToolCatalogEntry {
-        name: "undo",
-        tier: ToolTier::Deferred,
-        capability: "revert recent file changes",
-    },
-    ToolCatalogEntry {
-        name: "schedule",
-        tier: ToolTier::Deferred,
-        capability: "set, list, or cancel delayed or repeating session alarms",
-    },
-];
 
 pub fn disabled(name: &str) -> bool {
     name == "subagent" && std::env::var("GAP_DISABLE_SUBAGENTS").as_deref() == Ok("1")
@@ -137,31 +18,6 @@ pub fn disabled(name: &str) -> bool {
 pub fn all_tools_resident_env() -> bool {
     std::env::var("GAP_ALL_TOOLS_RESIDENT")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
-/// Companion tool pairs that are always used together: loading either tool via
-/// `tool_search` (or direct invocation) automatically mounts its partner too so
-/// the model never wastes a second `tool_search` turn.
-const COMPANION_PAIRS: &[(&str, &str)] = &[
-    ("web_search", "web_fetch"),
-    ("mcp_search", "mcp_call"),
-    ("tool_register", "script_call"),
-];
-
-pub fn companion_tools(name: &str) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    for &(a, b) in COMPANION_PAIRS {
-        if name == a {
-            out.push(b);
-        } else if name == b {
-            out.push(a);
-        }
-    }
-    out
-}
-
-pub fn catalog_entry(name: &str) -> Option<&'static ToolCatalogEntry> {
-    TOOL_CATALOG.iter().find(|e| e.name == name)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -174,27 +30,22 @@ impl ToolFaceState {
         if all_tools_resident_env() {
             return true;
         }
-        match catalog_entry(name) {
-            Some(entry) => entry.tier == ToolTier::Resident || self.mounted.contains(name),
-            None => true,
-        }
+        Tool::parse(name).is_none_or(|tool| {
+            tool.traits().tier == ToolTier::Resident || self.mounted.contains(name)
+        })
     }
 
     /// Mount a known deferred tool (and any companion pair partner)
     /// onto the wire for subsequent turns. Returns true if at least one tool
     /// was newly mounted.
     pub fn mount(&mut self, name: &str) -> bool {
+        let Some(tool) = Tool::parse(name) else {
+            return false;
+        };
         let mut changed = false;
-        if let Some(entry) = catalog_entry(name)
-            && entry.tier != ToolTier::Resident
-        {
-            changed |= self.mounted.insert(entry.name.to_owned());
-            for partner in companion_tools(entry.name) {
-                if let Some(p_entry) = catalog_entry(partner)
-                    && p_entry.tier != ToolTier::Resident
-                {
-                    changed |= self.mounted.insert(p_entry.name.to_owned());
-                }
+        for tool in std::iter::once(tool).chain(tool.traits().companion) {
+            if tool.traits().tier != ToolTier::Resident {
+                changed |= self.mounted.insert(tool.name().to_owned());
             }
         }
         changed
@@ -240,8 +91,9 @@ impl ToolFaceState {
         let mut out = String::from(
             "\nAdditional tools are available with schemas loaded on demand via `tool_search` (their full schemas arrive on the next turn):\n",
         );
-        for entry in TOOL_CATALOG
+        for entry in Tool::ALL
             .iter()
+            .map(|tool| tool.traits())
             .filter(|e| e.tier == ToolTier::Deferred && !disabled(e.name))
         {
             out.push_str(&format!("- `{}`: {}\n", entry.name, entry.capability));
@@ -283,9 +135,7 @@ impl ToolFaceState {
             let name_lower = spec.name.to_ascii_lowercase();
             let exact_name = requested_names.iter().any(|n| n == &name_lower);
             let query_hit = if !query_terms.is_empty() {
-                let cap = catalog_entry(&spec.name)
-                    .map(|e| e.capability)
-                    .unwrap_or("");
+                let cap = Tool::parse(&spec.name).map_or("", |tool| tool.traits().capability);
                 let haystack = format!(
                     "{} {} {}",
                     name_lower,
@@ -300,15 +150,17 @@ impl ToolFaceState {
             if exact_name
                 || query_hit
                 || (list_all
-                    && catalog_entry(&spec.name).is_some_and(|e| e.tier != ToolTier::Resident))
+                    && Tool::parse(&spec.name)
+                        .is_some_and(|tool| tool.traits().tier != ToolTier::Resident))
             {
                 matched.push(spec);
             }
         }
 
         if matched.is_empty() {
-            let available: Vec<&str> = TOOL_CATALOG
+            let available: Vec<&str> = Tool::ALL
                 .iter()
+                .map(|tool| tool.traits())
                 .filter(|e| e.tier != ToolTier::Resident)
                 .map(|e| e.name)
                 .collect();
@@ -326,7 +178,8 @@ impl ToolFaceState {
             if seen_names.insert(spec.name.as_str()) {
                 expanded.push(spec);
             }
-            for partner in companion_tools(&spec.name) {
+            let partner = Tool::parse(&spec.name).and_then(|tool| tool.traits().companion);
+            if let Some(partner) = partner.map(Tool::name) {
                 if seen_names.insert(partner)
                     && let Some(p_spec) = all_specs.iter().find(|s| s.name == partner)
                 {
@@ -535,7 +388,7 @@ pub fn render_tools_panel(
         "face-default"
     };
 
-    let mut entries: Vec<&ToolCatalogEntry> = TOOL_CATALOG.iter().collect();
+    let mut entries: Vec<_> = Tool::ALL.iter().map(|tool| tool.traits()).collect();
     entries.sort_by_key(|e| e.name);
 
     let mut rows: Vec<[String; 7]> = Vec::with_capacity(entries.len());
@@ -716,12 +569,12 @@ mod tests {
         let specs = builtin_tool_specs();
         for spec in specs {
             assert!(
-                catalog_entry(&spec.name).is_some(),
+                Tool::parse(&spec.name).is_some(),
                 "builtin tool '{}' missing from TOOL_CATALOG",
                 spec.name
             );
         }
-        assert_eq!(specs.len(), TOOL_CATALOG.len());
+        assert_eq!(specs.len(), Tool::ALL.len());
     }
 
     #[test]

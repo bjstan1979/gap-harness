@@ -402,17 +402,17 @@ fn draw_model_picker(
             (
                 ModelPickerTarget::Subagent,
                 "All",
-                app.subagent_model.as_deref(),
+                app.subagent_models.subagent.as_deref(),
             ),
             (
                 ModelPickerTarget::Worker,
                 "Worker",
-                app.worker_model.as_deref(),
+                app.subagent_models.worker.as_deref(),
             ),
             (
                 ModelPickerTarget::Fast,
                 "Explore",
-                app.fast_model.as_deref(),
+                app.subagent_models.fast.as_deref(),
             ),
         ];
         let mut spans = vec![Span::styled(" ", Style::default().bg(t.overlay_bg))];
@@ -487,9 +487,9 @@ fn draw_model_picker(
     let active_id = match target {
         ModelPickerTarget::Main => Some(app.model.as_str()),
         ModelPickerTarget::Compaction => app.compaction_model.as_deref(),
-        ModelPickerTarget::Subagent => app.subagent_model.as_deref(),
-        ModelPickerTarget::Worker => app.worker_model.as_deref(),
-        ModelPickerTarget::Fast => app.fast_model.as_deref(),
+        ModelPickerTarget::Subagent => app.subagent_models.subagent.as_deref(),
+        ModelPickerTarget::Worker => app.subagent_models.worker.as_deref(),
+        ModelPickerTarget::Fast => app.subagent_models.fast.as_deref(),
     };
 
     enum ModelRow<'a> {

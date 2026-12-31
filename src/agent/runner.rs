@@ -24,12 +24,14 @@ use crate::agent::schedule::{self, Alarm, UserCancels, Wake};
 use crate::agent::session::{RunStatus, SessionPayload, SessionStore};
 use crate::agent::shell::{cancelled, truncate_middle};
 use crate::agent::telemetry::TelemetryHub;
+use crate::agent::tool::{Tool, is_harmless};
 use crate::agent::tools::{ToolOutput, builtin_tool_specs};
 use crate::agent::undo::FileUndoStack;
 use crate::gap::gate::GapGate;
 use crate::gap::prompt::{
     GapState, build_system_prompt, load_user_preferences, refresh_environment,
 };
+use crate::model_default::{ModelSettings, ProviderSubagentModels};
 use crate::provider::ProviderClient;
 use crate::provider::cache_trace::{Kind as TraceKind, Probe, Tracker};
 use crate::provider::types::{
@@ -251,9 +253,7 @@ pub struct AgentRuntime {
     pub model: String,
     pub context_window: usize,
     pub compaction_model: Option<String>,
-    pub subagent_model: Option<String>,
-    pub worker_model: Option<String>,
-    pub fast_model: Option<String>,
+    pub subagent_models: ProviderSubagentModels,
     pub reasoning_effort: Option<String>,
     pub(crate) no_tools: bool,
     pub(crate) subagent_mode: SubagentMode,
@@ -393,15 +393,15 @@ impl AgentRuntime {
         Ok(())
     }
 
-    pub fn new(cwd: PathBuf, model: String, goal: Option<GapState>) -> Result<Self> {
+    pub fn new(cwd: PathBuf, models: ModelSettings, goal: Option<GapState>) -> Result<Self> {
         let cwd = super::canonical_cwd(&cwd)?;
         let session = SessionStore::create_new(&cwd)?;
-        Self::assemble(cwd, model, session, goal)
+        Self::assemble(cwd, models, session, goal)
     }
 
     pub fn start(
         cwd: PathBuf,
-        model: String,
+        models: ModelSettings,
         goal_override: Option<GapState>,
         continue_session: bool,
         session_id: Option<&str>,
@@ -414,7 +414,10 @@ impl AgentRuntime {
             };
             let resumed = !session.entries.is_empty();
             let cwd = super::canonical_cwd(&session.workspace(&cwd)?)?;
-            return Ok((Self::assemble(cwd, model, session, goal_override)?, resumed));
+            return Ok((
+                Self::assemble(cwd, models, session, goal_override)?,
+                resumed,
+            ));
         }
         if continue_session {
             let cwd = super::canonical_cwd(&cwd)?;
@@ -423,32 +426,48 @@ impl AgentRuntime {
                 None => SessionStore::latest_for_cwd(&cwd)?,
             };
             if let Some(session) = session {
-                return Ok((Self::assemble(cwd, model, session, goal_override)?, true));
+                return Ok((Self::assemble(cwd, models, session, goal_override)?, true));
             }
         }
-        Ok((Self::new(cwd, model, goal_override)?, false))
+        Ok((Self::new(cwd, models, goal_override)?, false))
     }
 
     pub fn open_session_at(
         cwd: PathBuf,
-        model: String,
+        models: ModelSettings,
         path: PathBuf,
         goal_override: Option<GapState>,
     ) -> Result<Self> {
         let session = SessionStore::open_at(path)?;
         let cwd = super::canonical_cwd(&session.workspace(&cwd)?)?;
-        Self::assemble(cwd, model, session, goal_override)
+        Self::assemble(cwd, models, session, goal_override)
     }
 
     /// The only place a runtime is built. A given goal is recorded, otherwise
     /// the one saved in the session applies.
     fn assemble(
         cwd: PathBuf,
-        model: String,
+        models: ModelSettings,
         session: SessionStore,
         goal_override: Option<GapState>,
     ) -> Result<Self> {
-        Self::build(cwd, model, session, goal_override)
+        let mut rt = Self::build(cwd, String::new(), session, goal_override)?;
+        rt.apply_models(models);
+        Ok(rt)
+    }
+
+    /// Takes effect with the next request.
+    pub fn apply_models(&mut self, models: ModelSettings) {
+        let ModelSettings {
+            model,
+            context_window,
+            effort,
+            subagents,
+        } = models;
+        self.model = model;
+        self.context_window = context_window;
+        self.reasoning_effort = effort;
+        self.subagent_models = subagents;
     }
 
     #[cfg(test)]
@@ -499,9 +518,7 @@ impl AgentRuntime {
             model,
             context_window: ProviderKind::CodeBuddy.default_context_window(),
             compaction_model: crate::model_default::CompactionModel::load(),
-            subagent_model: None,
-            worker_model: None,
-            fast_model: None,
+            subagent_models: Default::default(),
             reasoning_effort: None,
             constraints: Default::default(),
             no_tools: false,
@@ -553,23 +570,12 @@ impl AgentRuntime {
         if self.no_tools || crate::agent::tool_face::disabled(name) {
             return false;
         }
+        let tool = Tool::parse(name);
         match self.subagent_mode {
             SubagentMode::Root => true,
-            SubagentMode::Explore => matches!(
-                name,
-                "read"
-                    | "glob"
-                    | "grep"
-                    | "repo_map"
-                    | "web_fetch"
-                    | "web_search"
-                    | "mcp_search"
-                    | "history_ref"
-            ),
-            SubagentMode::Worker => !matches!(
-                name,
-                "subagent" | "schedule" | "update_plan" | "tool_search" | "tool_register"
-            ),
+            SubagentMode::Explore => tool.is_some_and(|tool| tool.traits().explore),
+            // An invented name gets the answer that there is no such tool.
+            SubagentMode::Worker => tool.is_none_or(|tool| tool.traits().worker),
         }
     }
 
@@ -614,9 +620,7 @@ impl AgentRuntime {
             model,
             context_window: ProviderKind::CodeBuddy.default_context_window(),
             compaction_model: crate::model_default::CompactionModel::load(),
-            subagent_model: None,
-            worker_model: None,
-            fast_model: None,
+            subagent_models: Default::default(),
             reasoning_effort: None,
             constraints: Default::default(),
             no_tools: false,
@@ -1833,18 +1837,13 @@ impl AgentRuntime {
                             && self.is_tool_allowed(&tc.name)
                             && let Ok(args) = serde_json::from_str::<Value>(&tc.arguments)
                         {
-                            if crate::agent::tools::supports_early_readonly(&tc.name) {
-                                let name = tc.name.clone();
+                            if let Some(tool) = Tool::parse(&tc.name).filter(|t| t.traits().speculative) {
                                 let cwd = self.cwd.clone();
-                                let views = Arc::clone(&self.views);
                                 let events = event_tx.clone();
                                 let tool_id = tc.id.clone();
                                 let handle = tokio::spawn(async move {
                                     let started = Instant::now();
-                                    let output = crate::agent::tools::execute_readonly_tool(
-                                        &name, &args, &cwd, &views, None,
-                                    )
-                                    .await;
+                                    let output = crate::agent::tools::run_speculative(tool, &args, &cwd).await;
                                     let _ = events.send(AgentEvent::ExecutionTiming {
                                         phase: "early_tool_body",
                                         tool_id: Some(tool_id),
@@ -1860,12 +1859,12 @@ impl AgentRuntime {
                                         handle,
                                     },
                                 );
-                            } else if !matches!(tc.name.as_str(), "read" | "update_plan" | "tool_search")
-                                && !(tc.name == "bash" && dispatch::is_readonly_bash(&args))
+                            } else if !is_harmless(&tc.name)
+                                && !(tc.name == Tool::Bash.name() && dispatch::is_readonly_bash(&args))
                             {
                                 saw_mutating_call = true;
                             }
-                        } else if !matches!(tc.name.as_str(), "read" | "update_plan" | "tool_search") {
+                        } else if !is_harmless(&tc.name) {
                             saw_mutating_call = true;
                         }
                     }

@@ -453,6 +453,31 @@ def emoji_lines_survive_a_closed_overlay(t):
 
 
 @case
+def subagent_models_survive_new_sessions_and_model_changes(t):
+    saved = t.lab.home / ".gap-harness/subagent-models.json"
+    saved.write_text('{"codex": {"fast": "gpt-6.2-mini"}}')
+
+    def session(line):
+        t.type("/session", "Enter")
+        t.wait(line)
+        t.keys("Escape")
+    t.start()
+    session("all=inherit · worker=inherit · explore=gpt-6.2-mini")
+    t.type("/subagent-model gpt-5.3-codex-spark", "Enter")
+    t.wait("Global subagent model set to")
+    t.type("/subagent-model worker gpt-6.2-codex", "Enter")
+    t.wait("Worker subagent model set to")
+    t.type("/new", "Enter")
+    t.wait("READY")
+    session("all=gpt-5.3-codex-spark · worker=gpt-6.2-codex · explore=gpt-6.2-mini")
+    t.ask("go", [call("subagent", prompt="look", mode="worker"), DONE], OK, OK)
+    assert t.lab.bodies[1]["model"] == "gpt-6.2-codex", [b["model"] for b in t.lab.bodies]
+    t.type("/subagent-model clear all", "Enter")
+    t.wait("Cleared all custom subagent models")
+    session("all=inherit · worker=inherit · explore=inherit")
+
+
+@case
 def message_that_starts_with_a_path_is_a_message(t):
     t.start().ask("/etc/hosts looks wrong", OK)
     assert t.sent()[-1] == "/etc/hosts looks wrong"

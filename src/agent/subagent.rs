@@ -25,6 +25,7 @@ use crate::agent::runner::{
     AgentEvent, AgentRuntime, SubagentActivity, SubagentMode, SubagentStatus,
 };
 use crate::agent::session::{RunStatus, SessionStore};
+use crate::agent::tool::Tool;
 use crate::agent::tools::{ToolOutput, resolve_path};
 use crate::provider::ProviderClient;
 use crate::provider::types::{ChatMessage, Usage};
@@ -58,9 +59,7 @@ pub struct ParentSubagentCtx {
     pub constraints: super::constraints::Rules,
     pub provider: ProviderClient,
     pub parent_model: String,
-    pub parent_subagent_model: Option<String>,
-    pub parent_worker_model: Option<String>,
-    pub parent_fast_model: Option<String>,
+    pub parent_subagent_models: crate::model_default::ProviderSubagentModels,
     pub parent_context_window: usize,
     pub parent_reasoning_effort: Option<String>,
     pub parent_session_id: String,
@@ -99,106 +98,65 @@ fn short_path_label(raw: &str) -> String {
     }
 }
 
+/// One line on what a sub-agent is doing: icon, tool and its main argument.
 pub(crate) fn format_subagent_tool_action(name: &str, args: &Value) -> String {
-    let str_field = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
-    match name {
-        "read" => {
-            let path = short_path_label(str_field("path"));
-            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
-            if path.is_empty() {
-                "◈ read".into()
-            } else if offset > 1 {
-                format!("◈ read {path}:{offset}")
-            } else {
-                format!("◈ read {path}")
+    let Some(tool) = Tool::parse(name) else {
+        return format!("⚙ {name}");
+    };
+    let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+    let detail = match tool {
+        Tool::Read => {
+            let path = short_path_label(text("path"));
+            match args.get("offset").and_then(Value::as_u64) {
+                Some(offset) if offset > 1 && !path.is_empty() => format!("{path}:{offset}"),
+                _ => path,
             }
         }
-        "edit" => {
-            if let Some(files) = args.get("files").and_then(Value::as_array) {
-                if files.len() == 1
-                    && let Some(p) = files[0].get("path").and_then(Value::as_str)
-                {
-                    format!("✎ edit {}", short_path_label(p))
-                } else {
-                    format!("✎ edit {} files", files.len())
+        Tool::Edit => match args.get("files").and_then(Value::as_array) {
+            Some(files) => match files.as_slice() {
+                [file] if file["path"].is_string() => {
+                    short_path_label(file["path"].as_str().unwrap_or_default())
                 }
-            } else if args.get("retry").and_then(Value::as_str).is_some() {
-                "✎ edit retry".into()
+                files => format!("{} files", files.len()),
+            },
+            None if args.get("retry").is_some_and(Value::is_string) => "retry".into(),
+            None => short_path_label(text("path")),
+        },
+        Tool::Bash => compact_clip(text("command"), 56),
+        Tool::Grep => {
+            let pattern = compact_clip(text("pattern"), 32);
+            let path = short_path_label(text("path"));
+            if pattern.is_empty() || path.is_empty() {
+                pattern
             } else {
-                let path = short_path_label(str_field("path"));
-                if path.is_empty() {
-                    "✎ edit".into()
-                } else {
-                    format!("✎ edit {path}")
-                }
+                format!("{pattern} in {path}")
             }
         }
-        "bash" => {
-            let cmd = compact_clip(str_field("command"), 56);
-            if cmd.is_empty() {
-                "❯ bash".into()
-            } else {
-                format!("❯ bash {cmd}")
-            }
+        Tool::Glob => compact_clip(text("pattern"), 40),
+        Tool::Undo => short_path_label(text("path")),
+        Tool::BgTask => {
+            let subject = match text("command") {
+                "" => text("id"),
+                command => command,
+            };
+            format!("{} {}", text("action"), compact_clip(subject, 40))
         }
-        "grep" => {
-            let pat = compact_clip(str_field("pattern"), 32);
-            let path = short_path_label(str_field("path"));
-            match (pat.is_empty(), path.is_empty()) {
-                (true, _) => "⌕ grep".into(),
-                (false, true) => format!("⌕ grep {pat}"),
-                (false, false) => format!("⌕ grep {pat} in {path}"),
-            }
-        }
-        "glob" => {
-            let pat = compact_clip(str_field("pattern"), 40);
-            if pat.is_empty() {
-                "⌕ glob".into()
-            } else {
-                format!("⌕ glob {pat}")
-            }
-        }
-        "undo" => {
-            let path = short_path_label(str_field("path"));
-            if path.is_empty() {
-                "↶ undo".into()
-            } else {
-                format!("↶ undo {path}")
-            }
-        }
-        "bg_task" => {
-            let act = str_field("action");
-            let detail = compact_clip(
-                if str_field("command").is_empty() {
-                    str_field("id")
-                } else {
-                    str_field("command")
-                },
-                40,
-            );
-            format!("bg_task {act} {detail}").trim().to_owned()
-        }
-        "web_search" => {
-            let q = compact_clip(str_field("query"), 44);
-            if q.is_empty() {
-                "web_search".into()
-            } else {
-                format!("web_search {q}")
-            }
-        }
-        "web_fetch" => {
-            let u = compact_clip(str_field("url"), 48);
-            if u.is_empty() {
-                "web_fetch".into()
-            } else {
-                format!("web_fetch {u}")
-            }
-        }
-        "tool_search" => "⚙ tool_search".into(),
-        "history_ref" => "↺ history_ref".into(),
-        "update_plan" => "≡ update_plan".into(),
-        _ => format!("⚙ {name}"),
-    }
+        Tool::WebSearch => compact_clip(text("query"), 44),
+        Tool::WebFetch => compact_clip(text("url"), 48),
+        Tool::Skill | Tool::ScriptCall => compact_clip(text("name"), 40),
+        Tool::McpCall => compact_clip(text("tool"), 40),
+        Tool::RepoMap
+        | Tool::ToolSearch
+        | Tool::HistoryRef
+        | Tool::McpSearch
+        | Tool::ToolRegister
+        | Tool::Subagent
+        | Tool::UpdatePlan
+        | Tool::Schedule => String::new(),
+    };
+    format!("{} {name} {}", tool.traits().icon, detail.trim())
+        .trim_end()
+        .to_owned()
 }
 
 fn emit_subagent_activity(
@@ -596,9 +554,9 @@ fn pick_model(spec: &SubagentSpec, parent: &ParentSubagentCtx) -> String {
         }
     }
     let overrides = ModelOverrides {
-        global: parent.parent_subagent_model.as_deref(),
-        worker: parent.parent_worker_model.as_deref(),
-        fast: parent.parent_fast_model.as_deref(),
+        global: parent.parent_subagent_models.subagent.as_deref(),
+        worker: parent.parent_subagent_models.worker.as_deref(),
+        fast: parent.parent_subagent_models.fast.as_deref(),
     };
     qualify_for_parent(overrides.resolve(spec.mode, &parent.parent_model).0, parent)
 }
@@ -2601,9 +2559,11 @@ mod tests {
             constraints: Default::default(),
             provider,
             parent_model: "gpt-6.2-sol".into(),
-            parent_subagent_model: Some("gpt-6.2-mini".into()),
-            parent_worker_model: None,
-            parent_fast_model: Some("gpt-5.3-codex-spark".into()),
+            parent_subagent_models: crate::model_default::ProviderSubagentModels {
+                subagent: Some("gpt-6.2-mini".into()),
+                worker: None,
+                fast: Some("gpt-5.3-codex-spark".into()),
+            },
             parent_context_window: 200_000,
             parent_reasoning_effort: Some("medium".into()),
             parent_session_id: "test-session".into(),
@@ -2644,13 +2604,13 @@ mod tests {
             "gpt-6.2-mini"
         );
         // Worker-specific model overrides global subagent_model.
-        parent.parent_worker_model = Some("gpt-6.2-codex".into());
+        parent.parent_subagent_models.worker = Some("gpt-6.2-codex".into());
         assert_eq!(
             pick_model(&make_spec(SubagentMode::Worker, None), &parent),
             "gpt-6.2-codex"
         );
         // Worker = "parent" pins back to parent_model even when global subagent_model is set.
-        parent.parent_worker_model = Some("parent".into());
+        parent.parent_subagent_models.worker = Some("parent".into());
         assert_eq!(
             pick_model(&make_spec(SubagentMode::Worker, None), &parent),
             "gpt-6.2-sol"
@@ -2664,9 +2624,7 @@ mod tests {
             "explicit-m"
         );
         // Clearing all overrides falls back to parent_model.
-        parent.parent_subagent_model = None;
-        parent.parent_worker_model = None;
-        parent.parent_fast_model = None;
+        parent.parent_subagent_models = Default::default();
         assert_eq!(
             pick_model(&make_spec(SubagentMode::Explore, None), &parent),
             "gpt-6.2-sol"

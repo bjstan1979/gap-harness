@@ -619,6 +619,33 @@ impl ProviderSubagentModels {
     }
 }
 
+/// The models and effort a session runs with. Every way to open a session
+/// takes one, so that no front end can leave part of it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSettings {
+    pub model: String,
+    pub context_window: usize,
+    pub effort: Option<String>,
+    pub subagents: ProviderSubagentModels,
+}
+
+impl ModelSettings {
+    /// What the user has saved for `model`. A given `effort` takes precedence.
+    pub fn load(
+        provider: ProviderKind,
+        model: &str,
+        saved: Option<&ModelDefault>,
+        effort: Option<&str>,
+    ) -> Self {
+        Self {
+            model: model.to_owned(),
+            context_window: ModelDefault::context_window_for(saved, provider, model),
+            effort: ModelThinkingLevels::initial(provider, model, effort),
+            subagents: SubagentModelDefaults::load_for(provider),
+        }
+    }
+}
+
 /// Persistent per-provider subagent model defaults stored in
 /// `~/.gap-harness/subagent-models.json`.
 pub struct SubagentModelDefaults;

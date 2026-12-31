@@ -236,6 +236,23 @@ pub fn filter_accounts<'a>(
 }
 
 impl AppState {
+    /// The settings on display, for the next session opened here.
+    pub fn settings(&self) -> crate::model_default::ModelSettings {
+        crate::model_default::ModelSettings {
+            model: self.model.clone(),
+            context_window: self.context_window,
+            effort: self.effort.clone(),
+            subagents: self.subagent_models.clone(),
+        }
+    }
+
+    pub fn show_settings(&mut self, models: crate::model_default::ModelSettings) {
+        self.model = models.model;
+        self.context_window = models.context_window;
+        self.effort = models.effort;
+        self.subagent_models = models.subagents;
+    }
+
     /// Opens the picker for the first models of a request. Later ones join it
     /// under an unmoved cursor, and never reopen a picker that was closed.
     pub fn show_models(&mut self, request: u64, models: Vec<ModelInfo>, target: ModelPickerTarget) {
@@ -319,9 +336,7 @@ pub struct AppState {
     pub account_quotas: std::collections::HashMap<String, crate::provider::codex::AccountQuota>,
     pub model: String,
     pub compaction_model: Option<String>,
-    pub subagent_model: Option<String>,
-    pub worker_model: Option<String>,
-    pub fast_model: Option<String>,
+    pub subagent_models: crate::model_default::ProviderSubagentModels,
     pub saved_subagent_models: crate::model_default::ProviderSubagentModels,
     pub saved_model: Option<crate::model_default::ModelDefault>,
     pub theme: ThemeId,
@@ -458,9 +473,7 @@ impl AppState {
             account_quotas: std::collections::HashMap::new(),
             model,
             compaction_model: None,
-            subagent_model: None,
-            worker_model: None,
-            fast_model: None,
+            subagent_models: Default::default(),
             saved_subagent_models: Default::default(),
             saved_model: None,
             model_list: 0,

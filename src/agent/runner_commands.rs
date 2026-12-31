@@ -110,9 +110,9 @@ impl AgentRuntime {
 
     fn model_overrides(&self) -> crate::agent::subagent::ModelOverrides<'_> {
         crate::agent::subagent::ModelOverrides {
-            global: self.subagent_model.as_deref(),
-            worker: self.worker_model.as_deref(),
-            fast: self.fast_model.as_deref(),
+            global: self.subagent_models.subagent.as_deref(),
+            worker: self.subagent_models.worker.as_deref(),
+            fast: self.subagent_models.fast.as_deref(),
         }
     }
     pub fn effective_subagent_model(&self) -> (String, &'static str) {
@@ -144,19 +144,17 @@ impl AgentRuntime {
         if arg.is_empty() || arg == "status" {
             self.format_subagent_models_status()
         } else if matches!(arg, "clear all" | "reset all") {
-            self.subagent_model = None;
-            self.worker_model = None;
-            self.fast_model = None;
+            self.subagent_models = Default::default();
             format!(
                 "Cleared all custom subagent models.\n{}",
                 self.format_subagent_models_status()
             )
         } else if matches!(arg, "clear" | "reset" | "default" | "off") {
-            self.subagent_model = None;
+            self.subagent_models.subagent = None;
             let (eff, src) = self.effective_subagent_model();
             format!("Cleared global subagent model; fallback now uses {eff} ({src}).")
         } else {
-            self.subagent_model = Some(arg.to_string());
+            self.subagent_models.subagent = Some(arg.to_string());
             format!("Global subagent model set to {arg}")
         }
     }
@@ -167,17 +165,17 @@ impl AgentRuntime {
             let (eff, src) = self.effective_worker_model();
             format!("Worker subagent model: {eff} ({src})")
         } else if matches!(arg, "clear" | "reset" | "default" | "off") {
-            self.worker_model = None;
+            self.subagent_models.worker = None;
             let (eff, src) = self.effective_worker_model();
             format!("Cleared custom worker model; worker subagents now use {eff} ({src}).")
         } else if arg.eq_ignore_ascii_case("parent") {
-            self.worker_model = Some("parent".into());
+            self.subagent_models.worker = Some("parent".into());
             format!(
                 "Worker subagent model pinned to active parent model ({}).",
                 self.model
             )
         } else {
-            self.worker_model = Some(arg.to_string());
+            self.subagent_models.worker = Some(arg.to_string());
             format!("Worker subagent model set to {arg}")
         }
     }
@@ -188,11 +186,11 @@ impl AgentRuntime {
             let (eff, src) = self.effective_fast_model();
             format!("Fast explore subagent model: {eff} ({src})")
         } else if matches!(arg, "clear" | "reset" | "default" | "off") {
-            self.fast_model = None;
+            self.subagent_models.fast = None;
             let (eff, src) = self.effective_fast_model();
             format!("Cleared custom fast model; explore subagents now use {eff} ({src}).")
         } else {
-            self.fast_model = Some(arg.to_string());
+            self.subagent_models.fast = Some(arg.to_string());
             format!("Fast explore subagent model set to {arg}")
         }
     }

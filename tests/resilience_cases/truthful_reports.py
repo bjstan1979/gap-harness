@@ -272,6 +272,34 @@ def acp_uses_the_saved_effort_and_passes_whole_arguments(lab):
 
 
 @case
+def saved_subagent_models_apply_in_every_front_end(lab):
+    saved = lab.home / ".gap-harness/subagent-models.json"
+    saved.write_text(json.dumps({"codex": {"subagent": "gpt-6.2-mini"}}))
+    delegate = [[call("subagent", prompt="look", mode="explore"), DONE], OK, OK]
+    used = lambda: [body["model"] for body in lab.bodies]
+    lab.run(list(delegate), extra=["-m", "gpt-6.2-sol"])
+    assert used() == ["gpt-6.2-sol", "gpt-6.2-mini", "gpt-6.2-sol"], used()
+
+    def turn(acp, words, steps=delegate):
+        lab.bodies.clear()
+        lab.steps[:] = [list(map(dict, step)) for step in steps]
+        assert acp.reply(acp.prompt(words))["result"]["stopReason"] == "end_turn"
+        return used()
+    with Acp(lab) as acp:
+        assert turn(acp, "go")[1] == "gpt-6.2-mini", used()
+        # A choice for the session holds for later prompts and other settings.
+        turn(acp, "/subagent-model gpt-5.3-codex-spark", [])
+        assert turn(acp, "again")[1] == "gpt-5.3-codex-spark", used()
+        assert "result" in acp.ask("session/set_config_option", sessionId=acp.sid,
+                                   configId="thought_level", value="low")
+        assert turn(acp, "once more")[1] == "gpt-5.3-codex-spark", used()
+        turn(acp, "/subagent-model clear", [])
+        assert turn(acp, "inherit")[1] == "gpt-6.2-sol", used()
+        assert "result" in acp.ask("session/load", sessionId=acp.sid, cwd=str(lab.wd))
+        assert turn(acp, "reopened")[1] == "gpt-6.2-mini", used()
+
+
+@case
 def acp_running_turn_stays_cancellable(lab):
     lab.steps[:] = [[bash("echo up > up; sleep 9"), DONE], OK]
     with Acp(lab) as acp:
