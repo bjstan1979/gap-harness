@@ -166,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tasks", nargs="+", choices=[t.name for t in LONG_HORIZON_TASKS])
     p.add_argument("-k", type=int, default=1)
     p.add_argument("--natural-window", action="store_true", help="Remove GAP_AUTO_COMPACT_TOKENS stress overrides")
+    p.add_argument("--context-window", type=int, default=None, help="Override model context window in isolated eval home (e.g. 200000)")
     args = p.parse_args(argv)
 
     tasks = [
@@ -199,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         effort=args.effort,
         trials=args.k,
         natural_window=args.natural_window,
+        context_window=args.context_window,
         tasks=[t.name for t in tasks],
         default_timeout=DEFAULT_TIMEOUT,
         default_max_requests=DEFAULT_MAX_REQUESTS,
@@ -224,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
                 fixed_effort=args.effort,
                 max_requests=DEFAULT_MAX_REQUESTS,
                 respect_task_budgets=True,
+                context_window=args.context_window,
             )
             row["version"] = version
             rows.append(row)

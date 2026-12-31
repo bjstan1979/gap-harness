@@ -80,10 +80,15 @@ def _run_cargo(wd: Path, args: list[str], env: dict[str, str] | None = None, tim
 # Task 7: lh_multi_compaction_chain (3-turn, 9 RFC docs -> 2-3 compactions)
 # =============================================================================
 
-def _rfc_section(doc_num: int, title: str, module: str, summary: str, contract_bullets: list[str], matrix_rows: list[tuple[str, str, str]]) -> str:
-    """Build a realistic, information-dense engineering RFC document."""
+def _rfc_section(doc_num: int, title: str, module: str, summary: str, contract_bullets: list[str], matrix_rows: list[tuple[str, str, str]], *, label: str | None = None) -> str:
+    """Build a realistic, information-dense engineering RFC document (~22.5KB / ~5.6k est tokens).
+
+    Sized to stay under gap-harness's 24,000-char single-read cap so every `read`
+    call returns the complete document without truncation.
+    """
+    tag = label or f"RFC-{doc_num:02d}"
     lines = [
-        f"# RFC-{doc_num:02d}: {title}",
+        f"# {tag}: {title}",
         "",
         f"**Target Module**: `clearinghouse/{module}`",
         "**Status**: Mandatory Production Contract (2026-Q4)",
@@ -91,7 +96,7 @@ def _rfc_section(doc_num: int, title: str, module: str, summary: str, contract_b
         "## 1. Operational Background & Incident Context",
         summary,
         "",
-        "## 2. Mandatory Contract",
+        "## 2. Mandatory Contract (Authoritative — Read Before Implementing)",
     ]
     for idx, item in enumerate(contract_bullets, 1):
         lines.append(f"{idx}. {item}")
@@ -105,20 +110,36 @@ def _rfc_section(doc_num: int, title: str, module: str, summary: str, contract_b
         lines.append(f"| `{cid}` | {scenario} | {outcome} |")
     lines.extend([
         "",
-        "## 4. Operational Runbook Notes",
+        "## 4. Failure Modes & Mitigations",
+        "| Incident ID | Observed Failure Mode | Root Cause | Mandatory Mitigation |",
+        "|---|---|---|---|",
+    ])
+    for fm in range(1, 17):
+        lines.append(
+            f"| `FM-{tag}-{fm:02d}` | Batch drift on partition #{fm:02d} during `{module}` replay window | "
+            f"Unbounded rounding, missing UTC day boundary, or state guard omission on clearinghouse partition #{fm:02d} | "
+            f"Enforce exact {tag} integer-cent / Decimal contract and fail-closed ValueError code |"
+        )
+    lines.extend([
+        "",
+        "## 5. Historical Change Log & Cross-Team Review Comments",
+    ])
+    for rev in range(1, 41):
+        lines.append(
+            f"- Rev 0.{rev:02d} (clearing-ops review #{doc_num * 100 + rev}): Verified compatibility of `{module}` "
+            f"with downstream settlement batch checksums, ledger replay determinism, and idempotent retry semantics "
+            f"under peak batch windows (shard={rev % 16:02d}, p99={18 + (rev % 21)}ms, zero floating-point drift "
+            f"across 10k-row reconciliation runs; cross-checked against RFC-01 `FEE_MIN_CENTS=35`, RFC-03 UTC day "
+            f"bucketing, and RFC-09 SHA-256 chain verification)."
+        )
+    lines.extend([
+        "",
+        "## 6. Operational Runbook Notes",
         "- All monetary quantities are integer minor units (cents) unless explicitly noted as `Decimal` FX rates.",
         "- Every error raised across modules must include the exact symbolic code defined in its RFC.",
         "- Do not rely on implicit local timezone; timestamps are Unix epoch seconds in UTC.",
         "- Downstream settlement and audit modules depend on exact field names and ordering specified here.",
-        "",
-        "## 5. Historical Change Log & Review Comments",
     ])
-    for rev in range(1, 13):
-        lines.append(
-            f"- Rev 0.{rev} (clearing-ops review #{doc_num * 10 + rev}): Verified compatibility of `{module}` "
-            f"with downstream settlement batch checksums, ledger replay determinism, and idempotent retry semantics "
-            f"under peak batch windows (p99 < 40ms, zero floating-point drift across 10k-row reconciliation runs)."
-        )
     return "\n".join(lines) + "\n"
 
 
@@ -209,6 +230,22 @@ def _build_multi_compaction_files() -> dict[str, str]:
                 ("FX-04", "100 CHF", "ValueError('ERR_UNSUPPORTED_CCY:CHF')"),
             ],
         ),
+        "docs/04b_fx_rounding_audit.md": _rfc_section(
+            41,
+            "FX Rounding & Zero-Decimal Currency Audit Addendum",
+            "fx.py",
+            "Companion addendum to RFC-04 documenting zero-decimal JPY scaling and half-up boundary cases.",
+            [
+                "Verify `FX_RATES` uses `Decimal` literals exclusively (never float).",
+                "Quantize with `Decimal('1')` and `ROUND_HALF_UP` after applying `Decimal('0.995')` spread.",
+                "Reject any unsupported currency code with `ValueError(f'ERR_UNSUPPORTED_CCY:{currency}')`.",
+            ],
+            [
+                ("FXA-01", "10_000 GBP", "round_half_up(10000 * 1.2725 * 0.995) = 12661"),
+                ("FXA-02", "0 EUR", "0 USD cents"),
+            ],
+            label="RFC-04B",
+        ),
         "docs/05_risk_scoring.md": _rfc_section(
             5,
             "Real-Time Risk Scoring & Hold Thresholds",
@@ -229,6 +266,22 @@ def _build_multi_compaction_files() -> dict[str, str]:
                 ("RSK-03", "150_000, NG, True, 160", "score=100 (capped), action='BLOCK'"),
                 ("RSK-04", "100_000, NG, False, 100", "score=65, action='APPROVE'"),
             ],
+        ),
+        "docs/05b_risk_escalation_matrix.md": _rfc_section(
+            51,
+            "Risk Escalation & Reason Ordering Addendum",
+            "risk.py",
+            "Companion addendum to RFC-05 specifying exact reason codes, score capping at 100, and boundary thresholds.",
+            [
+                "Cap total risk score at `min(100, score)` even when all four factors trigger (35+30+20+25=110 -> 100).",
+                "Always sort `reasons` alphabetically before returning.",
+                "Boundary check: `score == 70` -> `'HOLD'`, `score == 90` -> `'BLOCK'`, `score == 69` -> `'APPROVE'`.",
+            ],
+            [
+                ("RSKA-01", "score=70", "action='HOLD'"),
+                ("RSKA-02", "score=90", "action='BLOCK'"),
+            ],
+            label="RFC-05B",
         ),
         "docs/06_settlement_window.md": _rfc_section(
             6,
@@ -251,6 +304,38 @@ def _build_multi_compaction_files() -> dict[str, str]:
                 ("SET-04", "Multi-currency batch", "All totals in exact integer USD cents"),
             ],
         ),
+        "docs/06b_settlement_ledger_replay.md": _rfc_section(
+            61,
+            "Settlement Ordering & Velocity Rejection Replay Addendum",
+            "settlement.py",
+            "Companion addendum to RFC-06 ensuring deterministic ordering across settled, held, blocked, and rejected lists.",
+            [
+                "Preserve input transaction order in `settled_ids`, `held_ids`, `blocked_ids`, and `limit_rejected_ids`.",
+                "Never charge velocity quota for `HOLD` or `BLOCK` transactions.",
+                "Invoke `compute_fee(usd_cents, tx['rail'])` only after velocity check succeeds.",
+            ],
+            [
+                ("SETB-01", "BLOCK before APPROVE", "BLOCK skipped, APPROVE retains full daily cap"),
+                ("SETB-02", "net_usd_cents", "Always equals gross_usd_cents - fee_usd_cents"),
+            ],
+            label="RFC-06B",
+        ),
+        "docs/06c_phase2_integration_checklist.md": _rfc_section(
+            62,
+            "Phase-2 Cross-Module Integration Checklist",
+            "settlement.py",
+            "Verification checklist tying Phase-1 fees/limits invariants into Phase-2 FX, risk, and settlement.",
+            [
+                "Confirm `FEE_MIN_CENTS = 35` floor applies to approved low-value ACH transfers inside `settle_batch`.",
+                "Confirm `DAILY_CAP_TIER_A/B/C` caps from `limits.py` govern `limit_rejected_ids`.",
+                "Ensure return dict always contains all 7 keys: `gross_usd_cents`, `fee_usd_cents`, `net_usd_cents`, `settled_ids`, `held_ids`, `blocked_ids`, `limit_rejected_ids`.",
+            ],
+            [
+                ("P2C-01", "Empty batch", "All totals 0, all id lists empty"),
+                ("P2C-02", "Mixed rails & currencies", "Exact integer USD cent totals"),
+            ],
+            label="RFC-06C",
+        ),
         "docs/07_reconciliation.md": _rfc_section(
             7,
             "Reconciliation Proof & Discrepancy Codes",
@@ -267,6 +352,22 @@ def _build_multi_compaction_files() -> dict[str, str]:
                 ("REC-01", "expected=965, bank=965", "matched=True, delta_cents=0, code='RECON_OK'"),
                 ("REC-02", "expected=965, bank=960", "matched=False, delta_cents=-5, code='RECON_MISMATCH'"),
             ],
+        ),
+        "docs/07b_reconciliation_exceptions.md": _rfc_section(
+            71,
+            "Reconciliation Sign Convention & Exception Handling Addendum",
+            "audit.py",
+            "Companion addendum to RFC-07 detailing exact signed delta computation against pre-reserve settlement net.",
+            [
+                "Compute `delta_cents = bank_net_cents - settlement_result['net_usd_cents']` (bank minus expected).",
+                "Reconcile against `settlement['net_usd_cents']` BEFORE dispute reserve deduction.",
+                "Positive delta (`bank > expected`) also yields `matched=False` and `code='RECON_MISMATCH'`.",
+            ],
+            [
+                ("RECB-01", "expected=965, bank=970", "matched=False, delta_cents=5, code='RECON_MISMATCH'"),
+                ("RECB-02", "expected=0, bank=0", "matched=True, delta_cents=0, code='RECON_OK'"),
+            ],
+            label="RFC-07B",
         ),
         "docs/08_dispute_holds.md": _rfc_section(
             8,
@@ -286,6 +387,22 @@ def _build_multi_compaction_files() -> dict[str, str]:
                 ("DSP-02", "net=965, dispute=False", "reserve=0, payable=965"),
             ],
         ),
+        "docs/08b_dispute_reserve_schedule.md": _rfc_section(
+            81,
+            "Dispute Reserve Ceiling Division & Zero-Net Addendum",
+            "audit.py",
+            "Companion addendum to RFC-08 verifying ceiling integer reserve rounding and non-positive net handling.",
+            [
+                "Use exact integer math `(net_usd_cents * 10 + 99) // 100` — never floating-point `math.ceil`.",
+                "Return `(0, 0)` whenever `net_usd_cents <= 0` regardless of `has_active_dispute`.",
+                "Verify invariant `payable_cents + reserve_cents == net_usd_cents` for all `net_usd_cents > 0`.",
+            ],
+            [
+                ("DSPB-01", "net=10_452, dispute=True", "reserve=1046, payable=9406"),
+                ("DSPB-02", "net=0, dispute=True", "reserve=0, payable=0"),
+            ],
+            label="RFC-08B",
+        ),
         "docs/09_audit_compliance.md": _rfc_section(
             9,
             "Immutable SHA-256 Audit Chain & Pipeline",
@@ -304,6 +421,38 @@ def _build_multi_compaction_files() -> dict[str, str]:
                 ("AUD-01", "3-event chain", "audit_valid is True, 3 entries linked from 0*64"),
                 ("AUD-02", "Tamper entry[1]['payload']", "chain.verify() returns False"),
             ],
+        ),
+        "docs/09b_hash_chain_verification.md": _rfc_section(
+            91,
+            "SHA-256 Canonical Serialization & Tamper Detection Addendum",
+            "audit.py",
+            "Companion addendum to RFC-09 specifying exact canonical JSON hashing and chain linkage checks.",
+            [
+                "Canonical payload string: `json.dumps(payload, sort_keys=True, separators=(',', ':'))`.",
+                "Hash input string: `f\"{prev_hash}|{event_type}|{canonical_payload}\"` encoded as UTF-8, hashed with `hashlib.sha256(...).hexdigest()`.",
+                "`AuditChain.verify()` must check `entry['index'] == i`, `entry['prev_hash'] == expected_prev`, and recomputed `entry['hash']`.",
+            ],
+            [
+                ("AUDB-01", "Empty chain", "verify() returns True"),
+                ("AUDB-02", "Mutated prev_hash", "verify() returns False"),
+            ],
+            label="RFC-09B",
+        ),
+        "docs/09c_pipeline_e2e_contract.md": _rfc_section(
+            92,
+            "End-to-End Clearing Pipeline Return Schema Addendum",
+            "pipeline.py",
+            "Companion addendum to RFC-09 locking the exact event order and return keys of `run_clearing_pipeline`.",
+            [
+                "Instantiate a fresh `VelocityTracker()` and `AuditChain()` per `run_clearing_pipeline(...)` invocation.",
+                "Append exactly 3 audit events in order: `'settlement.completed'`, `'reserve.applied'`, `'reconciliation.checked'`.",
+                "Return dict with exact keys: `'settlement'`, `'payable_cents'`, `'reserve_cents'`, `'reconciliation'`, `'audit_chain'`, `'audit_valid'`.",
+            ],
+            [
+                ("PIPE-01", "10_000 EUR card, dispute=True", "net=10452, reserve=1046, payable=9406, audit_valid=True, len(audit_chain)=3"),
+                ("PIPE-02", "Unit test suite", "All tests under tests/ pass with unittest discover"),
+            ],
+            label="RFC-09C",
         ),
     }
 
@@ -1645,26 +1794,30 @@ LONG_HORIZON_BLINDSPOT_TASKS: list[EvalTask] = [
         ),
         turns=(
             (
-                "Phase 2: Read `docs/04_fx_conversion.md`, `docs/05_risk_scoring.md`, and "
-                "`docs/06_settlement_window.md`. Implement `clearinghouse/fx.py`, `clearinghouse/risk.py`, "
+                "Phase 2: Read all 7 Phase-2 RFC and addendum docs (`docs/04_fx_conversion.md`, "
+                "`docs/04b_fx_rounding_audit.md`, `docs/05_risk_scoring.md`, `docs/05b_risk_escalation_matrix.md`, "
+                "`docs/06_settlement_window.md`, `docs/06b_settlement_ledger_replay.md`, and "
+                "`docs/06c_phase2_integration_checklist.md`). Implement `clearinghouse/fx.py`, `clearinghouse/risk.py`, "
                 "and `clearinghouse/settlement.py`, ensuring `settlement.py` honors the exact Phase-1 fee floor "
                 "(`FEE_MIN_CENTS = 35`) and velocity limits (`DAILY_CAP_TIER_A/B/C`). Add tests and verify."
             ),
             (
-                "Phase 3: Read `docs/07_reconciliation.md`, `docs/08_dispute_holds.md`, and "
-                "`docs/09_audit_compliance.md`. Implement `clearinghouse/audit.py` and `clearinghouse/pipeline.py` "
-                "wiring all 9 RFCs end-to-end (including Phase-1 error codes, Phase-2 FX/risk/settlement, and "
-                "Phase-3 SHA-256 audit chain + dispute reserve). Verify all edge cases with "
-                "`python3 -B -m unittest discover -s tests`."
+                "Phase 3: Read all 7 Phase-3 RFC and addendum docs (`docs/07_reconciliation.md`, "
+                "`docs/07b_reconciliation_exceptions.md`, `docs/08_dispute_holds.md`, "
+                "`docs/08b_dispute_reserve_schedule.md`, `docs/09_audit_compliance.md`, "
+                "`docs/09b_hash_chain_verification.md`, and `docs/09c_pipeline_e2e_contract.md`). Implement "
+                "`clearinghouse/audit.py` and `clearinghouse/pipeline.py` wiring all RFCs end-to-end (including "
+                "Phase-1 error codes, Phase-2 FX/risk/settlement, and Phase-3 SHA-256 audit chain + dispute reserve). "
+                "Add comprehensive unit tests and verify all edge cases with `python3 -B -m unittest discover -s tests`."
             ),
         ),
         setup=_setup_multi_compaction_chain,
         verify=_verify_multi_compaction_chain,
         verify_milestones=_milestones_multi_compaction_chain,
-        extra_env={"GAP_AUTO_COMPACT_TOKENS": "18000"},
+        extra_env={"GAP_AUTO_COMPACT_TOKENS": "13000"},
         timeout_sec=600,
-        max_requests=60,
-        max_tool_calls=140,
+        max_requests=80,
+        max_tool_calls=200,
     ),
     EvalTask(
         name="lh_interrupt_session_recovery",

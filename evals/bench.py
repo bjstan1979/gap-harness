@@ -374,6 +374,7 @@ def run_single_trial(
     fixed_effort: str | None = None,
     max_requests: int | None = None,
     respect_task_budgets: bool = False,
+    context_window: int | None = None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=f"gap-eval-{task.name}-{ablation}-") as root_str:
         root = Path(root_str)
@@ -413,9 +414,34 @@ def run_single_trial(
         }
         _preserve_rust_toolchain_env(env, real_home)
 
+        cfg = fake_home / ".gap-harness"
+        if context_window and context_window > 0:
+            cfg.mkdir(exist_ok=True)
+            (cfg / "default-model.json").write_text(
+                json.dumps({"provider": provider, "id": model, "context_window": context_window}),
+                encoding="utf-8",
+            )
+            if provider == "codebuddy":
+                (cfg / "codebuddy-models-cache.json").write_text(
+                    json.dumps(
+                        {
+                            "models": [
+                                {
+                                    "id": model,
+                                    "name": model,
+                                    "provider": "codebuddy",
+                                    "context_window": context_window,
+                                    "max_output_tokens": 32000,
+                                    "supports_reasoning": True,
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
         if fixed_effort:
-            cfg = fake_home / ".gap-harness"
-            cfg.mkdir()
+            cfg.mkdir(exist_ok=True)
             (cfg / "model-thinking-levels.json").write_text(json.dumps({f"{provider}/{model}": fixed_effort}))
             env.update(
                 GAP_MAX_TURN_REQUESTS=str(eff_max_requests or 24),
