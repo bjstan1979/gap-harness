@@ -152,7 +152,7 @@ fn update_rows(app: &mut AppState, width: usize) {
         let tagged = match idx.checked_sub(1) {
             None if banner => {
                 let mut lines = Vec::new();
-                render_welcome_banner(&mut lines, app, &t);
+                render_welcome_banner(&mut lines, app, &t, width);
                 lines
                     .into_iter()
                     .map(|l| (l, None, RowWrap::default()))
@@ -521,7 +521,12 @@ pub(super) fn wrap_styled_lines_1to1(
     (styled_out, plain_out)
 }
 
-fn render_welcome_banner(lines: &mut Vec<Line<'static>>, app: &AppState, t: &ThemePalette) {
+fn render_welcome_banner(
+    lines: &mut Vec<Line<'static>>,
+    app: &AppState,
+    t: &ThemePalette,
+    width: usize,
+) {
     lines.push(Line::raw(""));
     // Logo: two Greek columns in braille dots, one cracked, one broken, the
     // fallen capital and rubble between them. The gap is what collapsed.
@@ -585,45 +590,38 @@ fn render_welcome_banner(lines: &mut Vec<Line<'static>>, app: &AppState, t: &The
             Span::styled("⠤⠤", Style::default().fg(t.muted)),
         ],
     ];
-    for (row, spans) in logo.into_iter().enumerate() {
-        let mut spans = spans;
-        if row == 1 {
-            spans.push(Span::styled(
-                "      gap-harness",
-                Style::default()
-                    .fg(t.text_bright)
-                    .add_modifier(Modifier::BOLD),
-            ));
-        }
-        if row == 2 {
-            spans.push(Span::styled(
-                "      ready to work",
-                Style::default().fg(t.text_secondary),
-            ));
-        }
-        lines.push(Line::from(spans));
-    }
-    lines.push(Line::from(vec![
-        Span::styled("    model     ", Style::default().fg(t.muted)),
+    let mut info = vec![
+        Line::raw(""),
+        Line::styled(
+            "gap-harness",
+            Style::default()
+                .fg(t.text_bright)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled("ready to work", Style::default().fg(t.text_secondary)),
+        Line::raw(""),
+    ];
+    info.push(Line::from(vec![
+        Span::styled("model     ", Style::default().fg(t.muted)),
         Span::styled(
             format!("{}/{}", app.provider.as_str(), app.model),
             Style::default().fg(t.accent_alt),
         ),
     ]));
-    lines.push(Line::from(vec![
-        Span::styled("    theme     ", Style::default().fg(t.muted)),
+    info.push(Line::from(vec![
+        Span::styled("theme     ", Style::default().fg(t.muted)),
         Span::styled(app.theme.name(), Style::default().fg(t.accent)),
         Span::styled(
             format!(" ({})", app.theme.mode_label()),
             Style::default().fg(t.muted),
         ),
     ]));
-    lines.push(Line::from(vec![
-        Span::styled("    workspace ", Style::default().fg(t.muted)),
+    info.push(Line::from(vec![
+        Span::styled("workspace ", Style::default().fg(t.muted)),
         Span::styled(app.cwd.display().to_string(), Style::default().fg(t.info)),
     ]));
-    lines.push(Line::from(vec![
-        Span::styled("    commands  ", Style::default().fg(t.muted)),
+    info.push(Line::from(vec![
+        Span::styled("commands  ", Style::default().fg(t.muted)),
         Span::styled(
             "/",
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
@@ -640,8 +638,8 @@ fn render_welcome_banner(lines: &mut Vec<Line<'static>>, app: &AppState, t: &The
         ),
         Span::styled(" shortcuts   ", Style::default().fg(t.text_secondary)),
     ]));
-    lines.push(Line::from(vec![
-        Span::styled("    prompt    ", Style::default().fg(t.muted)),
+    info.push(Line::from(vec![
+        Span::styled("prompt    ", Style::default().fg(t.muted)),
         Span::styled(
             "@",
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
@@ -663,14 +661,29 @@ fn render_welcome_banner(lines: &mut Vec<Line<'static>>, app: &AppState, t: &The
         ),
         Span::styled(" go back", Style::default().fg(t.text_secondary)),
     ]));
-    lines.push(Line::from(vec![
-        Span::styled("    goal      ", Style::default().fg(t.muted)),
+    info.push(Line::from(vec![
+        Span::styled("goal      ", Style::default().fg(t.muted)),
         Span::styled("/gap <goal>", Style::default().fg(t.accent)),
         Span::styled(
             "  set long-term goal",
             Style::default().fg(t.text_secondary),
         ),
     ]));
+    let mut pillars: Vec<_> = logo.into_iter().map(Line::from).collect();
+    let column = pillars.iter().map(Line::width).max().unwrap_or(0) + 4;
+    if width < column + 40 {
+        // Small terminals use the full width for the welcome text.
+        lines.extend(info.into_iter().skip(1));
+    } else {
+        let (rows, _) = wrap_styled_lines_1to1(info, width - column);
+        pillars.resize_with(rows.len().max(pillars.len()), Line::default);
+        for (left, right) in pillars.iter_mut().zip(rows) {
+            left.spans
+                .push(Span::raw(" ".repeat(column - left.width())));
+            left.spans.extend(right.spans);
+        }
+        lines.extend(pillars);
+    }
     lines.push(Line::raw(""));
 }
 
