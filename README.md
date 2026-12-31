@@ -1,0 +1,127 @@
+# Gap Harness
+
+[中文指南](README.zh-CN.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [Configuration](docs/configuration.md) · [Evidence](docs/evidence.md) · [Evaluation](evals/PLAN.md)
+
+Gap Harness is a minimal, standalone Rust coding-agent harness (~14 MiB single binary, zero C parser dependencies) for the terminal, scripts, and ACP editors.
+
+## Philosophy & Goal
+
+- **Philosophy — Thin Harness, Thick Model**: Don't bury a capable model under rigid workflow graphs, repetitive nudges, noisy background linters, or hidden heuristics. Keep the harness thin, quiet, and deterministic—provide clean primitives and ground-truth observations, and leave judgment, planning, and recovery decisions to the model.
+- **Goal — Help the Agent Complete Tasks Efficiently and Accurately**:
+  - **Efficient**: Zero-fork native workspace navigation (`read`, `glob`, `grep`, `repo_map` backed by lightweight lexical scanners), parallel conflict-free tool waves, surgical `edit` with inline `verify` and journal-backed draft `retry` (correct one field without resending code), auto-yielding long commands (`yield_ms`), Codex WebSocket connection reuse & delta continuation, and in-process concurrent / DAG `subagent` workers with worktree-safe `ContextBroker` preloading.
+  - **Accurate**: Deterministic `ProcessStatus` + Bash `PIPESTATUS` capture (catching masked pipeline failures and exit-code/output conflicts synchronously in the tool reply), hash-verified file views and atomic multi-file `edit` preflight with local `undo`, durable JSONL session journaling and crash recovery, and quiet epistemic evidence tracking that speaks up only when a prior pass loses validity or conflicts with reality.
+
+## Run it
+
+Download a Linux or Windows build from [Releases](https://github.com/bjstan1979/gap-harness/releases) and put the executable on your `PATH`. To build from source, use stable Rust and run `cargo build --release --locked` (the single binary is written to `target/release/`).
+
+On Windows, put the GNU or MSVC `.exe` in a writable folder. The first launch creates `.gap-harness` beside the `.exe`, even when started from another directory. Sign in with `/login` or edit `providers.json`. Move the whole folder to keep your settings; share only the `.exe` with colleagues. Set `GAP_HOME` to your profile directory to keep using an existing profile.
+
+**Use a trusted workspace.** Following the thin-harness boundary, the agent can execute commands and access files without interactive approval prompts. Use a restricted account or container for untrusted inputs or unattended runs. Session logs can contain sensitive tool output.
+
+```sh
+gap-harness --login codex
+gap-harness -P codex --list-models
+gap-harness -P codex "Find the cause of the failing test and verify the fix"
+```
+
+CodeBuddy supports `--login codebuddy`. For any OpenAI-compatible Chat Completions server, save the following as `~/.gap-harness/providers.json`, replace the URL and model ID, and set `MY_API_KEY` in your environment (see [docs/custom-providers.md](docs/custom-providers.md)):
+
+```json
+{
+  "providers": {
+    "team": {
+      "base_url": "https://api.example.com/v1",
+      "api_key_env": "MY_API_KEY",
+      "models": [{"id": "example-model", "context_window": 128000}]
+    }
+  }
+}
+```
+
+```sh
+gap-harness -P custom -m team/example-model
+```
+
+## Work with a session
+
+| Goal | Command |
+|---|---|
+| Continue in this directory | `gap-harness -c` |
+| Inspect uncommitted changes in TUI | `/diff` |
+| Set a persistent session goal | `/gap Preserve the public API` |
+| Browse or delete earlier sessions | `/resume` (`Tab` switches scope; press `Delete` twice to remove in place) |
+| Run headless and stream NDJSON events | `gap-harness --json -p "Run the tests and summarize failures"` |
+| Answer without model tool calls | `gap-harness --no-tools -p "Explain this text"` |
+| Run unattended with crash/outage restarts | `gap-harness --supervise --session id -p "Fix and verify tests"` |
+| Recover an interrupted run | `gap-harness --session ID --recover` |
+| Connect an ACP editor over stdio | `gap-harness --acp` |
+
+A goal set with `/gap` or `--gap-goal` persists across compaction and resume (`/gap status` to inspect, `/gap clear` to remove). When a goal is active and tools are available, the main agent gets one final goal-check request before delivering its answer (subject to turn budget): it can continue with tools, revise the answer, or approve a complete draft verbatim without regenerating it.
+
+During a turn in TUI:
+- `Enter` queues a message; `Alt+M` steers immediately; `Alt+↑` pops queued text back to the editor; `Alt+X` clears the queue.
+- `F2` cycles background job views (details → hide both → inline preview → hide preview); `/jobs` opens details directly.
+- `F3` hides or shows the live subagent status panel without stopping workers.
+- `Shift+Tab` cycles reasoning effort; `Ctrl+L` opens `/model`; `/hotkeys` lists all shortcuts; `/plugin` manages optional interactive turn plugins (see [plugins/README.md](plugins/README.md)).
+
+## Tools and execution
+
+To keep Turn-1 wire schemas lean and preserve prompt KV-cache stability, built-in tools use a two-tier face: **9 resident tools** on the wire from Turn 1, plus **11 deferred tools** named in the prompt and mounted on demand via `tool_search` (companion pairs auto-load together).
+
+<!-- root-tools -->
+| Purpose | Tools |
+|---|---|
+| Inspect files, images, repo skeleton and symbols | `read`, `glob`, `grep`, `repo_map` |
+| Create and patch files (with optional inline verify and retry) | `edit` |
+| Run commands and manage background jobs | `bash`, `bg_task` |
+| Load deferred tool schemas on demand | `tool_search` |
+| Recover archived output and history | `history_ref` |
+<!-- /root-tools -->
+
+Deferred tools (`web_fetch`, `web_search`, `skill`, `mcp_search`, `mcp_call`, `tool_register`, `script_call`, `subagent`, `update_plan`, `undo`, `schedule`) load their full schemas via `tool_search` (or automatically if invoked directly). Set `GAP_ALL_TOOLS_RESIDENT=1` to mount all built-in schemas from Turn 1. Persistent MCP servers are loaded from `~/.gap-harness/connections.json` (fallback: `~/.mcporter/mcporter.json`), direct-exec script tools live in `~/.gap-harness/tools.json`, and local `SKILL.md` skills are discovered progressively from `.agents/skills` / `~/.agents/skills` and compatible directories.
+
+### Navigation, editing, and verification
+
+- **Zero-fork navigation**: `read` supports line ranges, images, directory summaries, and `mode="outline"` (file or directory declarations via lightweight lexical scanners with line-heuristic fallback over 512 KiB). `repo_map` renders nested module layout (no `path`) or scoped symbol maps (with `path`). `grep` supports `matches`, `files`, `count`, and `symbols` (declaration-name regex up to 512 KiB/file, 32 MiB total), reports unsearched/skipped files explicitly, and supports `after` trailing context.
+- **High-precision `edit`**: Use `path` + `content` to create files (or rewrite a small file ≤120 lines / ≤16 KiB after a complete `read`, or a session-created file ≤400 lines / ≤16 KiB); use `edits` (`oldText` with optional `nearLine`, or freshly read line coordinates) for targeted patches, and `files` for up to 20 files preflight-validated before writing.
+- **Inline `verify` & draft `retry`**: Pass top-level `verify` on `edit` (with optional `verify_timeout_sec`) to run a foreground check immediately after successful writes (Bash runs inline checks with `pipefail`; failed checks leave edits on disk). When preflight or `dryRun` returns a draft ID, send `edit({"retry":"<id>","fixes":[...]})` to amend just the changed fields without resending code.
+- **Deterministic shell & background jobs**: Every recognized check or pipeline returns structured `[process ...]` metadata (exit code, signal, interruption, `PIPESTATUS` rows, and verification verdict) directly in the tool reply, flagging contradictions when exit code is `0` while output reports test failures. Foreground `bash` defaults to 120s (installs 600s, transfers/clones 1200s, max 1200s). A trailing recognized check/build/install/transfer command in a batch yields a running `bg_task` ID after 10s (`yield_ms: 0` keeps it synchronous; `edit.verify` stays synchronous). Running jobs support `status` (200 ms live CPU/RSS/I/O sampling), `wait`, `extend` (up to `hard_timeout` / `GAP_BG_TASK_MAX_SECS`, max 7 days), and `cancel`.
+- **Quiet evidence tracking**: Rather than nagging on every step, Gap keeps ordinary check results in the tool reply and only attaches a brief note when an earlier pass is invalidated externally, process status conflicts with output, or three identical foreground Bash cycles repeat. See [docs/evidence.md](docs/evidence.md).
+- **Local `undo`**: `/undo` (or double-`Esc` on an empty prompt) reverts up to 64 in-memory file edits from the current runtime (snapshots up to 2 MiB; refuses overwrite after external modification unless forced). Commit or back up important work before large changes.
+
+### Parallel waves, subagents, context, and reasoning
+
+- **Conflict-free parallel waves**: Independent reads, non-overlapping writes, and parallel shell/subagent calls execute concurrently while persisting results in exact model order.
+- **Native in-process `subagent`**: Supports 1–12 concurrent or dependency-ordered (`depends_on`) units in read-only `explore` or writable `worker` mode, synchronous (`run`) or async (`start`/`status`/`wait`/`cancel`), optional isolated Git worktrees with `auto_merge` and post-merge `verify`, and worktree-safe `ContextBroker` file preloading (so workers can edit preloaded files directly on Turn 1 without redundant re-reads). Set `GAP_DISABLE_SUBAGENTS=1` to disable delegation.
+- **Fixed reasoning effort**: `/effort status` and `Shift+Tab` control effort per model (Codex pulls live OAuth catalog levels including `ultra` / `persistent` when advertised; `default` omits `reasoning`). Effort stays fixed across steps and tool errors rather than auto-oscillating, and workers inherit it unless overridden.
+- **Lossless history & bounded compaction**: Normal turns never prune active tool results or images. Auto-compaction checkpoints a turn at most once unless real window pressure and substantial new content accumulate; `/compact-model` selects a dedicated summarizer with automatic fallback to the active model. Truncated shell outputs and large edit diffs share 32 per-session archive slots (up to 8 MiB each), recallable by byte offset or regex filter via `history_ref`. Only a provider context overflow triggers temporary reduced-history retries.
+- **Optional `@constraint` directives**: Start a prompt with consecutive `@constraint <session|turn> <all|root|worker|explore> <key> <value>` lines (use `-` to delete a slot) to pass structured user preferences across compaction, recovery, and subagent delegation without enforcing rigid tool rules.
+
+### Network resilience & observability
+
+- Shared provider retry loop (default 6 retries via `GAP_NETWORK_RETRIES`, fast-fail after 3 consecutive short connection failures via `GAP_FAST_CONNECT_RETRIES`, respecting `Retry-After`).
+- `done.telemetry` records logical request spans, `ttft_ms` vs `success_ttft_ms`, connection/TLS/backoff breakdowns, WebSocket vs SSE transport (`ws_delta`), `cachedTokensReported`, and optional `GAP_CODEX_TIMING=1` / `GAP_CODEX_PING=1` / `GAP_CACHE_TRACE=1` diagnostics. See [docs/execution-timing.md](docs/execution-timing.md) and [docs/configuration.md](docs/configuration.md).
+
+## Documentation
+
+- [中文使用指南 (README.zh-CN.md)](README.zh-CN.md) — Complete Chinese guide covering TUI controls, recovery, background tasks, alarms, MCP, and CLI worktree orchestration
+- [Configuration reference](docs/configuration.md) — Environment variables and config files
+- [Custom OpenAI-compatible providers](docs/custom-providers.md) — `providers.json`, effort mapping, local endpoints
+- [Evidence & verification model](docs/evidence.md) — `ProcessStatus`, validity states, and quiet feedback rules
+- [Execution & network timing](docs/execution-timing.md) — Telemetry spans and cache trace diagnostics
+- [Optional turn plugins](plugins/README.md) — Interactive TUI turn hooks and Speech Bridge adapter
+
+## Verify a build
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+python3 -B tests/smoke.py
+```
+
+The smoke suite uses a local scripted endpoint. See [evals/PLAN.md](evals/PLAN.md) for live model trials.
+
+[MIT license](LICENSE)

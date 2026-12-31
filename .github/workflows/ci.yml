@@ -1,0 +1,56 @@
+name: ci
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call: # by release.yml
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: cargo fmt --check
+      - run: python3 -B -m unittest discover -s evals
+      - run: python3 -B evals/bench.py --check-tasks
+      - run: python3 -B -m evals.engineering --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Check edit planning, recovery and concurrent writes
+        run: |
+          python3 -B tests/edit_planner.py
+          python3 -B tests/edit_recovery.py
+          python3 -B tests/edit_resume.py
+          python3 -B tests/edit_format.py
+          python3 -B tests/edit_load.py
+      - run: python3 -B tests/reliability.py
+      - run: python3 -B tests/resilience.py --report
+      - run: python3 tests/session_tui.py
+      - run: python3 -B tests/tui_ux.py --report
+      - run: python3 -B tests/custom_provider.py
+      - run: GAP_TEST_EXE=target/release/gap-harness python3 -B tests/no_tools.py
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      # The native smoke test: headless turns through the real shell launcher
+      # (Git Bash is preinstalled on the runner) and a bg_task round trip.
+      - run: python tests/smoke.py
+      - name: Native cmd.exe smoke
+        env:
+          GAP_WINDOWS_SHELL: cmd
+        run: python tests/smoke.py
+      - name: Native Windows PowerShell smoke
+        env:
+          GAP_WINDOWS_SHELL: powershell
+        run: python tests/smoke.py

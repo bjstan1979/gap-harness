@@ -1,0 +1,111 @@
+"""Offline CLI checks for the original-coordinate edit planner."""
+import itertools
+import tempfile
+from edit_resume import Lab, run
+
+
+def overlap(lab):
+    path = lab.wd / "sample"
+    initial = "\ufeff甲\r\nb\nc\r\nd\ne".encode()
+    expected = "\ufeff甲改\r\nB\nC\r\nD\nE".encode()
+    # All three alternatives describe the same original region. Several
+    # changed lines agree, others appear unchanged in overlapping context.
+    changes = [
+        dict(startLine=1, endLine=5, newText="甲改\nb\nC\nd\nE"),
+        dict(oldText="甲\nb\nc\nd\ne", newText="甲\nB\nc\nD\ne"),
+        dict(startLine=2, endLine=4, newText="B\nC\nd"),
+    ]
+    for i, order in enumerate(itertools.permutations(changes)):
+        path.write_bytes(initial)
+        result = run(lab, f"combined-{i}", ("read", {"path": path.name}),
+                     ("edit", {"path": path.name, "edits": list(order)}))[-1]
+        assert not result["isError"] and path.read_bytes() == expected, (result, path.read_bytes())
+    print("PASS mixed locators and EOL, all six permutations")
+
+
+def blocked(lab):
+    path = lab.wd / "sample"
+    base = "a\nb\nc\nd\n"
+    cases = [
+        ("A\nb\nC\nd", "a\nb\nconflict\nd"),
+        ("b\na\nc\nd", "a\nB\nc\nd"),
+        ("A\nb\nc", "a\nb\nC\nd"),
+    ]
+    for i, values in enumerate(cases):
+        for j, order in enumerate(itertools.permutations(values)):
+            path.write_text(base)
+            new = lab.wd / f"unpublished-{i}-{j}"
+            files = [{"path": new.name, "content": "must not appear"},
+                     {"path": path.name, "edits": [dict(startLine=1, endLine=4, newText=v) for v in order]}]
+            result = run(lab, f"blocked-{i}-{j}", ("read", {"path": path.name}),
+                         ("edit", {"files": files}))[-1]
+            assert result["isError"] and path.read_text() == base and not new.exists(), result
+    print("PASS conflicting replacements, moves, uncertain alignment, no partial writes")
+
+
+def repair(lab):
+    left, right = lab.wd / "left", lab.wd / "right"
+    left.write_text("one\ntwo\n")
+    right.write_text("repeat\nmore\nrepeat\n")
+    files = [{"path": "created", "content": "ok"},
+             {"path": "left", "edits": [{"oldText": "missing1", "newText": "ONE"},
+                                        {"oldText": "missing2", "newText": "TWO"}]},
+             {"path": "right", "edits": [{"oldText": "repeat", "newText": "done"}]}]
+    fixes = [{"file": 2, "op": 1, "oldText": "one"}, {"file": 2, "op": 2, "oldText": "two"},
+             {"file": 3, "op": 1, "nearLine": 3}]
+    result = run(lab, "repair", ("edit", {"files": files}), ("edit", {"retry": "op0", "fixes": fixes}))
+    assert [e["isError"] for e in result] == [True, False], result
+    prompt = lab.alpha.bodies()[-2]["messages"]
+    failure = next(m["content"] for m in prompt if m["role"] == "tool" and m["tool_call_id"] == "op0")
+    for label in ("file 2", "op 1", "op 2", "file 3", "Ambiguous", "fixes"):
+        assert label in failure, failure
+    assert (lab.wd / "created").read_text() == "ok"
+    assert left.read_text() == "ONE\nTWO\n" and right.read_text() == "repeat\nmore\ndone\n"
+    print("PASS three independent problems, two files, one repair request")
+
+
+def withheld(lab):
+    # Abandoned or truncated diagnostic text cannot grant read coverage.
+    for sid in ("abandoned", "bounded"):
+        target = lab.wd / sid
+        target.write_text("first\nsecret\n")
+        initial = ("read", {"path": sid, "limit": 1})
+        files = [{"path": sid, "edits": [dict(startLine=1, endLine=2, newText="new")]}]
+        if sid == "abandoned":
+            files.append({"path": sid, "content": "duplicate path"})
+        else:
+            for i in range(5):
+                path = lab.wd / f"large-{i}"
+                path.write_text(("x" * 800 + "\n") * 5)
+                files.append({"path": path.name, "edits": [dict(oldText="x" * 800, newText="y")]})
+        probe = ("edit", {"path": sid, "edits": [dict(startLine=2, newText="no")]})
+        events = run(lab, sid, initial, ("edit", {"files": files}), probe)
+        assert [e["isError"] for e in events] == [False, True, True], events
+        assert target.read_text() == "first\nsecret\n"
+        if sid == "bounded":
+            assert "Report too long" in events[1]["output"], events
+    print("PASS dropped and truncated diagnostics preserve read guards")
+
+
+def chain(lab):
+    path = lab.wd / "chain"
+    original = "group\nitem\nend\nitem\n"
+    path.write_text(original)
+    # A missing anchor can legitimately depend on an earlier change, but
+    # chaining must not silently disambiguate a separate repeated target.
+    edits = [dict(oldText="group\nitem", newText="group\nadded"),
+             dict(oldText="added", newText="updated"),
+             dict(oldText="item", newText="changed")]
+    result = run(lab, "chain", ("edit", {"path": path.name, "edits": edits}))[-1]
+    assert result["isError"] and path.read_text() == original, result
+    print("PASS ambiguous original stays blocked despite sequential interpretation")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as root:
+        lab = Lab(root)
+        overlap(lab)
+        blocked(lab)
+        repair(lab)
+        withheld(lab)
+        chain(lab)

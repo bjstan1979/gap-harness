@@ -1,0 +1,5 @@
+# Exclude Python black-box test and eval harnesses from GitHub's language bar
+# so the repository accurately reflects its 100% Rust application codebase
+# without collapsing PR diffs.
+tests/** linguist-detectable=false
+evals/** linguist-detectable=false

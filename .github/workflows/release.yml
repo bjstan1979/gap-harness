@@ -1,0 +1,81 @@
+name: release
+# Push a tag that matches the version in Cargo.toml, e.g. v0.1.0.
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64-linux }
+          - { runner: ubuntu-24.04-arm, target: aarch64-linux }
+    runs-on: ${{ matrix.runner }}
+    # An older glibc than the runner's, so that the binary runs on more systems.
+    container: rust:1-bookworm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare tag and version
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo build --release --locked
+      - name: Pack
+        env:
+          NAME: gap-harness-${{ github.ref_name }}-${{ matrix.target }}
+        run: |
+          mkdir -p "dist/$NAME"
+          cp -r target/release/gap-harness README.md README.zh-CN.md LICENSE docs "dist/$NAME/"
+          cd dist
+          tar czf "$NAME.tar.gz" "$NAME"
+          sha256sum "$NAME.tar.gz" > "$NAME.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  build-windows:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare tag and version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          if ($version -ne $env:GITHUB_REF_NAME.TrimStart('v')) { exit 1 }
+      - run: cargo build --release --locked
+      - name: Pack
+        shell: pwsh
+        run: |
+          $name = "gap-harness-$($env:GITHUB_REF_NAME)-x86_64-windows"
+          New-Item -ItemType Directory -Path "dist/$name" | Out-Null
+          Copy-Item target/release/gap-harness.exe "dist/$name/"
+          Copy-Item README.md, README.zh-CN.md, LICENSE, docs "dist/$name/" -Recurse
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Set-Content "dist/$name.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x86_64-windows
+          path: dist/*.zip*
+          if-no-files-found: error
+
+  publish:
+    needs: [build, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

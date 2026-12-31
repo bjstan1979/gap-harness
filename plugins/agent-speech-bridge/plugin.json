@@ -1,0 +1,13 @@
+{
+  "id": "agent-speech-bridge",
+  "api_version": 1,
+  "event": "turn.completed",
+  "command": ["/usr/bin/python3", "-I", "-X", "utf8", "plugin.py"],
+  "windows_command": ["${USERPROFILE}/AppData/Local/Programs/Python/Python311/python.exe", "-I", "-X", "utf8", "plugin.py"],
+  "timeout_ms": 8000,
+  "output": {
+    "name": "speech",
+    "max_chars": 400,
+    "instruction": "Completed tasks only: briefly speak outcome and next step in user's language. Online TTS: omit secrets, private data, commands and paths. Skip questions, progress and silence requests."
+  }
+}

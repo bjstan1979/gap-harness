@@ -1,0 +1,2749 @@
+//! Native in-process concurrent, async, and Critical-Path DAG subagent execution (`subagent` tool).
+//!
+//! Spawns lightweight child `AgentRuntime` instances directly inside the parent's
+//! Tokio runtime, sharing the parent's `ProviderClient` HTTP/2 connection pool
+//! (0ms startup, zero TLS re-handshake, zero auth reload):
+//! - `action = "run"` (default): synchronous concurrent fan-out or multi-stage DAG (1..12 units,
+//!   bounded concurrency tuned to upstream scaling curve).
+//! - `action = "start"`: non-blocking async spawn registered in `ChannelHub`; returns
+//!   immediately so parent work overlaps with background workers or autonomous DAGs.
+//! - `action = "status"`: 0ms status inspection of async workers.
+//! - `action = "wait"`: wait for all or next completing async worker(s), apply
+//!   serialized `auto_merge`, and collect structured results + public API outlines.
+//! - `action = "cancel"`: cancel running async worker(s) immediately.
+//! - Worktree-safe automatic context inheritance via `ContextBroker`, versioned
+//!   `SharedContract`, artifact-level upstream handoff, inherited reasoning effort,
+//!   and optional post-merge authorized `VerificationRecipe` execution.
+
+use crate::agent::channels::{AsyncWorkerOutcome, ChannelHub, PendingMerge};
+use crate::agent::context_broker::{ContextBroker, UpstreamArtifact};
+use crate::agent::execution_graph::{
+    self, ExecutionPlan, GraphUnit, MAX_GRAPH_UNITS, VerificationRecipe,
+};
+use crate::agent::fs_tools::changed_file_outline;
+use crate::agent::runner::{
+    AgentEvent, AgentRuntime, SubagentActivity, SubagentMode, SubagentStatus,
+};
+use crate::agent::session::{RunStatus, SessionStore};
+use crate::agent::tools::{ToolOutput, resolve_path};
+use crate::provider::ProviderClient;
+use crate::provider::types::{ChatMessage, Usage};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+
+#[path = "worktree_cache.rs"]
+mod worktree_cache;
+#[path = "worktree_merge.rs"]
+mod worktree_merge;
+
+const DEFAULT_EXPLORE_MAX_CALLS: u64 = 24;
+const DEFAULT_WORKER_MAX_CALLS: u64 = 60;
+const MAX_SUBAGENT_CALLS: u64 = 120;
+const MAX_OUTLINE_FILES: usize = 8;
+const MAX_OUTLINE_TOTAL_CHARS: usize = 3_200;
+
+/// Serializes `git merge` + `git worktree remove` on the parent repository so
+/// parallel workers never collide on `.git/index.lock`.
+static GIT_MERGE_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone)]
+pub struct ParentSubagentCtx {
+    pub parent_request: std::sync::Arc<str>,
+    pub constraints: super::constraints::Rules,
+    pub provider: ProviderClient,
+    pub parent_model: String,
+    pub parent_subagent_model: Option<String>,
+    pub parent_worker_model: Option<String>,
+    pub parent_fast_model: Option<String>,
+    pub parent_context_window: usize,
+    pub parent_reasoning_effort: Option<String>,
+    pub parent_session_path: PathBuf,
+    pub parent_env_context: String,
+    pub depth: u8,
+    pub channels: ChannelHub,
+    pub context_broker: ContextBroker,
+    pub parent_cancel: watch::Receiver<bool>,
+    pub events: Option<mpsc::UnboundedSender<AgentEvent>>,
+}
+
+fn compact_clip(text: &str, max_chars: usize) -> String {
+    let clean: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn short_path_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let norm = trimmed.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 2 {
+        norm
+    } else {
+        format!("…/{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    }
+}
+
+pub(crate) fn format_subagent_tool_action(name: &str, args: &Value) -> String {
+    let str_field = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default();
+    match name {
+        "read" => {
+            let path = short_path_label(str_field("path"));
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            if path.is_empty() {
+                "◈ read".into()
+            } else if offset > 1 {
+                format!("◈ read {path}:{offset}")
+            } else {
+                format!("◈ read {path}")
+            }
+        }
+        "edit" => {
+            if let Some(files) = args.get("files").and_then(Value::as_array) {
+                if files.len() == 1
+                    && let Some(p) = files[0].get("path").and_then(Value::as_str)
+                {
+                    format!("✎ edit {}", short_path_label(p))
+                } else {
+                    format!("✎ edit {} files", files.len())
+                }
+            } else if args.get("retry").and_then(Value::as_str).is_some() {
+                "✎ edit retry".into()
+            } else {
+                let path = short_path_label(str_field("path"));
+                if path.is_empty() {
+                    "✎ edit".into()
+                } else {
+                    format!("✎ edit {path}")
+                }
+            }
+        }
+        "bash" => {
+            let cmd = compact_clip(str_field("command"), 56);
+            if cmd.is_empty() {
+                "❯ bash".into()
+            } else {
+                format!("❯ bash {cmd}")
+            }
+        }
+        "grep" => {
+            let pat = compact_clip(str_field("pattern"), 32);
+            let path = short_path_label(str_field("path"));
+            match (pat.is_empty(), path.is_empty()) {
+                (true, _) => "⌕ grep".into(),
+                (false, true) => format!("⌕ grep {pat}"),
+                (false, false) => format!("⌕ grep {pat} in {path}"),
+            }
+        }
+        "glob" => {
+            let pat = compact_clip(str_field("pattern"), 40);
+            if pat.is_empty() {
+                "⌕ glob".into()
+            } else {
+                format!("⌕ glob {pat}")
+            }
+        }
+        "undo" => {
+            let path = short_path_label(str_field("path"));
+            if path.is_empty() {
+                "↶ undo".into()
+            } else {
+                format!("↶ undo {path}")
+            }
+        }
+        "bg_task" => {
+            let act = str_field("action");
+            let detail = compact_clip(
+                if str_field("command").is_empty() {
+                    str_field("id")
+                } else {
+                    str_field("command")
+                },
+                40,
+            );
+            format!("bg_task {act} {detail}").trim().to_owned()
+        }
+        "web_search" => {
+            let q = compact_clip(str_field("query"), 44);
+            if q.is_empty() {
+                "web_search".into()
+            } else {
+                format!("web_search {q}")
+            }
+        }
+        "web_fetch" => {
+            let u = compact_clip(str_field("url"), 48);
+            if u.is_empty() {
+                "web_fetch".into()
+            } else {
+                format!("web_fetch {u}")
+            }
+        }
+        "tool_search" => "⚙ tool_search".into(),
+        "history_ref" => "↺ history_ref".into(),
+        "update_plan" => "≡ update_plan".into(),
+        _ => format!("⚙ {name}"),
+    }
+}
+
+fn emit_subagent_activity(
+    events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+    activity: SubagentActivity,
+) {
+    if let Some(tx) = events {
+        let _ = tx.send(AgentEvent::SubagentUpdate(activity));
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SubagentSpec {
+    label: String,
+    prompt: String,
+    mode: SubagentMode,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    cwd: Option<String>,
+    worktree: bool,
+    auto_merge: bool,
+    branch: Option<String>,
+    context_files: Vec<String>,
+    auto_context: bool,
+    depends_on: Vec<String>,
+    produces: Vec<String>,
+    max_calls: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedBatch {
+    specs: Vec<SubagentSpec>,
+    contract: Option<Value>,
+    verify: Option<VerificationRecipe>,
+    plan: ExecutionPlan,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorktreeHandle {
+    repo_root: PathBuf,
+    cwd_prefix: PathBuf,
+    path: PathBuf,
+    branch: String,
+    base_commit: String,
+    git_dir: PathBuf,
+    parent_ref: String,
+}
+
+fn parse_string_list(v: Option<&Value>) -> Vec<String> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[derive(Default)]
+struct SharedTaskDefaults {
+    mode: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    worktree: Option<bool>,
+    auto_merge: Option<bool>,
+    context_files: Vec<String>,
+    auto_context: Option<bool>,
+}
+
+fn parse_one_spec(v: &Value, index: usize, shared: &SharedTaskDefaults) -> Result<SubagentSpec> {
+    let prompt = v
+        .get("prompt")
+        .or_else(|| v.get("task"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("subagent task #{} requires a non-empty 'prompt'", index + 1))?
+        .to_owned();
+    let explicit_mode = v
+        .get("mode")
+        .and_then(Value::as_str)
+        .or(shared.mode.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let explicit_worktree = v.get("worktree").and_then(Value::as_bool);
+    let auto_merge = v
+        .get("auto_merge")
+        .and_then(Value::as_bool)
+        .or(shared.auto_merge)
+        .unwrap_or(false);
+    // Ergonomic inference: auto_merge implies worktree=true unless explicitly disabled;
+    // worktree=true implies mode='worker' when mode is omitted (still rejects explicit mode='explore').
+    let worktree = explicit_worktree.or(shared.worktree).unwrap_or(auto_merge);
+    let mode_str = explicit_mode.unwrap_or_else(|| {
+        if worktree {
+            "worker".to_owned()
+        } else {
+            "explore".to_owned()
+        }
+    });
+    let mode = match mode_str.as_str() {
+        "explore" | "readonly" | "read_only" => SubagentMode::Explore,
+        "worker" | "write" | "coder" => SubagentMode::Worker,
+        other => bail!("Unknown subagent mode '{other}'. Use 'explore' or 'worker'."),
+    };
+    ensure!(
+        !(worktree && mode == SubagentMode::Explore),
+        "subagent worktree=true is only supported for mode='worker'"
+    );
+    ensure!(
+        !(auto_merge && !worktree),
+        "subagent auto_merge=true requires worktree=true"
+    );
+    let label = v
+        .get("name")
+        .or_else(|| v.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("sub-{}", index + 1));
+    let model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| shared.model.clone());
+    let reasoning_effort = v
+        .get("reasoning_effort")
+        .or_else(|| v.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| shared.reasoning_effort.clone());
+    let cwd = v
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let branch = v
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let mut context_files = Vec::new();
+    let mut seen = BTreeSet::new();
+    for p in parse_string_list(v.get("context_files"))
+        .into_iter()
+        .chain(shared.context_files.iter().cloned())
+    {
+        if seen.insert(p.clone()) {
+            context_files.push(p);
+        }
+    }
+    let depends_on = parse_string_list(v.get("depends_on"));
+    let produces = parse_string_list(v.get("produces"));
+    let default_calls = match mode {
+        SubagentMode::Explore => DEFAULT_EXPLORE_MAX_CALLS,
+        SubagentMode::Worker | SubagentMode::Root => DEFAULT_WORKER_MAX_CALLS,
+    };
+    let max_calls = v
+        .get("max_calls")
+        .or_else(|| v.get("maxCalls"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .unwrap_or(default_calls)
+        .min(MAX_SUBAGENT_CALLS);
+
+    Ok(SubagentSpec {
+        label,
+        prompt,
+        mode,
+        model,
+        reasoning_effort,
+        cwd,
+        worktree,
+        auto_merge,
+        branch,
+        context_files,
+        auto_context: v
+            .get("auto_context")
+            .and_then(Value::as_bool)
+            .or(shared.auto_context)
+            .unwrap_or(true),
+        depends_on,
+        produces,
+        max_calls,
+    })
+}
+
+fn parse_batch(args: &Value) -> Result<ParsedBatch> {
+    let shared = SharedTaskDefaults {
+        mode: args
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        model: args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        reasoning_effort: args
+            .get("reasoning_effort")
+            .or_else(|| args.get("effort"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        worktree: args.get("worktree").and_then(Value::as_bool),
+        auto_merge: args.get("auto_merge").and_then(Value::as_bool),
+        context_files: parse_string_list(args.get("context_files")),
+        auto_context: args.get("auto_context").and_then(Value::as_bool),
+    };
+    let specs = if let Some(arr) = args.get("tasks").and_then(Value::as_array) {
+        ensure!(!arr.is_empty(), "subagent 'tasks' array cannot be empty");
+        ensure!(
+            arr.len() <= MAX_GRAPH_UNITS,
+            "subagent accepts at most {MAX_GRAPH_UNITS} units per call"
+        );
+        arr.iter()
+            .enumerate()
+            .map(|(i, v)| parse_one_spec(v, i, &shared))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        vec![parse_one_spec(args, 0, &SharedTaskDefaults::default())?]
+    };
+    let contract = args.get("contract").filter(|v| !v.is_null()).cloned();
+    let verify = execution_graph::parse_verify_recipe(args.get("verify"))?;
+    let graph_units: Vec<GraphUnit> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| GraphUnit {
+            index: i,
+            name: s.label.clone(),
+            depends_on: s.depends_on.clone(),
+        })
+        .collect();
+    let plan = execution_graph::validate_and_score(&graph_units)?;
+    Ok(ParsedBatch {
+        specs,
+        contract,
+        verify,
+        plan,
+    })
+}
+
+pub fn resolve_fast_model(runtime_fast: Option<&str>) -> Option<String> {
+    if let Some(m) = runtime_fast.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(m.to_owned());
+    }
+    for key in ["GAP_FAST_MODEL", "GAP_EXPLORE_MODEL"] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_worker_model(runtime_worker: Option<&str>) -> Option<String> {
+    if let Some(m) = runtime_worker.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(m.to_owned());
+    }
+    if let Ok(v) = std::env::var("GAP_WORKER_MODEL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+pub fn resolve_subagent_model(runtime_subagent: Option<&str>) -> Option<String> {
+    if let Some(m) = runtime_subagent.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(m.to_owned());
+    }
+    if let Ok(v) = std::env::var("GAP_SUBAGENT_MODEL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn qualify_for_parent(chosen: String, parent: &ParentSubagentCtx) -> String {
+    if parent.provider.kind() == crate::provider::types::ProviderKind::Custom
+        && !chosen.contains('/')
+        && let Some((endpoint, _)) = parent.parent_model.split_once('/')
+    {
+        return format!("{endpoint}/{chosen}");
+    }
+    chosen
+}
+
+fn pick_model(spec: &SubagentSpec, parent: &ParentSubagentCtx) -> String {
+    if let Some(ref explicit) = spec.model {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return qualify_for_parent(trimmed.to_owned(), parent);
+        }
+    }
+    if spec.mode == SubagentMode::Worker
+        && let Some(wm) = resolve_worker_model(parent.parent_worker_model.as_deref())
+    {
+        if wm.eq_ignore_ascii_case("parent") {
+            return parent.parent_model.clone();
+        }
+        return qualify_for_parent(wm, parent);
+    }
+    if spec.mode == SubagentMode::Explore
+        && let Some(fast) = resolve_fast_model(parent.parent_fast_model.as_deref())
+    {
+        return qualify_for_parent(fast, parent);
+    }
+    if let Some(sub) = resolve_subagent_model(parent.parent_subagent_model.as_deref()) {
+        return qualify_for_parent(sub, parent);
+    }
+    parent.parent_model.clone()
+}
+
+/// Resolve explicit task > environment > parent without an adaptive effort tier.
+fn select_reasoning_effort(
+    task: Option<&str>,
+    env: Option<&str>,
+    parent: Option<&str>,
+    provider: crate::provider::types::ProviderKind,
+    model: &str,
+) -> Option<String> {
+    let requested = [task, env]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty());
+    let level = match requested.map(str::to_ascii_lowercase) {
+        Some(level) if level != "inherit" => level,
+        _ => parent?.trim().to_ascii_lowercase(),
+    };
+    match level.as_str() {
+        "" | "default" => None,
+        "off" | "none" => Some("off".into()),
+        _ => Some(crate::model_default::clamp_thinking_level(
+            provider, model, &level,
+        )),
+    }
+}
+
+fn sanitize_branch_part(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while out.contains("--") {
+        out = out.replace("--", "-");
+    }
+    out.trim_matches(['-', '.']).to_owned()
+}
+
+fn git_command(root: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(root);
+    for key in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_NAMESPACE",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = git_command(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to run git {:?}", args))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        bail!("git {} failed: {stderr}", args.join(" "));
+    }
+    Ok(String::from_utf8(out.stdout)?
+        .trim_end_matches(['\r', '\n'])
+        .to_owned())
+}
+
+fn run_git_with_identity(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut full = vec![
+        "-c",
+        "user.name=gap-harness",
+        "-c",
+        "user.email=gap-harness@local",
+    ];
+    full.extend_from_slice(args);
+    run_git(dir, &full)
+}
+
+fn worktree_parent(temp: &Path) -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let root = temp.join(format!("gap-harness-worktrees-{uid}"));
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&root)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
+        }
+        let meta = std::fs::symlink_metadata(&root)?;
+        ensure!(
+            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+            "Refusing unsafe worktree directory {}",
+            root.display()
+        );
+        Ok(root)
+    }
+    #[cfg(not(unix))]
+    {
+        let root = temp.join("gap-harness-worktrees");
+        std::fs::create_dir_all(&root)?;
+        Ok(root)
+    }
+}
+
+fn create_worktree(
+    base_dir: &Path,
+    label: &str,
+    custom_branch: Option<&str>,
+) -> Result<WorktreeHandle> {
+    let repo_root = PathBuf::from(run_git(base_dir, &["rev-parse", "--show-toplevel"])?);
+    ensure!(repo_root.is_absolute(), "invalid repository root");
+    let cwd_prefix = base_dir
+        .canonicalize()?
+        .strip_prefix(repo_root.canonicalize()?)?
+        .to_owned();
+    let base_commit = full_head(&repo_root)?;
+    let parent_ref = parent_branch(&repo_root)?;
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let clean_label = sanitize_branch_part(label);
+    let suffix = if clean_label.is_empty() {
+        short_id.to_owned()
+    } else {
+        format!("{clean_label}-{short_id}")
+    };
+    let branch = custom_branch
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("gap-sub/{suffix}"));
+    run_git(
+        &repo_root,
+        &["check-ref-format", &format!("refs/heads/{branch}")],
+    )?;
+    let wt_parent = worktree_parent(&std::env::temp_dir())?;
+    let path = wt_parent.join(format!("wt-{suffix}"));
+    let path_str = path.to_str().context("Non-UTF8 worktree path")?;
+    run_git(
+        &repo_root,
+        &["worktree", "add", "-b", &branch, path_str, &base_commit],
+    )
+    .with_context(|| {
+        format!(
+            "worktree creation failed for {branch} at {}",
+            path.display()
+        )
+    })?;
+    let git_dir = linked_git_dir(&path).with_context(|| {
+        format!(
+            "cannot identify created worktree; retained {branch} at {}",
+            path.display()
+        )
+    })?;
+    Ok(WorktreeHandle {
+        cwd_prefix,
+        parent_ref,
+        git_dir,
+        repo_root,
+        path,
+        branch,
+        base_commit,
+    })
+}
+
+fn collect_changed_outlines(worktree_path: &Path, changed_files: &[String]) -> Option<Value> {
+    let mut map = serde_json::Map::new();
+    let mut total_chars = 0usize;
+    for rel in changed_files.iter().take(MAX_OUTLINE_FILES) {
+        if total_chars >= MAX_OUTLINE_TOTAL_CHARS {
+            break;
+        }
+        let Some(outline) = changed_file_outline(&worktree_path.join(rel)) else {
+            continue;
+        };
+        let clipped = crate::agent::shell::truncate_middle(
+            outline.trim(),
+            (MAX_OUTLINE_TOTAL_CHARS - total_chars).min(800),
+        );
+        total_chars += clipped.chars().count();
+        map.insert(rel.clone(), Value::String(clipped));
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(Value::Object(map))
+    }
+}
+
+fn parent_branch(repo: &Path) -> Result<String> {
+    // Unlike a failing symbolic-ref, detached HEAD is a valid creation state.
+    run_git(repo, &["rev-parse", "--symbolic-full-name", "HEAD"])
+}
+
+fn linked_git_dir(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.join(".git").symlink_metadata()?.is_file(),
+        "expected linked worktree"
+    );
+    Ok(PathBuf::from(run_git(path, &["rev-parse", "--absolute-git-dir"])?).canonicalize()?)
+}
+
+fn full_head(dir: &Path) -> Result<String> {
+    let oid = run_git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    ensure!(
+        matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid HEAD in {}",
+        dir.display()
+    );
+    Ok(oid)
+}
+
+impl WorktreeHandle {
+    fn retained(&self, reason: &str) -> Value {
+        json!({
+            "branch": self.branch, "worktree_path": self.path, "base_commit": self.base_commit,
+            "cleaned_up": false, "error": reason,
+        })
+    }
+
+    fn inspect(&self) -> Result<(String, String)> {
+        // Git would otherwise discover an enclosing repository on a missing .git.
+        let dir = &self.path;
+        ensure!(
+            linked_git_dir(dir)? == self.git_dir,
+            "worktree registration changed"
+        );
+        worktree_merge::ensure_idle(&self.git_dir)?;
+        ensure!(
+            parent_branch(&self.repo_root)? == self.parent_ref,
+            "parent branch changed"
+        );
+        run_git(
+            &self.repo_root,
+            &["merge-base", "--is-ancestor", &self.base_commit, "HEAD"],
+        )
+        .context("parent HEAD no longer descends from worktree base")?;
+        let top = run_git(dir, &["rev-parse", "--show-toplevel"])?;
+        ensure!(
+            std::fs::canonicalize(top)? == dir.canonicalize()?,
+            "worktree root changed"
+        );
+        let common = |p: &Path| -> Result<PathBuf> {
+            Ok(p.join(run_git(p, &["rev-parse", "--git-common-dir"])?)
+                .canonicalize()?)
+        };
+        ensure!(
+            common(dir)? == common(&self.repo_root)?,
+            "worktree repository changed"
+        );
+        let reference = format!("refs/heads/{}", self.branch);
+        let registered = run_git(&self.repo_root, &["worktree", "list", "--porcelain", "-z"])?;
+        let owner = format!("branch {reference}");
+        ensure!(
+            registered.split('\0').filter(|line| *line == owner).count() == 1,
+            "worker branch has missing or multiple checkouts"
+        );
+        ensure!(
+            run_git(dir, &["symbolic-ref", "HEAD"])? == reference,
+            "worktree branch changed"
+        );
+        let head = full_head(dir)?;
+        ensure!(
+            run_git(&self.repo_root, &["rev-parse", "--verify", &reference])? == head,
+            "worktree ref changed"
+        );
+        run_git(
+            dir,
+            &["merge-base", "--is-ancestor", &self.base_commit, &head],
+        )
+        .context("worktree HEAD no longer descends from its base")?;
+        let status = run_git(
+            dir,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )?;
+        Ok((head, status))
+    }
+
+    fn check_clean(&self, expected: &str) -> Result<()> {
+        let (head, status) = self.inspect()?;
+        ensure!(
+            head == expected && status.is_empty(),
+            "worktree changed since completion"
+        );
+        Ok(())
+    }
+
+    fn cleanup(&self, expected: &str) -> Result<()> {
+        self.check_clean(expected)?;
+        // Removal may discard ignored files even without --force. Don't guess
+        // whether such files are reproducible; cache cleanup already ran.
+        ensure!(
+            run_git(
+                &self.path,
+                &["ls-files", "--others", "--ignored", "--exclude-standard"]
+            )?
+            .is_empty(),
+            "worktree contains ignored files"
+        );
+        run_git(
+            &self.repo_root,
+            &["merge-base", "--is-ancestor", expected, "HEAD"],
+        )?;
+        let path = self.path.to_str().context("non-UTF8 worktree path")?;
+        // Refuse cleanup when the index can conceal tracked modifications.
+        let flags = run_git(&self.path, &["ls-files", "-v", "-z"])?;
+        ensure!(
+            flags.split_terminator('\0').all(|s| s.starts_with("H ")),
+            "worktree has skip-worktree, assume-unchanged or unmerged entries"
+        );
+        run_git(&self.repo_root, &["worktree", "remove", path])?;
+        ensure!(
+            !self.path.try_exists()? && !self.git_dir.try_exists()?,
+            "worktree removal incomplete"
+        );
+        // Compare-and-delete: a concurrent branch update must survive cleanup.
+        run_git(
+            &self.repo_root,
+            &[
+                "update-ref",
+                "--no-deref",
+                "-d",
+                &format!("refs/heads/{}", self.branch),
+                expected,
+            ],
+        )
+        .context("worktree removed but branch cleanup failed")?;
+        Ok(())
+    }
+}
+
+type Finalized = (Value, Option<PendingMerge>, Option<Value>);
+
+fn finalize_worktree(
+    wt: &WorktreeHandle,
+    worker_name: &str,
+    auto_merge: bool,
+    status: RunStatus,
+    cancel: &watch::Receiver<bool>,
+    parent_cancel: &watch::Receiver<bool>,
+) -> Finalized {
+    let eligible =
+        || status == RunStatus::Completed && !*cancel.borrow() && !*parent_cancel.borrow();
+    let finish = || -> Result<Finalized> {
+        ensure!(
+            eligible(),
+            "worker did not complete or was cancelled; retained for inspection"
+        );
+        wt.inspect()?;
+        worktree_cache::clean_transient_worktree_artifacts(&wt.path)?;
+        let (mut head, mut changes) = wt.inspect()?;
+        if auto_merge && !changes.is_empty() {
+            ensure!(eligible(), "cancelled before staging");
+            run_git(&wt.path, &["add", "-A"])?;
+            let msg = format!("subagent({worker_name}): apply changes");
+            ensure!(eligible(), "cancelled before commit");
+            run_git_with_identity(&wt.path, &["commit", "-q", "-m", &msg])?;
+            (head, changes) = wt.inspect()?;
+            ensure!(changes.is_empty(), "worktree changed during auto-commit");
+        }
+        ensure!(eligible(), "cancelled during finalization");
+        let committed = head != wt.base_commit;
+        if !committed && changes.is_empty() {
+            wt.cleanup(&head)?;
+            return Ok((
+                json!({"branch":wt.branch,"cleaned_up":true,"changes":false}),
+                None,
+                None,
+            ));
+        }
+        let mut info = json!({
+            "branch": wt.branch, "worktree_path": wt.path, "base_commit": wt.base_commit,
+            "head_commit": head, "committed": committed, "dirty": !changes.is_empty(),
+            "cleaned_up": false,
+        });
+        if !changes.is_empty() {
+            info["uncommitted_status"] = json!(changes);
+        }
+        let mut args = vec!["diff", "--stat"];
+        let range = format!("{}..{head}", wt.base_commit);
+        if committed {
+            args.push(&range);
+        }
+        let stat = run_git(&wt.path, &args)?;
+        if !stat.is_empty() {
+            info["diff_stat"] = json!(stat);
+        }
+        let changed_files: Vec<String> = if committed {
+            run_git(&wt.path, &["diff", "--name-only", "-z", &range])?
+                .split_terminator('\0')
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !changed_files.is_empty() {
+            info["changed_files"] = json!(changed_files);
+        }
+        let outlines = collect_changed_outlines(&wt.path, &changed_files);
+        ensure!(eligible(), "cancelled before merge handoff");
+        let pending = (auto_merge && committed && changes.is_empty()).then(|| PendingMerge {
+            worker_name: worker_name.into(),
+            worktree: wt.clone(),
+            head,
+            changed_files,
+            cancel: cancel.clone(),
+            parent_cancel: parent_cancel.clone(),
+        });
+        Ok((info, pending, outlines))
+    };
+    finish().unwrap_or_else(|e| (wt.retained(&format!("{e:#}")), None, None))
+}
+
+/// Single admission point for synchronous, DAG, wait and reactive merges.
+pub fn apply_pending_merge(
+    result: &mut Value,
+    pending: PendingMerge,
+    channels: &ChannelHub,
+    current: &watch::Receiver<bool>,
+) -> bool {
+    let _guard = GIT_MERGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let wt = &pending.worktree;
+    let cancelled =
+        || *pending.cancel.borrow() || *pending.parent_cancel.borrow() || *current.borrow();
+    let merge = if result["status"] != "completed" || cancelled() {
+        Err((false, "Worker did not complete or was cancelled".to_owned()))
+    } else {
+        wt.check_clean(&pending.head)
+            .map_err(|err| (false, format!("{err:#}")))
+            .and_then(|()| {
+                worktree_merge::merge_parent(
+                    &wt.repo_root,
+                    &pending.head,
+                    &pending.worker_name,
+                    cancelled,
+                )
+            })
+    };
+    let info = &mut result["worktree"];
+    info["auto_merged"] = json!(merge.is_ok());
+    if let Err((conflict, err)) = merge {
+        info["merge_conflict"] = json!(conflict);
+        info["merge_error"] = json!(err);
+        if result["status"] == "completed" {
+            result["status"] = json!(if cancelled() { "cancelled" } else { "failed" });
+        }
+        return false;
+    }
+    match wt.cleanup(&pending.head) {
+        Ok(()) => info["cleaned_up"] = json!(true),
+        Err(err) => info["cleanup_error"] = json!(format!("{err:#}")),
+    }
+    channels.record_merged_files(&pending.changed_files);
+    let mut file_preview = pending
+        .changed_files
+        .iter()
+        .take(6)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if pending.changed_files.len() > 6 {
+        file_preview.push_str(&format!(
+            ", ... (+{} more)",
+            pending.changed_files.len() - 6
+        ));
+    }
+    channels.push_workspace_event(format!(
+        "auto-merged worker '{}' ({} file(s): {})",
+        pending.worker_name,
+        pending.changed_files.len(),
+        file_preview
+    ));
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_one_subagent(
+    spec: SubagentSpec,
+    base_cwd: PathBuf,
+    parent: ParentSubagentCtx,
+    cancel_rx: watch::Receiver<bool>,
+    worker_id: Option<String>,
+    ui_id: String,
+    contract: Option<Value>,
+    upstream: Vec<UpstreamArtifact>,
+) -> AsyncWorkerOutcome {
+    let started = Instant::now();
+    let mode_label = match spec.mode {
+        SubagentMode::Explore => "explore",
+        SubagentMode::Worker | SubagentMode::Root => "worker",
+    }
+    .to_owned();
+    let model = pick_model(&spec, &parent);
+    let emit_status = |status: SubagentStatus, action: String, tool_calls: u64, done: bool| {
+        emit_subagent_activity(
+            parent.events.as_ref(),
+            SubagentActivity {
+                id: ui_id.clone(),
+                name: spec.label.clone(),
+                mode: mode_label.clone(),
+                model: model.clone(),
+                status,
+                action,
+                tool_calls,
+                elapsed_ms: done.then(|| started.elapsed().as_millis() as u64),
+            },
+        );
+    };
+    emit_status(SubagentStatus::Running, "starting…".into(), 0, false);
+
+    let target_dir = match spec.cwd.as_deref() {
+        Some(raw) => resolve_path(&base_cwd, raw),
+        None => base_cwd.clone(),
+    };
+    if !target_dir.is_dir() {
+        let err = format!("Working directory does not exist: {}", target_dir.display());
+        emit_status(
+            SubagentStatus::Failed,
+            format!("failed: {}", compact_clip(&err, 60)),
+            0,
+            true,
+        );
+        return AsyncWorkerOutcome {
+            result: json!({
+                "name": spec.label,
+                "status": "failed",
+                "error": err,
+            }),
+            pending_merge: None,
+            pending_verify: None,
+            elapsed_s: 0.0,
+        };
+    }
+
+    let worktree = if spec.worktree {
+        emit_status(
+            SubagentStatus::Running,
+            "creating worktree…".into(),
+            0,
+            false,
+        );
+        match create_worktree(&target_dir, &spec.label, spec.branch.as_deref()) {
+            Ok(wt) => Some(wt),
+            Err(e) => {
+                let err = format!("Failed to create git worktree: {e:#}");
+                emit_status(
+                    SubagentStatus::Failed,
+                    format!("failed: {}", compact_clip(&err, 60)),
+                    0,
+                    true,
+                );
+                return AsyncWorkerOutcome {
+                    result: json!({
+                        "name": spec.label,
+                        "status": "failed",
+                        "error": err,
+                    }),
+                    pending_merge: None,
+                    pending_verify: None,
+                    elapsed_s: 0.0,
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    let run_cwd = worktree
+        .as_ref()
+        .map(|w| w.path.join(&w.cwd_prefix))
+        .unwrap_or_else(|| target_dir.clone());
+    let sub_dir = parent.parent_session_path.with_extension("subagents");
+    let _ = std::fs::create_dir_all(&sub_dir);
+    let sub_id = format!(
+        "{}-{}",
+        sanitize_branch_part(&spec.label),
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let session_path = sub_dir.join(format!("{sub_id}.jsonl"));
+    let session = match SessionStore::open_at(session_path) {
+        Ok(s) => s,
+        Err(e) => {
+            let err = format!("Cannot create subagent session: {e:#}");
+            emit_status(
+                SubagentStatus::Failed,
+                format!("failed: {}", compact_clip(&err, 60)),
+                0,
+                true,
+            );
+            let wt_info = worktree
+                .as_ref()
+                .map(|wt| wt.retained("worker startup failed"));
+            return AsyncWorkerOutcome {
+                result: json!({
+                    "name": spec.label,
+                    "status": "failed",
+                    "error": err,
+                    "worktree": wt_info,
+                }),
+                pending_merge: None,
+                pending_verify: None,
+                elapsed_s: 0.0,
+            };
+        }
+    };
+
+    let mut child = match AgentRuntime::new_subagent(
+        run_cwd.clone(),
+        model.clone(),
+        session,
+        spec.mode,
+        parent.depth + 1,
+        parent.parent_env_context.clone(),
+        spec.max_calls,
+    ) {
+        Ok(rt) => rt,
+        Err(e) => {
+            let err = format!("Cannot initialize subagent runtime: {e:#}");
+            emit_status(
+                SubagentStatus::Failed,
+                format!("failed: {}", compact_clip(&err, 60)),
+                0,
+                true,
+            );
+            let wt_info = worktree
+                .as_ref()
+                .map(|wt| wt.retained("worker startup failed"));
+            return AsyncWorkerOutcome {
+                result: json!({
+                    "name": spec.label,
+                    "status": "failed",
+                    "error": err,
+                    "worktree": wt_info,
+                }),
+                pending_merge: None,
+                pending_verify: None,
+                elapsed_s: 0.0,
+            };
+        }
+    };
+    child.constraints = parent.constraints.clone();
+    child.context_window = if model == parent.parent_model {
+        parent.parent_context_window
+    } else {
+        crate::model_default::ModelDefault::context_window_for(None, parent.provider.kind(), &model)
+    };
+    child.reasoning_effort = select_reasoning_effort(
+        spec.reasoning_effort.as_deref(),
+        std::env::var("GAP_SUBAGENT_EFFORT").ok().as_deref(),
+        parent.parent_reasoning_effort.as_deref(),
+        parent.provider.kind(),
+        &model,
+    );
+    child.telemetry = parent.channels.telemetry().clone();
+    child.actor_name = spec.label.clone();
+
+    let capsule = parent.context_broker.compose_subagent_prompt(
+        &spec.prompt,
+        &spec.context_files,
+        spec.auto_context,
+        contract.as_ref(),
+        &upstream,
+        &run_cwd,
+        &target_dir,
+        spec.worktree,
+    );
+    // Pre-populate the child's FileViewTracker with untruncated files verified
+    // against run_cwd so direct edits (including whole-file `content` rewrites)
+    // work on Turn 1 without false "never been read" rejections while retaining
+    // full hash staleness protection.
+    if !capsule.full_disk_views.is_empty() {
+        let mut views = child.views.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, bytes) in &capsule.full_disk_views {
+            views.record_preloaded(path, bytes);
+        }
+    }
+    let inherited_files = capsule.inherited_files;
+    // Keep request text out of file discovery: only the assignment may
+    // implicitly preload paths. The explicit assignment stays last.
+    let mut final_prompt = capsule.prompt;
+    if !parent.parent_request.is_empty() && !spec.prompt.contains(parent.parent_request.as_ref()) {
+        final_prompt = format!(
+            "<parent_request>\n{}\n</parent_request>\n\nApply these requirements only within the assignment below. Later user instructions take precedence.\n\n{final_prompt}",
+            parent.parent_request
+        );
+    }
+    if spec.worktree && spec.auto_merge {
+        final_prompt = format!(
+            "[Harness: isolated auto_merge worktree — use relative paths inside your working directory; the harness automatically removes transient caches (e.g. __pycache__), commits, and merges your changes.]\n\n{final_prompt}"
+        );
+    } else if spec.worktree {
+        final_prompt = format!(
+            "[Harness: isolated git worktree — use relative paths inside your working directory so all edits stay isolated in this worktree.]\n\n{final_prompt}"
+        );
+    }
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let channels_for_telemetry = parent.channels.clone();
+    let parent_events_for_child = parent.events.clone();
+    let ui_id_for_child = ui_id.clone();
+    let label_for_child = spec.label.clone();
+    let mode_for_child = mode_label.clone();
+    let model_for_child = model.clone();
+    let usage_collector = tokio::spawn(async move {
+        #[derive(PartialEq, Eq)]
+        enum Phase {
+            Idle,
+            Thinking,
+            Writing,
+            Tool,
+        }
+        let mut total = Usage::default();
+        let mut requests = 0u64;
+        let mut tool_calls = 0u64;
+        let mut last_error: Option<String> = None;
+        let mut phase = Phase::Idle;
+        let emit_child = |action: String, calls: u64| {
+            emit_subagent_activity(
+                parent_events_for_child.as_ref(),
+                SubagentActivity {
+                    id: ui_id_for_child.clone(),
+                    name: label_for_child.clone(),
+                    mode: mode_for_child.clone(),
+                    model: model_for_child.clone(),
+                    status: SubagentStatus::Running,
+                    action,
+                    tool_calls: calls,
+                    elapsed_ms: None,
+                },
+            );
+        };
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                AgentEvent::Usage { usage, .. } => {
+                    total.add(&usage);
+                    requests += 1;
+                }
+                AgentEvent::ThinkingDelta(_) => {
+                    if phase != Phase::Thinking {
+                        phase = Phase::Thinking;
+                        emit_child("thinking…".into(), tool_calls);
+                    }
+                }
+                AgentEvent::TextDelta(_) => {
+                    if phase != Phase::Writing {
+                        phase = Phase::Writing;
+                        emit_child("writing response…".into(), tool_calls);
+                    }
+                }
+                AgentEvent::ToolCallStart { name, args, .. } => {
+                    phase = Phase::Tool;
+                    let action = format_subagent_tool_action(&name, &args);
+                    if let Some(ref wid) = worker_id {
+                        channels_for_telemetry.update_worker_activity(
+                            wid,
+                            tool_calls,
+                            action.clone(),
+                        );
+                    }
+                    emit_child(action, tool_calls);
+                }
+                AgentEvent::ToolCallEnd { name, is_error, .. } => {
+                    tool_calls += 1;
+                    phase = Phase::Idle;
+                    let status = if is_error { "err" } else { "ok" };
+                    let icon = if is_error { "✗" } else { "✓" };
+                    if let Some(ref wid) = worker_id {
+                        channels_for_telemetry.update_worker_activity(
+                            wid,
+                            tool_calls,
+                            format!("last: {name} ({status})"),
+                        );
+                    }
+                    emit_child(format!("{icon} {name} · thinking…"), tool_calls);
+                }
+                AgentEvent::Retry(note) => {
+                    phase = Phase::Idle;
+                    emit_child(format!("retrying: {}", compact_clip(&note, 60)), tool_calls);
+                }
+                AgentEvent::Error(e) => {
+                    emit_child(format!("error: {}", compact_clip(&e, 60)), tool_calls);
+                    last_error = Some(e);
+                }
+                _ => {}
+            }
+        }
+        (total, requests, tool_calls, last_error)
+    });
+
+    let direct_ignored = if worktree.is_none() && spec.mode == SubagentMode::Worker {
+        Some(crate::gap::evidence::ignored_directories(&base_cwd))
+    } else {
+        None
+    };
+    let pre_direct_snap = direct_ignored
+        .as_ref()
+        .map(|ignored| crate::gap::workspace::Workspace::capture(&base_cwd, ignored));
+
+    let run_res =
+        Box::pin(child.run_turn(&parent.provider, final_prompt, ev_tx, cancel_rx.clone())).await;
+    let (usage, requests, tool_calls, last_error) = usage_collector
+        .await
+        .unwrap_or_else(|_| (Usage::default(), 0, 0, None));
+
+    let answer = extract_last_assistant_text(&child.session);
+    let direct_modified: Vec<String> = if worktree.is_none() && spec.mode == SubagentMode::Worker {
+        let raw_mods = collect_session_edited_paths(&child.session.entries);
+        let base_canon = std::fs::canonicalize(&base_cwd).unwrap_or_else(|_| base_cwd.clone());
+        let mut rels = Vec::new();
+        for p in raw_mods {
+            let abs = resolve_path(&run_cwd, &p);
+            let abs_canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+            if let Ok(rel) = abs_canon.strip_prefix(&base_canon) {
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                if !norm.is_empty() && !rels.contains(&norm) {
+                    rels.push(norm);
+                }
+            }
+        }
+        if let (Some(pre_snap), Some(ignored)) = (pre_direct_snap.as_ref(), direct_ignored.as_ref())
+        {
+            let post_snap = crate::gap::workspace::Workspace::capture(&base_cwd, ignored);
+            for changed in pre_snap.changes(&post_snap) {
+                let norm = changed.to_string_lossy().replace('\\', "/");
+                if !norm.is_empty() && !rels.contains(&norm) {
+                    rels.push(norm);
+                }
+            }
+        }
+        if !rels.is_empty() {
+            parent.channels.record_merged_files(&rels);
+        }
+        rels
+    } else {
+        Vec::new()
+    };
+    let (wt_info, pending_merge, mut outlines) = match worktree.as_ref() {
+        Some(wt) => {
+            emit_status(
+                SubagentStatus::Running,
+                if spec.auto_merge {
+                    "merging worktree…".into()
+                } else {
+                    "finalizing worktree…".into()
+                },
+                tool_calls,
+                false,
+            );
+            let (mut info, mut pending, outs) = finalize_worktree(
+                wt,
+                &spec.label,
+                spec.auto_merge,
+                run_res.as_ref().copied().unwrap_or(RunStatus::Failed),
+                &cancel_rx,
+                &parent.parent_cancel,
+            );
+            if let Some(merge) = pending.as_mut() {
+                let parent = base_cwd.canonicalize().unwrap_or_else(|_| base_cwd.clone());
+                let root = wt
+                    .repo_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| wt.repo_root.clone());
+                for file in &mut merge.changed_files {
+                    let absolute = root.join(&*file);
+                    *file = absolute
+                        .strip_prefix(&parent)
+                        .unwrap_or(&absolute)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                }
+                if !merge.changed_files.is_empty() {
+                    info["changed_files"] = json!(merge.changed_files);
+                }
+            }
+            (Some(info), pending, outs)
+        }
+        None => {
+            let outs = if !direct_modified.is_empty() {
+                collect_changed_outlines(&base_cwd, &direct_modified)
+            } else {
+                None
+            };
+            (None, None, outs)
+        }
+    };
+    if outlines.is_none() && !spec.produces.is_empty() {
+        outlines = collect_changed_outlines(&run_cwd, &spec.produces);
+    }
+    let elapsed_s = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+
+    let (status_str, error_msg) = match run_res {
+        Ok(RunStatus::Completed) => ("completed", None),
+        Ok(RunStatus::BudgetExhausted) => ("budget_exhausted", last_error),
+        Ok(RunStatus::Cancelled) => ("cancelled", Some("cancelled".into())),
+        Ok(RunStatus::Interrupted) => ("interrupted", last_error),
+        Ok(RunStatus::Failed) | Ok(RunStatus::Running) => ("failed", last_error),
+        Err(e) => ("failed", Some(format!("{e:#}"))),
+    };
+
+    let mut out = json!({
+        "name": spec.label,
+        "mode": match spec.mode {
+            SubagentMode::Explore => "explore",
+            SubagentMode::Worker | SubagentMode::Root => "worker",
+        },
+        "model": model,
+        "status": status_str,
+        "elapsed_s": elapsed_s,
+        "requests": requests,
+        "tool_calls": tool_calls,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cached_tokens": usage.cached_tokens,
+        "result": answer,
+    });
+    if !inherited_files.is_empty() {
+        out["inherited_context_files"] = json!(inherited_files);
+    }
+    if !direct_modified.is_empty() {
+        out["modified_files"] = json!(direct_modified);
+    }
+    if let Some(err) = error_msg {
+        out["error"] = json!(err);
+    }
+    if let Some(wt) = wt_info {
+        if let Some(error) = wt.get("error")
+            && status_str == "completed"
+        {
+            out["status"] = json!(if *cancel_rx.borrow() || *parent.parent_cancel.borrow() {
+                "cancelled"
+            } else {
+                "failed"
+            });
+            out["error"] = error.clone();
+        }
+        out["worktree"] = wt;
+    }
+    if let Some(outs) = outlines {
+        out["outlines"] = outs;
+    }
+    let final_status_str = out["status"].as_str().unwrap_or("completed");
+    let changed_count = pending_merge
+        .as_ref()
+        .map(|m| m.changed_files.len())
+        .unwrap_or(direct_modified.len());
+    let (final_status, final_action) = match final_status_str {
+        "completed" => (
+            SubagentStatus::Completed,
+            if changed_count > 0 {
+                format!("done ({changed_count} file(s))")
+            } else {
+                "done".into()
+            },
+        ),
+        "cancelled" => (SubagentStatus::Cancelled, "cancelled".into()),
+        _ => {
+            let err = out["error"].as_str().unwrap_or(final_status_str);
+            (
+                SubagentStatus::Failed,
+                format!("failed: {}", compact_clip(err, 60)),
+            )
+        }
+    };
+    emit_status(final_status, final_action, tool_calls, true);
+    AsyncWorkerOutcome {
+        result: out,
+        pending_merge,
+        pending_verify: None,
+        elapsed_s,
+    }
+}
+
+fn extract_last_assistant_text(session: &SessionStore) -> String {
+    let mut texts: Vec<&str> = Vec::new();
+    for entry in &session.entries {
+        if let crate::agent::session::SessionPayload::Message {
+            message: ChatMessage::Assistant { content, .. },
+        } = &entry.payload
+        {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                texts.push(content.as_str());
+            }
+        }
+    }
+    let Some(&last) = texts.last() else {
+        return String::new();
+    };
+    let last_chars = last.trim().chars().count();
+    // If the final turn is only a brief closing confirmation while an earlier
+    // assistant message carried the substantive report, preserve both so the
+    // parent agent does not lose key findings.
+    if last_chars < 240 && texts.len() >= 2 {
+        if let Some(&substantive) = texts[..texts.len() - 1].iter().rev().find(|t| {
+            let n = t.trim().chars().count();
+            n >= 240 && n > last_chars.saturating_mul(2)
+        }) {
+            return format!("{substantive}\n\n{last}");
+        }
+    }
+    last.to_owned()
+}
+
+fn collect_session_edited_paths(entries: &[crate::agent::session::SessionEntry]) -> Vec<String> {
+    use crate::agent::session::SessionPayload;
+    let mut paths = Vec::new();
+    let mut calls = &[][..];
+    for (index, entry) in entries.iter().enumerate() {
+        match &entry.payload {
+            SessionPayload::Message {
+                message: ChatMessage::Assistant { tool_calls, .. },
+            } => calls = tool_calls.as_slice(),
+            SessionPayload::Message {
+                message:
+                    ChatMessage::Tool {
+                        tool_call_id,
+                        tool_name,
+                        content,
+                        is_error,
+                        ..
+                    },
+            } if tool_name == "edit" => {
+                let applied =
+                    !*is_error || crate::gap::evidence::split_verification(content).is_some();
+                if !applied {
+                    continue;
+                }
+                let Some(call) = calls
+                    .iter()
+                    .find(|c| c.id == *tool_call_id && c.name == "edit")
+                else {
+                    continue;
+                };
+                let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
+                    continue;
+                };
+                let args = if !args["retry"].is_null() {
+                    let Ok(resolved) = crate::agent::edit_retry::resolve(&entries[..index], &args)
+                    else {
+                        continue;
+                    };
+                    resolved
+                } else {
+                    args
+                };
+                let is_dry_run = args
+                    .get("dryRun")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| args.get("dry_run"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if is_dry_run {
+                    continue;
+                }
+                for p in crate::gap::evidence::write_edit_paths(&args) {
+                    if !paths.iter().any(|existing| existing == p) {
+                        paths.push(p.to_owned());
+                    }
+                }
+            }
+            SessionPayload::WorkerChanges { paths: merged } => {
+                for p in merged {
+                    if !paths.iter().any(|existing| existing == p) {
+                        paths.push(p.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    paths
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_one_subagent_boxed(
+    spec: SubagentSpec,
+    base_cwd: PathBuf,
+    parent: ParentSubagentCtx,
+    cancel_rx: watch::Receiver<bool>,
+    worker_id: Option<String>,
+    ui_id: String,
+    contract: Option<Value>,
+    upstream: Vec<UpstreamArtifact>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = AsyncWorkerOutcome> + Send>> {
+    Box::pin(run_one_subagent(
+        spec, base_cwd, parent, cancel_rx, worker_id, ui_id, contract, upstream,
+    ))
+}
+
+struct GraphExecutionResult {
+    outcomes: Vec<AsyncWorkerOutcome>,
+    verification: Option<Value>,
+    pending_verify: Option<VerificationRecipe>,
+}
+
+pub enum ParentSubagentActionResult {
+    Wait {
+        outcomes: Vec<AsyncWorkerOutcome>,
+        still_running: usize,
+    },
+    Run {
+        outcomes: Vec<AsyncWorkerOutcome>,
+        verification: Option<Value>,
+        pending_verify: Option<VerificationRecipe>,
+    },
+}
+
+fn build_upstream_artifact(spec: &SubagentSpec, result: &Value) -> UpstreamArtifact {
+    let status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed")
+        .to_owned();
+    let mut changed_files: Vec<String> = result
+        .pointer("/worktree/changed_files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if changed_files.is_empty() {
+        changed_files = spec.produces.clone();
+    }
+    let outlines = result.get("outlines").cloned();
+    let summary = result
+        .get("result")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    UpstreamArtifact {
+        unit_name: spec.label.clone(),
+        status,
+        changed_files,
+        outlines,
+        summary,
+    }
+}
+
+/// Only a successful unit can unlock dependent work. The speculative path
+/// deliberately leaves the pending merge to the accepted tool batch.
+fn settle_graph_unit(
+    outcome: &mut AsyncWorkerOutcome,
+    merge_on_complete: bool,
+    channels: &ChannelHub,
+    cancel: &watch::Receiver<bool>,
+) -> bool {
+    if merge_on_complete && let Some(pending) = outcome.pending_merge.take() {
+        return apply_pending_merge(&mut outcome.result, pending, channels, cancel);
+    }
+    outcome.result["status"] == "completed" && !*cancel.borrow()
+}
+
+/// Critical-Path DAG executor: dispatches ready units sorted by descending remaining
+/// critical-path depth `L(i)` up to `max_concurrent_units()`, auto-merges completed
+/// worktrees so downstream waves branch from updated HEAD, unlocks dependents with
+/// zero parent round-trips, and optionally runs a post-merge authorized `verify` recipe.
+async fn execute_batch_graph(
+    batch: ParsedBatch,
+    cwd: PathBuf,
+    parent: ParentSubagentCtx,
+    cancel_rx: watch::Receiver<bool>,
+    merge_on_complete: bool,
+    progress_worker_id: Option<String>,
+) -> GraphExecutionResult {
+    let n = batch.specs.len();
+    let max_conc = execution_graph::max_concurrent_units();
+    let mut outcomes: Vec<Option<AsyncWorkerOutcome>> = (0..n).map(|_| None).collect();
+    let mut artifacts: HashMap<usize, UpstreamArtifact> = HashMap::new();
+    let mut unit_ok: Vec<Option<bool>> = vec![None; n];
+    let mut remaining_deps: Vec<usize> = batch.plan.dep_indices.iter().map(Vec::len).collect();
+    let mut ready: Vec<usize> = (0..n).filter(|&i| remaining_deps[i] == 0).collect();
+    let ui_ids: Vec<String> = (0..n)
+        .map(|_| format!("s-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]))
+        .collect();
+    for (idx, spec) in batch.specs.iter().enumerate() {
+        if remaining_deps[idx] > 0 {
+            let deps: Vec<&str> = batch.plan.dep_indices[idx]
+                .iter()
+                .map(|&d| batch.specs[d].label.as_str())
+                .collect();
+            let mode = match spec.mode {
+                SubagentMode::Explore => "explore",
+                SubagentMode::Worker | SubagentMode::Root => "worker",
+            };
+            emit_subagent_activity(
+                parent.events.as_ref(),
+                SubagentActivity {
+                    id: ui_ids[idx].clone(),
+                    name: spec.label.clone(),
+                    mode: mode.into(),
+                    model: pick_model(spec, &parent),
+                    status: SubagentStatus::Queued,
+                    action: format!("waiting on {}", deps.join(", ")),
+                    tool_calls: 0,
+                    elapsed_ms: None,
+                },
+            );
+        }
+    }
+    let mut running_names: HashMap<usize, String> = HashMap::new();
+    let mut done_count: usize = 0;
+
+    let mut join_set: JoinSet<(usize, AsyncWorkerOutcome)> = JoinSet::new();
+
+    let sort_ready = |list: &mut Vec<usize>, priorities: &[u32]| {
+        list.sort_by(|&a, &b| priorities[b].cmp(&priorities[a]).then_with(|| a.cmp(&b)));
+    };
+    sort_ready(&mut ready, &batch.plan.priorities);
+
+    let spawn_ready = |ready: &mut Vec<usize>,
+                       join_set: &mut JoinSet<(usize, AsyncWorkerOutcome)>,
+                       running_names: &mut HashMap<usize, String>,
+                       artifacts: &HashMap<usize, UpstreamArtifact>| {
+        while join_set.len() < max_conc && !ready.is_empty() {
+            let idx = ready.remove(0);
+            let spec = batch.specs[idx].clone();
+            let upstream: Vec<UpstreamArtifact> = batch.plan.dep_indices[idx]
+                .iter()
+                .filter_map(|dep_i| artifacts.get(dep_i).cloned())
+                .collect();
+            running_names.insert(idx, spec.label.clone());
+            let cwd_buf = cwd.clone();
+            let parent_clone = parent.clone();
+            let cancel = cancel_rx.clone();
+            let contract = batch.contract.clone();
+            let ui_id = ui_ids[idx].clone();
+            join_set.spawn(async move {
+                let outcome = run_one_subagent_boxed(
+                    spec,
+                    cwd_buf,
+                    parent_clone,
+                    cancel,
+                    None,
+                    ui_id,
+                    contract,
+                    upstream,
+                )
+                .await;
+                (idx, outcome)
+            });
+        }
+    };
+
+    spawn_ready(&mut ready, &mut join_set, &mut running_names, &artifacts);
+    if let Some(ref wid) = progress_worker_id {
+        let active: Vec<String> = running_names.values().cloned().collect();
+        parent.channels.update_worker_activity(
+            wid,
+            done_count as u64,
+            format!("{done_count}/{n} done; running: {}", active.join(", ")),
+        );
+    }
+
+    let mut join_errors: Vec<String> = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        let (idx, mut outcome) = match joined {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Record panic/abort error instead of discarding it silently.
+                join_errors.push(err.to_string());
+                continue;
+            }
+        };
+        running_names.remove(&idx);
+        done_count += 1;
+
+        let clean = settle_graph_unit(
+            &mut outcome,
+            merge_on_complete,
+            &parent.channels,
+            &cancel_rx,
+        );
+        unit_ok[idx] = Some(clean);
+        artifacts.insert(
+            idx,
+            build_upstream_artifact(&batch.specs[idx], &outcome.result),
+        );
+        outcomes[idx] = Some(outcome);
+
+        // Unlock downstream units whose dependencies all settled.
+        let mut queue_check: Vec<usize> = batch.plan.dependents[idx].clone();
+        while let Some(dep_target) = queue_check.pop() {
+            if outcomes[dep_target].is_some() {
+                continue;
+            }
+            if remaining_deps[dep_target] > 0 {
+                remaining_deps[dep_target] -= 1;
+            }
+            if remaining_deps[dep_target] == 0 {
+                let failed_dep = batch.plan.dep_indices[dep_target]
+                    .iter()
+                    .find(|&&d| unit_ok[d] != Some(true))
+                    .map(|&d| batch.specs[d].label.clone());
+                if let Some(bad_name) = failed_dep {
+                    unit_ok[dep_target] = Some(false);
+                    done_count += 1;
+                    let mode = match batch.specs[dep_target].mode {
+                        SubagentMode::Explore => "explore",
+                        SubagentMode::Worker | SubagentMode::Root => "worker",
+                    };
+                    emit_subagent_activity(
+                        parent.events.as_ref(),
+                        SubagentActivity {
+                            id: ui_ids[dep_target].clone(),
+                            name: batch.specs[dep_target].label.clone(),
+                            mode: mode.into(),
+                            model: pick_model(&batch.specs[dep_target], &parent),
+                            status: SubagentStatus::Skipped,
+                            action: format!("skipped ({bad_name} failed)"),
+                            tool_calls: 0,
+                            elapsed_ms: Some(0),
+                        },
+                    );
+                    outcomes[dep_target] = Some(AsyncWorkerOutcome {
+                        result: json!({
+                            "name": batch.specs[dep_target].label,
+                            "status": "skipped",
+                            "error": format!("Skipped because upstream dependency '{bad_name}' failed or had a merge conflict"),
+                        }),
+                        pending_merge: None,
+                        pending_verify: None,
+                        elapsed_s: 0.0,
+                    });
+                    // Propagate skip downstream.
+                    for &next_child in &batch.plan.dependents[dep_target] {
+                        queue_check.push(next_child);
+                    }
+                } else {
+                    ready.push(dep_target);
+                }
+            }
+        }
+
+        sort_ready(&mut ready, &batch.plan.priorities);
+        if !*cancel_rx.borrow() {
+            spawn_ready(&mut ready, &mut join_set, &mut running_names, &artifacts);
+        }
+        if let Some(ref wid) = progress_worker_id {
+            let active: Vec<String> = running_names.values().cloned().collect();
+            let detail = if active.is_empty() {
+                format!("{done_count}/{n} done")
+            } else {
+                format!("{done_count}/{n} done; running: {}", active.join(", "))
+            };
+            parent
+                .channels
+                .update_worker_activity(wid, done_count as u64, detail);
+        }
+    }
+
+    let final_outcomes: Vec<AsyncWorkerOutcome> = outcomes
+        .into_iter()
+        .enumerate()
+        .map(|(i, opt)| {
+            opt.unwrap_or_else(|| {
+                let mode = match batch.specs[i].mode {
+                    SubagentMode::Explore => "explore",
+                    SubagentMode::Worker | SubagentMode::Root => "worker",
+                };
+                let emit_missing = |status: SubagentStatus, action: &str| {
+                    emit_subagent_activity(
+                        parent.events.as_ref(),
+                        SubagentActivity {
+                            id: ui_ids[i].clone(),
+                            name: batch.specs[i].label.clone(),
+                            mode: mode.into(),
+                            model: pick_model(&batch.specs[i], &parent),
+                            status,
+                            action: action.into(),
+                            tool_calls: 0,
+                            elapsed_ms: Some(0),
+                        },
+                    );
+                };
+                if running_names.contains_key(&i) {
+                    emit_missing(SubagentStatus::Failed, "aborted unexpectedly");
+                    let detail = if join_errors.is_empty() {
+                        "Subagent task panicked or aborted unexpectedly".to_owned()
+                    } else {
+                        format!(
+                            "Subagent task panicked or aborted unexpectedly: {}",
+                            join_errors.join("; ")
+                        )
+                    };
+                    AsyncWorkerOutcome {
+                        result: json!({
+                            "name": batch.specs[i].label,
+                            "status": "failed",
+                            "error": detail,
+                        }),
+                        pending_merge: None,
+                        pending_verify: None,
+                        elapsed_s: 0.0,
+                    }
+                } else if !join_errors.is_empty() && !*cancel_rx.borrow() {
+                    emit_missing(SubagentStatus::Skipped, "skipped (upstream aborted)");
+                    AsyncWorkerOutcome {
+                        result: json!({"name":batch.specs[i].label,"status":"skipped","error":"Upstream subagent panicked or aborted"}),
+                        pending_merge:None,pending_verify:None,elapsed_s:0.0,
+                    }
+                } else {
+                    emit_missing(SubagentStatus::Cancelled, "cancelled");
+                    AsyncWorkerOutcome {
+                        result: json!({
+                            "name": batch.specs[i].label,
+                            "status": "cancelled",
+                            "error": "Not started due to cancellation",
+                        }),
+                        pending_merge: None,
+                        pending_verify: None,
+                        elapsed_s: 0.0,
+                    }
+                }
+            })
+        })
+        .collect();
+
+    // Hand off optional post-merge VerificationRecipe to the parent runtime so
+    // live evidence, persisted budget reservation, and pre-verify
+    // workspace baseline are enforced right before executing the shell command.
+    let (verification, pending_verify) = if let Some(ref recipe) = batch.verify {
+        let all_clean = unit_ok.iter().all(|&ok| ok == Some(true));
+        if !all_clean {
+            (
+                Some(json!({
+                    "command": recipe.command,
+                    "skipped": true,
+                    "reason": "Skipped because one or more units did not complete or merge cleanly",
+                })),
+                None,
+            )
+        } else if *cancel_rx.borrow() {
+            (
+                Some(json!({
+                    "command": recipe.command,
+                    "skipped": true,
+                    "reason": "Cancelled before verification",
+                })),
+                None,
+            )
+        } else {
+            (None, Some(recipe.clone()))
+        }
+    } else {
+        (None, None)
+    };
+
+    GraphExecutionResult {
+        outcomes: final_outcomes,
+        verification,
+        pending_verify,
+    }
+}
+
+#[cfg(test)]
+/// Finalize deferred outcomes (running serialized `auto_merge` if requested) and format JSON.
+pub fn finalize_outcomes(
+    mut outcomes: Vec<AsyncWorkerOutcome>,
+    channels: &ChannelHub,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<String> {
+    let mut results = Vec::with_capacity(outcomes.len());
+    for outcome in &mut outcomes {
+        if let Some(pending) = outcome.pending_merge.take() {
+            apply_pending_merge(&mut outcome.result, pending, channels, cancel_rx);
+        }
+        results.push(outcome.result.clone());
+    }
+    if results.len() == 1 {
+        Ok(serde_json::to_string_pretty(&results[0])?)
+    } else {
+        Ok(serde_json::to_string_pretty(
+            &json!({ "results": results }),
+        )?)
+    }
+}
+
+pub async fn execute_parent_owned(
+    call_id: &str,
+    args: &Value,
+    cwd: &Path,
+    parent: &ParentSubagentCtx,
+    mut cancel_rx: watch::Receiver<bool>,
+    events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+) -> Result<ParentSubagentActionResult> {
+    ensure!(
+        parent.depth < 1,
+        "Nested subagent calls are disabled; execute the assigned task directly."
+    );
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("run")
+        .trim()
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "wait" => {
+            let ids = parse_string_list(args.get("ids"));
+            let filter = (!ids.is_empty()).then_some(ids.as_slice());
+            let wait_all = args
+                .get("wait_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let timeout_secs = args.get("timeout").and_then(Value::as_u64).unwrap_or(300);
+            if let Some(tx) = events {
+                let _ = tx.send(AgentEvent::ToolProgress {
+                    id: call_id.to_owned(),
+                    tail: "Waiting for async subagent worker(s)...".into(),
+                });
+            }
+            let (mut outcomes, still_running) = parent
+                .channels
+                .wait_workers(filter, wait_all, timeout_secs, &mut cancel_rx)
+                .await?;
+            for outcome in &mut outcomes {
+                if let Some(pending) = outcome.pending_merge.take() {
+                    apply_pending_merge(&mut outcome.result, pending, &parent.channels, &cancel_rx);
+                }
+            }
+            Ok(ParentSubagentActionResult::Wait {
+                outcomes,
+                still_running,
+            })
+        }
+        "run" => {
+            let batch = parse_batch(args)?;
+            let count = batch.specs.len();
+            if let Some(tx) = events {
+                let names: Vec<&str> = batch.specs.iter().map(|s| s.label.as_str()).collect();
+                let _ = tx.send(AgentEvent::ToolProgress {
+                    id: call_id.to_owned(),
+                    tail: format!(
+                        "Running {count} in-process subagent(s): {}",
+                        names.join(", ")
+                    ),
+                });
+            }
+            let graph_res = execute_batch_graph(
+                batch,
+                cwd.to_path_buf(),
+                parent.clone(),
+                cancel_rx,
+                true,
+                None,
+            )
+            .await;
+            Ok(ParentSubagentActionResult::Run {
+                outcomes: graph_res.outcomes,
+                verification: graph_res.verification,
+                pending_verify: graph_res.pending_verify,
+            })
+        }
+        other => bail!("Parent-owned subagent execution does not support action '{other}'."),
+    }
+}
+
+/// Judge completed/collected outcomes, not start acknowledgements or status snapshots.
+pub(super) fn result_is_error(result: &Value) -> bool {
+    let status_bad = result["status"].as_str().is_some_and(|s| s != "completed");
+    let worktree = &result["worktree"];
+    status_bad
+        || !result["error"].is_null()
+        || !worktree["merge_error"].is_null()
+        || worktree["merge_conflict"] == true
+        || result["results"]
+            .as_array()
+            .is_some_and(|children| children.iter().any(result_is_error))
+}
+
+pub async fn execute(
+    call_id: &str,
+    args: &Value,
+    cwd: &Path,
+    parent: &ParentSubagentCtx,
+    cancel_rx: watch::Receiver<bool>,
+    events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+) -> Result<ToolOutput> {
+    ensure!(
+        parent.depth < 1,
+        "Nested subagent calls are disabled; execute the assigned task directly."
+    );
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("run")
+        .trim()
+        .to_ascii_lowercase();
+
+    let result = match action.as_str() {
+        "status" | "cancel" => {
+            let ids = parse_string_list(args.get("ids"));
+            let filter = (!ids.is_empty()).then_some(ids.as_slice());
+            if action == "status" {
+                parent.channels.worker_status_json(filter)
+            } else {
+                parent.channels.cancel_workers(filter)
+            }
+        }
+        "start" => {
+            let batch = parse_batch(args)?;
+            // If the batch uses DAG dependencies or a post-merge verification recipe,
+            // run it as a single autonomous Critical-Path DAG coordinator in background
+            // so waves unlock with zero parent round-trips and verification runs on merge.
+            if batch.plan.has_dependencies || batch.verify.is_some() {
+                let id = format!("dag-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                let unit_names: Vec<String> = batch.specs.iter().map(|s| s.label.clone()).collect();
+                let label = format!("dag({} units)", batch.specs.len());
+                let worker_cancel = parent.channels.register_worker(
+                    id.clone(),
+                    label.clone(),
+                    "dag".into(),
+                    parent.parent_model.clone(),
+                );
+                let cwd_buf = cwd.to_path_buf();
+                let parent_clone = parent.clone();
+                let id_for_task = id.clone();
+                let label_for_task = label.clone();
+                let started_at = Instant::now();
+                tokio::spawn(async move {
+                    let graph_res = execute_batch_graph(
+                        batch,
+                        cwd_buf,
+                        parent_clone.clone(),
+                        worker_cancel,
+                        true,
+                        Some(id_for_task.clone()),
+                    )
+                    .await;
+                    let results: Vec<Value> =
+                        graph_res.outcomes.into_iter().map(|o| o.result).collect();
+                    let all_ok = results
+                        .iter()
+                        .all(|r| r.get("status").and_then(Value::as_str) == Some("completed"));
+                    let mut payload = json!({
+                        "name": label_for_task,
+                        "mode": "dag",
+                        "status": if all_ok { "completed" } else { "partial" },
+                        "results": results,
+                    });
+                    if let Some(v) = graph_res.verification {
+                        payload["verification"] = v;
+                    }
+                    let elapsed_s = (started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                    parent_clone.channels.complete_worker(
+                        &id_for_task,
+                        AsyncWorkerOutcome {
+                            result: payload,
+                            pending_merge: None,
+                            pending_verify: graph_res.pending_verify,
+                            elapsed_s,
+                        },
+                    );
+                });
+                if let Some(tx) = events {
+                    let _ = tx.send(AgentEvent::ToolProgress {
+                        id: call_id.to_owned(),
+                        tail: format!("Started async DAG ({}): {}", id, unit_names.join(", ")),
+                    });
+                }
+                return format_output(
+                    json!({
+                        "status": "started",
+                        "workers": [{
+                            "id": id,
+                            "name": label,
+                            "mode": "dag",
+                            "units": unit_names,
+                        }],
+                    }),
+                    false,
+                );
+            }
+
+            let mut started = Vec::with_capacity(batch.specs.len());
+            let contract = batch.contract;
+            for spec in batch.specs {
+                let id = format!("w-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                let model = pick_model(&spec, parent);
+                let mode_str = match spec.mode {
+                    SubagentMode::Explore => "explore",
+                    SubagentMode::Worker | SubagentMode::Root => "worker",
+                }
+                .to_owned();
+                let worker_cancel = parent.channels.register_worker(
+                    id.clone(),
+                    spec.label.clone(),
+                    mode_str.clone(),
+                    model.clone(),
+                );
+                started.push(json!({
+                    "id": id,
+                    "name": spec.label,
+                    "mode": mode_str,
+                    "model": model,
+                }));
+                let cwd_buf = cwd.to_path_buf();
+                let parent_clone = parent.clone();
+                let id_for_task = id.clone();
+                let contract_clone = contract.clone();
+                tokio::spawn(async move {
+                    let outcome = run_one_subagent_boxed(
+                        spec,
+                        cwd_buf,
+                        parent_clone.clone(),
+                        worker_cancel,
+                        Some(id_for_task.clone()),
+                        id_for_task.clone(),
+                        contract_clone,
+                        Vec::new(),
+                    )
+                    .await;
+                    parent_clone.channels.complete_worker(&id_for_task, outcome);
+                });
+            }
+            if let Some(tx) = events {
+                let names: Vec<&str> = started.iter().filter_map(|w| w["name"].as_str()).collect();
+                let _ = tx.send(AgentEvent::ToolProgress {
+                    id: call_id.to_owned(),
+                    tail: format!(
+                        "Started {} async subagent(s): {}",
+                        started.len(),
+                        names.join(", ")
+                    ),
+                });
+            }
+            json!({
+                "status": "started",
+                "workers": started,
+                "hint": "Collect all workers in a single subagent(action='wait') call (omit ids or pass all ids together; wait_all defaults to true).",
+            })
+        }
+        "run" | "wait" => {
+            match execute_parent_owned(call_id, args, cwd, parent, cancel_rx, events).await? {
+                ParentSubagentActionResult::Wait {
+                    outcomes,
+                    still_running,
+                } => {
+                    let results: Vec<_> = outcomes.into_iter().map(|o| o.result).collect();
+                    json!({"collected": results.len(), "still_running": still_running, "results": results})
+                }
+                ParentSubagentActionResult::Run {
+                    outcomes,
+                    verification,
+                    ..
+                } => {
+                    let mut results: Vec<_> = outcomes.into_iter().map(|o| o.result).collect();
+                    if results.len() == 1 && verification.is_none() {
+                        results.pop().expect("one outcome")
+                    } else {
+                        let mut payload = json!({ "results": results });
+                        if let Some(v) = verification {
+                            payload["verification"] = v;
+                        }
+                        payload
+                    }
+                }
+            }
+        }
+        other => bail!(
+            "Unknown subagent action '{other}'. Use 'run', 'start', 'status', 'wait', or 'cancel'."
+        ),
+    };
+    let is_error = matches!(action.as_str(), "run" | "wait") && result_is_error(&result);
+    format_output(result, is_error)
+}
+
+fn format_output(result: Value, is_error: bool) -> Result<ToolOutput> {
+    Ok(ToolOutput {
+        process: None,
+        content: serde_json::to_string_pretty(&result)?,
+        is_error,
+        images: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregated_outcome_detects_nested_merge_failure_not_report_text() {
+        let successful = json!({"status": "completed", "result": "failed to find matches"});
+        let failed = json!({"status": "completed", "worktree": {"merge_error": "merge refused"}});
+        assert!(!result_is_error(&json!({"results": [successful.clone()]})));
+        assert!(result_is_error(
+            &json!({"status": "completed", "results": [successful, failed]})
+        ));
+        assert!(result_is_error(&json!({"status": "partial"})));
+    }
+
+    #[test]
+    fn parses_single_and_batch_subagent_specs_with_context_files_dag_and_verify() {
+        let single = parse_batch(&json!({"prompt": "find entrypoints"})).unwrap();
+        assert_eq!(single.specs.len(), 1);
+        assert_eq!(single.specs[0].mode, SubagentMode::Explore);
+        assert_eq!(single.specs[0].max_calls, DEFAULT_EXPLORE_MAX_CALLS);
+        assert!(!single.specs[0].auto_merge);
+        assert!(!single.plan.has_dependencies);
+
+        assert!(parse_batch(&json!({"prompt": "x", "mode": "explore", "worktree": true})).is_err());
+        assert!(
+            parse_batch(
+                &json!({"prompt": "x", "mode": "worker", "worktree": false, "auto_merge": true})
+            )
+            .is_err()
+        );
+        // Omitting mode with worktree=true infers worker; omitting worktree with auto_merge=true infers worktree=true.
+        let inferred = parse_batch(&json!({"prompt": "x", "auto_merge": true})).unwrap();
+        assert_eq!(inferred.specs[0].mode, SubagentMode::Worker);
+        assert!(inferred.specs[0].worktree);
+        assert!(inferred.specs[0].auto_merge);
+
+        let batch = parse_batch(&json!({
+            "mode": "worker",
+            "worktree": true,
+            "context_files": ["SPEC.md"],
+            "auto_merge": true,
+            "contract": {"version": 1, "style": "strict"},
+            "verify": {"command": "pytest -q", "timeout": 90},
+            "tasks": [
+                {"name": "impl-a", "prompt": "implement a", "context_files": ["a.py"], "produces": ["a.py"]},
+                {"name": "impl-b", "prompt": "implement b", "depends_on": ["impl-a"], "auto_merge": false}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(batch.specs.len(), 2);
+        assert!(batch.plan.has_dependencies);
+        assert!(batch.contract.is_some());
+        assert_eq!(batch.verify.as_ref().unwrap().command, "pytest -q");
+        assert_eq!(batch.specs[0].mode, SubagentMode::Worker);
+        assert!(batch.specs[0].worktree);
+        assert!(batch.specs[0].auto_merge);
+        assert_eq!(batch.specs[0].context_files, vec!["a.py", "SPEC.md"]);
+        assert_eq!(batch.specs[0].produces, vec!["a.py"]);
+        assert_eq!(batch.specs[1].depends_on, vec!["impl-a"]);
+        assert!(!batch.specs[1].auto_merge);
+        assert_eq!(batch.plan.priorities[0], 2);
+        assert_eq!(batch.plan.priorities[1], 1);
+    }
+
+    #[test]
+    fn auto_context_defaults_on_and_supports_batch_and_task_overrides() {
+        assert!(parse_batch(&json!({"prompt":"check"})).unwrap().specs[0].auto_context);
+        assert!(
+            !parse_batch(&json!({"prompt":"check", "auto_context":false}))
+                .unwrap()
+                .specs[0]
+                .auto_context
+        );
+        let specs = parse_batch(&json!({
+            "auto_context": false,
+            "tasks": [{"prompt":"inherit"}, {"prompt":"override", "auto_context":true}]
+        }))
+        .unwrap()
+        .specs;
+        assert!(!specs[0].auto_context);
+        assert!(specs[1].auto_context);
+    }
+
+    #[test]
+    fn subagent_effort_prefers_explicit_then_environment_then_inheritance() {
+        let effort = |task, env, parent| {
+            select_reasoning_effort(
+                task,
+                env,
+                parent,
+                crate::provider::types::ProviderKind::Codex,
+                "gpt-5.5",
+            )
+        };
+        assert_eq!(effort(None, None, None), None);
+        assert_eq!(effort(None, None, Some("high")).as_deref(), Some("high"));
+        assert_eq!(
+            effort(None, Some("low"), Some("high")).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            effort(Some(" Medium "), Some("low"), Some("high")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            effort(Some("inherit"), Some("low"), Some("high")).as_deref(),
+            Some("high")
+        );
+        assert_eq!(effort(Some("inherit"), Some("low"), None), None);
+        assert_eq!(
+            effort(Some("off"), Some("low"), Some("high")).as_deref(),
+            Some("off")
+        );
+        assert_eq!(effort(Some("minimal"), None, None).as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn extracts_full_final_assistant_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = SessionStore::open_at(dir.path().join("subagent.jsonl")).unwrap();
+        let content = format!(
+            "  {} ORIGINAL MIDDLE {}\n",
+            "界".repeat(8_000),
+            "界".repeat(8_000)
+        );
+        session
+            .append(crate::agent::session::SessionPayload::Message {
+                message: ChatMessage::Assistant {
+                    content: content.clone(),
+                    thinking: String::new(),
+                    tool_calls: Vec::new(),
+                    responses: None,
+                },
+            })
+            .unwrap();
+        assert_eq!(extract_last_assistant_text(&session), content);
+    }
+
+    #[test]
+    fn worktree_auto_merge_merges_commits_extracts_outlines_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q"]).unwrap();
+        run_git(&repo, &["config", "user.name", "Test"]).unwrap();
+        run_git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(repo.join("base.py"), "BASE = 1\n").unwrap();
+        run_git(&repo, &["add", "."]).unwrap();
+        run_git(&repo, &["commit", "-q", "-m", "init"]).unwrap();
+
+        let wt = create_worktree(&repo, "mod-worker", None).unwrap();
+        std::fs::write(
+            wt.path.join("module_a.py"),
+            "class Engine:\n    def run(self):\n        return 42\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(wt.path.join("__pycache__")).unwrap();
+        std::fs::write(wt.path.join("__pycache__/module_a.cpython-312.pyc"), b"pyc").unwrap();
+        std::fs::write(repo.join("base.py"), "BASE = 2\n").unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let (mut info, pending, outlines) =
+            finalize_worktree(&wt, "mod-worker", true, RunStatus::Completed, &rx, &rx);
+        assert!(
+            pending.is_some(),
+            "dirty worktree with auto_merge should auto-commit"
+        );
+        let outs = outlines.expect("should extract outline");
+        assert!(
+            outs["module_a.py"]
+                .as_str()
+                .unwrap()
+                .contains("class Engine")
+        );
+
+        let channels = ChannelHub::new();
+        let mut res = json!({"status":"completed", "name": "mod-worker", "worktree": info.take()});
+        assert!(apply_pending_merge(
+            &mut res,
+            pending.unwrap(),
+            &channels,
+            &rx
+        ));
+        assert_eq!(res["worktree"]["auto_merged"], true);
+        assert_eq!(res["worktree"]["cleaned_up"], true);
+        assert!(!wt.path.exists());
+        assert!(repo.join("module_a.py").is_file());
+        assert_eq!(channels.drain_merged_files(), vec!["module_a.py"]);
+    }
+
+    #[test]
+    fn pick_model_respects_runtime_subagent_worker_and_fast_overrides() {
+        let store = crate::provider::auth_store::AuthStore::new(
+            std::env::temp_dir().join(format!("gap_subagent_pick_{}.json", std::process::id())),
+        );
+        let provider =
+            ProviderClient::new(crate::provider::types::ProviderKind::Codex, store).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let mut parent = ParentSubagentCtx {
+            parent_request: "test".into(),
+            constraints: Default::default(),
+            provider,
+            parent_model: "gpt-6.2-sol".into(),
+            parent_subagent_model: Some("gpt-6.2-mini".into()),
+            parent_worker_model: None,
+            parent_fast_model: Some("gpt-5.3-codex-spark".into()),
+            parent_context_window: 200_000,
+            parent_reasoning_effort: Some("medium".into()),
+            parent_session_path: PathBuf::from("/tmp/session.jsonl"),
+            parent_env_context: String::new(),
+            depth: 0,
+            channels: ChannelHub::new(),
+            context_broker: ContextBroker::new(),
+            parent_cancel: rx,
+            events: None,
+        };
+        let make_spec = |mode: SubagentMode, model: Option<&str>| SubagentSpec {
+            label: "t".into(),
+            prompt: "p".into(),
+            mode,
+            model: model.map(str::to_owned),
+            reasoning_effort: None,
+            cwd: None,
+            worktree: false,
+            auto_merge: false,
+            branch: None,
+            context_files: Vec::new(),
+            auto_context: true,
+            depends_on: Vec::new(),
+            produces: Vec::new(),
+            max_calls: 20,
+        };
+
+        // Explore uses fast_model over global subagent_model.
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Explore, None), &parent),
+            "gpt-5.3-codex-spark"
+        );
+        // Worker falls back to global subagent_model when worker_model is None.
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Worker, None), &parent),
+            "gpt-6.2-mini"
+        );
+        // Worker-specific model overrides global subagent_model.
+        parent.parent_worker_model = Some("gpt-6.2-codex".into());
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Worker, None), &parent),
+            "gpt-6.2-codex"
+        );
+        // Worker = "parent" pins back to parent_model even when global subagent_model is set.
+        parent.parent_worker_model = Some("parent".into());
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Worker, None), &parent),
+            "gpt-6.2-sol"
+        );
+        // Explicit spec.model overrides all runtime defaults.
+        assert_eq!(
+            pick_model(
+                &make_spec(SubagentMode::Worker, Some("explicit-m")),
+                &parent
+            ),
+            "explicit-m"
+        );
+        // Clearing all overrides falls back to parent_model.
+        parent.parent_subagent_model = None;
+        parent.parent_worker_model = None;
+        parent.parent_fast_model = None;
+        assert_eq!(
+            pick_model(&make_spec(SubagentMode::Explore, None), &parent),
+            "gpt-6.2-sol"
+        );
+    }
+
+    #[test]
+    fn format_subagent_tool_action_produces_concise_single_line_labels() {
+        assert_eq!(
+            format_subagent_tool_action("read", &json!({"path": "/a/b/src/main.rs", "offset": 42})),
+            "◈ read …/src/main.rs:42"
+        );
+        assert_eq!(
+            format_subagent_tool_action("read", &json!({"path": "main.gd", "offset": 1})),
+            "◈ read main.gd"
+        );
+        assert_eq!(
+            format_subagent_tool_action(
+                "edit",
+                &json!({"files": [{"path": "a.rs"}, {"path": "b.rs"}]})
+            ),
+            "✎ edit 2 files"
+        );
+        assert_eq!(
+            format_subagent_tool_action("edit", &json!({"retry": "call_123"})),
+            "✎ edit retry"
+        );
+        assert_eq!(
+            format_subagent_tool_action("bash", &json!({"command": "cargo test\n  --locked"})),
+            "❯ bash cargo test --locked"
+        );
+        assert_eq!(
+            format_subagent_tool_action(
+                "grep",
+                &json!({"pattern": "AgentEvent", "path": "src/tui"})
+            ),
+            "⌕ grep AgentEvent in src/tui"
+        );
+    }
+
+    #[test]
+    fn collect_session_edited_paths_tracks_edits_retries_and_skips_dry_runs() {
+        use crate::agent::session::{SessionEntry, SessionPayload};
+        use crate::provider::types::ToolCall;
+
+        let mk = |id: &str, payload: SessionPayload| SessionEntry {
+            id: id.into(),
+            timestamp: String::new(),
+            payload,
+        };
+        let entries = vec![
+            mk(
+                "e1",
+                SessionPayload::Message {
+                    message: ChatMessage::Assistant {
+                        content: String::new(),
+                        thinking: String::new(),
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "c_ok".into(),
+                                name: "edit".into(),
+                                arguments: json!({"path": "src/a.rs", "content": "ok"}).to_string(),
+                            },
+                            ToolCall {
+                                id: "c_dry".into(),
+                                name: "edit".into(),
+                                arguments:
+                                    json!({"path": "src/dry.rs", "content": "x", "dryRun": true})
+                                        .to_string(),
+                            },
+                            ToolCall {
+                                id: "c_err".into(),
+                                name: "edit".into(),
+                                arguments: json!({"path": "src/err.rs", "content": "x"})
+                                    .to_string(),
+                            },
+                            ToolCall {
+                                id: "c_vfail".into(),
+                                name: "edit".into(),
+                                arguments: json!({
+                                    "files": [
+                                        {"path": "src/b.rs", "content": "b"},
+                                        {"path": "src/c.rs", "content": "c"}
+                                    ],
+                                    "verify": "cargo test"
+                                })
+                                .to_string(),
+                            },
+                        ],
+                        responses: None,
+                    },
+                },
+            ),
+            mk(
+                "e2",
+                SessionPayload::Message {
+                    message: ChatMessage::Tool {
+                        tool_call_id: "c_ok".into(),
+                        tool_name: "edit".into(),
+                        content: "Created src/a.rs".into(),
+                        is_error: false,
+                        images: Vec::new(),
+                        process: None,
+                    },
+                },
+            ),
+            mk(
+                "e3",
+                SessionPayload::Message {
+                    message: ChatMessage::Tool {
+                        tool_call_id: "c_dry".into(),
+                        tool_name: "edit".into(),
+                        content: "[edit draft c_dry] Preview only.".into(),
+                        is_error: false,
+                        images: Vec::new(),
+                        process: None,
+                    },
+                },
+            ),
+            mk(
+                "e4",
+                SessionPayload::Message {
+                    message: ChatMessage::Tool {
+                        tool_call_id: "c_err".into(),
+                        tool_name: "edit".into(),
+                        content: "Error: failed".into(),
+                        is_error: true,
+                        images: Vec::new(),
+                        process: None,
+                    },
+                },
+            ),
+            mk(
+                "e5",
+                SessionPayload::Message {
+                    message: ChatMessage::Tool {
+                        tool_call_id: "c_vfail".into(),
+                        tool_name: "edit".into(),
+                        content: crate::gap::evidence::verified_edit_output(
+                            true,
+                            None,
+                            "test failed",
+                            "diff",
+                        ),
+                        is_error: true,
+                        images: Vec::new(),
+                        process: None,
+                    },
+                },
+            ),
+        ];
+
+        assert_eq!(
+            collect_session_edited_paths(&entries),
+            vec!["src/a.rs", "src/b.rs", "src/c.rs"]
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "worktree_tests.rs"]
+mod worktree_tests;
