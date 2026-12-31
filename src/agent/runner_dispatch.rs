@@ -555,6 +555,52 @@ impl PreparedCall {
     }
 }
 
+struct AdmittedWave {
+    decisions: Vec<Option<ToolAdmission>>,
+    claimed: Vec<Option<EarlyTask>>,
+}
+
+fn admit_tool(name: &str, enabled: bool, budget: &TurnBudget) -> ToolAdmission {
+    if !enabled {
+        ToolAdmission::Block {
+            reason: format!("Tool '{name}' is disabled in this subagent mode"),
+        }
+    } else if budget.spent() {
+        ToolAdmission::Block {
+            reason: "Blocked: turn resource limit reached; not executed".into(),
+        }
+    } else {
+        ToolAdmission::Allow
+    }
+}
+
+fn plan_batch(
+    tool_calls: Vec<ToolCall>,
+    entries: &[crate::agent::session::SessionEntry],
+) -> (Vec<PreparedCall>, VecDeque<PreparedCall>) {
+    let total = tool_calls.len();
+    let (control_calls, mut data) = prepare_calls(tool_calls);
+    for item in &mut data {
+        let Ok(request) = &item.parsed else { continue };
+        if item.tc.name != "edit" || request["retry"].is_null() {
+            continue;
+        }
+        use crate::agent::edit_retry::{INVALID, resolve};
+        item.parsed = if total == 1 {
+            resolve(entries, request).map_err(|e| format!("{INVALID}{e}"))
+        } else {
+            Err(format!(
+                "{INVALID}Send one edit retry alone to revalidate the whole batch."
+            ))
+        };
+        item.kind = item
+            .parsed
+            .as_ref()
+            .map_or(WaveKind::Exclusive, |args| classify_call("edit", args));
+    }
+    (control_calls, data)
+}
+
 /// Sideband calls do not fragment data waves, and all calls retain their original
 /// position for journaling.
 fn prepare_calls(calls: Vec<ToolCall>) -> (Vec<PreparedCall>, VecDeque<PreparedCall>) {
@@ -824,6 +870,80 @@ impl AgentRuntime {
         Ok(())
     }
 
+    /// Reserve in model order. Persist charges before launching any new work.
+    fn admit_wave(
+        &mut self,
+        wave_kind: WaveKind,
+        wave: &[PreparedCall],
+        budget: &mut TurnBudget,
+        early_tasks: &mut HashMap<String, EarlyTask>,
+        event_tx: &mpsc::UnboundedSender<AgentEvent>,
+        queued_at: Instant,
+    ) -> Result<AdmittedWave> {
+        let mut decisions: Vec<Option<ToolAdmission>> = Vec::with_capacity(wave.len());
+        let mut claimed: Vec<Option<EarlyTask>> = Vec::with_capacity(wave.len());
+        let mut charged_any = false;
+
+        for item in wave {
+            let args_val = item.parsed.as_ref().cloned().unwrap_or(Value::Null);
+            let _ = event_tx.send(AgentEvent::ToolCallStart {
+                id: item.tc.id.clone(),
+                name: item.tc.name.clone(),
+                args: args_val,
+                args_preview: if item.preview.is_empty() {
+                    "{}".into()
+                } else {
+                    item.preview.clone()
+                },
+            });
+            let early = early_tasks.remove(&item.tc.id).and_then(|t| {
+                if t.name == item.tc.name && t.arguments == item.tc.arguments {
+                    Some(t)
+                } else {
+                    t.handle.abort();
+                    None
+                }
+            });
+            if item.parsed.is_err() {
+                if let Some(e) = early {
+                    e.handle.abort();
+                }
+                decisions.push(None);
+                claimed.push(None);
+                emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
+                continue;
+            }
+            let decision = admit_tool(&item.tc.name, self.is_tool_allowed(&item.tc.name), budget);
+            if decision == ToolAdmission::Allow {
+                budget.calls = budget.calls.saturating_add(1);
+                charged_any = true;
+                self.tool_face.mount(&item.tc.name);
+                claimed.push(early);
+            } else {
+                if let Some(e) = early {
+                    e.handle.abort();
+                }
+                claimed.push(None);
+            }
+            decisions.push(Some(decision));
+            emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
+        }
+
+        // Unclaimed speculative reads in later waves may conflict with this
+        // wave's mutations. Never reuse them after the wave executes.
+        if wave_kind == WaveKind::Write {
+            abort_early_tasks(std::mem::take(early_tasks));
+        }
+
+        if charged_any {
+            timed(event_tx, "persistence", None, || {
+                budget.save(&mut self.session)
+            })?;
+        }
+
+        Ok(AdmittedWave { decisions, claimed })
+    }
+
     /// Runs sideband control calls (`update_plan`) inline and data/exec calls in
     /// uninterrupted parallel waves while persisting results in exact model order;
     /// claims any speculative early-dispatched tasks from `stream_step`.
@@ -845,25 +965,7 @@ impl AgentRuntime {
         let total = tool_calls.len();
         let can_yield_check =
             self.subagent_mode == SubagentMode::Root && self.is_tool_allowed("bg_task");
-        let (control_calls, mut data) = prepare_calls(tool_calls);
-        for item in &mut data {
-            let Ok(request) = &item.parsed else { continue };
-            if item.tc.name != "edit" || request["retry"].is_null() {
-                continue;
-            }
-            use crate::agent::edit_retry::{INVALID, resolve};
-            item.parsed = if total == 1 {
-                resolve(&self.session.entries, request).map_err(|e| format!("{INVALID}{e}"))
-            } else {
-                Err(format!(
-                    "{INVALID}Send one edit retry alone to revalidate the whole batch."
-                ))
-            };
-            item.kind = item
-                .parsed
-                .as_ref()
-                .map_or(WaveKind::Exclusive, |args| classify_call("edit", args));
-        }
+        let (control_calls, mut data) = plan_batch(tool_calls, &self.session.entries);
         let mut slots: Vec<Option<ChatMessage>> = vec![None; total];
         let mut next_persist = 0usize;
 
@@ -978,79 +1080,14 @@ impl AgentRuntime {
 
             // Concurrent wave: emit starts, charge budget once for the wave,
             // claim any matching early-dispatched tasks or run concurrently, then record in order.
-            let mut decisions: Vec<Option<ToolAdmission>> = Vec::with_capacity(wave.len());
-            let mut claimed: Vec<Option<EarlyTask>> = Vec::with_capacity(wave.len());
-            let mut charged_any = false;
-
-            for item in &wave {
-                let args_val = item.parsed.as_ref().cloned().unwrap_or(Value::Null);
-                let _ = event_tx.send(AgentEvent::ToolCallStart {
-                    id: item.tc.id.clone(),
-                    name: item.tc.name.clone(),
-                    args: args_val,
-                    args_preview: if item.preview.is_empty() {
-                        "{}".into()
-                    } else {
-                        item.preview.clone()
-                    },
-                });
-                let early = early_tasks.remove(&item.tc.id).and_then(|t| {
-                    if t.name == item.tc.name && t.arguments == item.tc.arguments {
-                        Some(t)
-                    } else {
-                        t.handle.abort();
-                        None
-                    }
-                });
-                if item.parsed.is_err() {
-                    if let Some(e) = early {
-                        e.handle.abort();
-                    }
-                    decisions.push(None);
-                    claimed.push(None);
-                    emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
-                    continue;
-                }
-                let decision = if !self.is_tool_allowed(&item.tc.name) {
-                    ToolAdmission::Block {
-                        reason: format!(
-                            "Tool '{}' is disabled in this subagent mode",
-                            item.tc.name
-                        ),
-                    }
-                } else if budget.spent() {
-                    ToolAdmission::Block {
-                        reason: "Blocked: turn resource limit reached; not executed".into(),
-                    }
-                } else {
-                    budget.calls = budget.calls.saturating_add(1);
-                    charged_any = true;
-                    ToolAdmission::Allow
-                };
-                if decision == ToolAdmission::Allow {
-                    self.tool_face.mount(&item.tc.name);
-                    claimed.push(early);
-                } else {
-                    if let Some(e) = early {
-                        e.handle.abort();
-                    }
-                    claimed.push(None);
-                }
-                decisions.push(Some(decision));
-                emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
-            }
-
-            // Unclaimed speculative reads in later waves may conflict with this
-            // wave's mutations. Never reuse them after the wave executes.
-            if wave_kind == WaveKind::Write {
-                abort_early_tasks(std::mem::take(&mut early_tasks));
-            }
-
-            if charged_any {
-                timed(event_tx, "persistence", None, || {
-                    budget.save(&mut self.session)
-                })?;
-            }
+            let AdmittedWave { decisions, claimed } = self.admit_wave(
+                wave_kind,
+                &wave,
+                budget,
+                &mut early_tasks,
+                event_tx,
+                queued_at,
+            )?;
 
             let mut check_wave = false;
             // Snapshot evidence baseline at most once before any check-like bash calls in this wave.
@@ -1292,17 +1329,7 @@ impl AgentRuntime {
             args_preview: preview,
         });
 
-        let decision = if !self.is_tool_allowed(&item.tc.name) {
-            ToolAdmission::Block {
-                reason: format!("Tool '{}' is disabled in this subagent mode", item.tc.name),
-            }
-        } else if budget.spent() {
-            ToolAdmission::Block {
-                reason: "Blocked: turn resource limit reached; not executed".into(),
-            }
-        } else {
-            ToolAdmission::Allow
-        };
+        let decision = admit_tool(&item.tc.name, self.is_tool_allowed(&item.tc.name), budget);
         emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
         if decision == ToolAdmission::Allow {
             self.tool_face.mount(&item.tc.name);
@@ -1645,6 +1672,36 @@ mod tests {
             name: name.into(),
             arguments: args.into(),
         }
+    }
+
+    #[test]
+    fn admission_preserves_denial_precedence_and_does_not_charge() {
+        let mut budget = TurnBudget::default().with_max_calls(Some(1));
+        assert_eq!(admit_tool("read", true, &budget), ToolAdmission::Allow);
+        assert_eq!(budget.calls, 0);
+        budget.calls = 1;
+        assert!(
+            matches!(admit_tool("read",true,&budget),ToolAdmission::Block{reason} if reason.contains("limit"))
+        );
+        assert!(
+            matches!(admit_tool("edit",false,&budget),ToolAdmission::Block{reason} if reason.contains("disabled"))
+        );
+        assert_eq!(budget.calls, 1);
+    }
+
+    #[test]
+    fn edit_retry_cannot_share_a_batch_with_control_calls() {
+        let (controls, data) = plan_batch(
+            vec![
+                tc("1", "update_plan", "{}"),
+                tc("2", "edit", r#"{"retry":1}"#),
+            ],
+            &[],
+        );
+        assert_eq!(controls.len(), 1);
+        assert_eq!(data[0].orig_idx, 1);
+        assert_eq!(data[0].kind, WaveKind::Exclusive);
+        assert!(data[0].parsed.as_ref().unwrap_err().contains("alone"));
     }
 
     #[test]
