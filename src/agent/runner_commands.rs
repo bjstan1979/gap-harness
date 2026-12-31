@@ -108,67 +108,26 @@ impl AgentRuntime {
         }
     }
 
+    fn model_overrides(&self) -> crate::agent::subagent::ModelOverrides<'_> {
+        crate::agent::subagent::ModelOverrides {
+            global: self.subagent_model.as_deref(),
+            worker: self.worker_model.as_deref(),
+            fast: self.fast_model.as_deref(),
+        }
+    }
     pub fn effective_subagent_model(&self) -> (String, &'static str) {
-        if let Some(m) = self
-            .subagent_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return (m.to_owned(), "custom (/subagent-model)");
-        }
-        if let Some(m) = crate::agent::subagent::resolve_subagent_model(None) {
-            return (m, "env (GAP_SUBAGENT_MODEL)");
-        }
-        (self.model.clone(), "active model")
+        self.model_overrides()
+            .resolve(super::SubagentMode::Root, &self.model)
     }
 
     pub fn effective_worker_model(&self) -> (String, &'static str) {
-        if let Some(m) = self
-            .worker_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if m.eq_ignore_ascii_case("parent") {
-                return (self.model.clone(), "parent (/worker-model)");
-            }
-            return (m.to_owned(), "custom (/worker-model)");
-        }
-        if let Some(m) = crate::agent::subagent::resolve_worker_model(None) {
-            if m.eq_ignore_ascii_case("parent") {
-                return (self.model.clone(), "env (GAP_WORKER_MODEL=parent)");
-            }
-            return (m, "env (GAP_WORKER_MODEL)");
-        }
-        let (eff, src) = self.effective_subagent_model();
-        let inherited = match src {
-            "custom (/subagent-model)" => "global (/subagent-model)",
-            "env (GAP_SUBAGENT_MODEL)" => "env (GAP_SUBAGENT_MODEL)",
-            _ => "active model",
-        };
-        (eff, inherited)
+        self.model_overrides()
+            .resolve(super::SubagentMode::Worker, &self.model)
     }
 
     pub fn effective_fast_model(&self) -> (String, &'static str) {
-        if let Some(m) = self
-            .fast_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return (m.to_owned(), "custom (/fast-model)");
-        }
-        if let Some(m) = crate::agent::subagent::resolve_fast_model(None) {
-            return (m, "env (GAP_FAST_MODEL)");
-        }
-        let (eff, src) = self.effective_subagent_model();
-        let inherited = match src {
-            "custom (/subagent-model)" => "global (/subagent-model)",
-            "env (GAP_SUBAGENT_MODEL)" => "env (GAP_SUBAGENT_MODEL)",
-            _ => "active model",
-        };
-        (eff, inherited)
+        self.model_overrides()
+            .resolve(super::SubagentMode::Explore, &self.model)
     }
 
     pub fn format_subagent_models_status(&self) -> String {
