@@ -525,6 +525,26 @@ impl ModelOverrides<'_> {
 }
 
 #[test]
+fn roles_inherit_parent_only_after_specific_and_global_defaults() {
+    let settings = ModelOverrides {
+        global: None,
+        worker: None,
+        fast: None,
+    };
+    for role in [SubagentMode::Worker, SubagentMode::Explore] {
+        assert_eq!(
+            settings.resolve_with(role, "endpoint/main", |_| None),
+            ("endpoint/main".into(), "active model")
+        );
+        assert_eq!(
+            settings.resolve_with(role, "endpoint/main", |key| (key == "GAP_SUBAGENT_MODEL")
+                .then(|| "shared".into())),
+            ("shared".into(), "env (GAP_SUBAGENT_MODEL)")
+        );
+    }
+}
+
+#[test]
 fn role_overrides_precede_global_and_report_the_selected_source() {
     let settings = ModelOverrides {
         global: Some(" global "),

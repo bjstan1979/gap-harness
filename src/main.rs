@@ -29,6 +29,10 @@ use std::sync::Arc;
     about = "Minimal Rust coding-agent harness with native pi-gap discipline"
 )]
 struct Cli {
+    /// Print startup configuration sources as JSON without credentials or paths
+    #[arg(long, exclusive = true)]
+    config_sources: bool,
+
     /// Start the interactive interface with this message
     #[arg(value_name = "MESSAGE", conflicts_with_all = ["prompt", "recover", "acp", "prune", "login", "list_models", "supervise"])]
     message: Option<String>,
@@ -151,6 +155,10 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     windows_portable::initialize()?;
     let cli = Cli::parse();
+    if cli.config_sources {
+        println!("{}", serde_json::to_string_pretty(&config::sources()?)?);
+        return Ok(());
+    }
     #[cfg(windows)]
     if windows_terminal::handoff(cli.terminal_handoff) {
         return Ok(());
