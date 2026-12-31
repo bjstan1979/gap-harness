@@ -283,15 +283,23 @@ pub async fn exec_web_fetch(args: &Value) -> Result<String> {
 /// 2. `GAP_WEB_SEARCH_KEY`
 /// 3. `TAVILY_API_KEY`
 pub fn resolve_web_search_key() -> Option<String> {
+    search_credential().map(|(_, key)| key)
+}
+
+pub(crate) fn search_key_source() -> Option<&'static str> {
+    search_credential().map(|(source, _)| source)
+}
+
+fn search_credential() -> Option<(&'static str, String)> {
     if let Some(key) = crate::agent::mcp_hub::tavily_key_from_connections() {
-        return Some(key);
+        return Some(("connections", key));
     }
-    std::env::var("GAP_WEB_SEARCH_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("TAVILY_API_KEY").ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    ["GAP_WEB_SEARCH_KEY", "TAVILY_API_KEY"]
+        .into_iter()
+        .find_map(|name| {
+            let value = std::env::var(name).ok()?;
+            crate::config::trimmed(Some(&value)).map(|key| (name, key.to_owned()))
+        })
 }
 
 pub fn has_web_search_key() -> bool {

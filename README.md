@@ -106,7 +106,7 @@ Deferred tools (`web_fetch`, `web_search`, `skill`, `mcp_search`, `mcp_call`, `t
 ## Documentation
 
 - [中文使用指南 (README.zh-CN.md)](README.zh-CN.md) — Complete Chinese guide covering TUI controls, recovery, background tasks, alarms, MCP, and CLI worktree orchestration
-- [Configuration reference](docs/configuration.md) — Environment variables and config files
+- [Configuration reference](docs/configuration.md) — Environment variables and config files. Run `gap-harness --config-sources` for startup limits and source labels without secret values or file paths.
 - [Custom OpenAI-compatible providers](docs/custom-providers.md) — `providers.json`, effort mapping, local endpoints
 - [Evidence & verification model](docs/evidence.md) — `ProcessStatus`, validity states, and quiet feedback rules
 - [Execution & network timing](docs/execution-timing.md) — Telemetry spans and cache trace diagnostics

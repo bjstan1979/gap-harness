@@ -309,7 +309,14 @@ def suite():
         run([[call("bg_task", action=action, **args), done], ok], sid="jobs")
         return json.loads(output(bodies[-1]))
 
-    job_id = job("start", command="sleep 0.5; head -c 100000 /dev/zero | tr '\\0' x; echo END")["id"]
+    # Job workers inherit public settings and a cancellation chain, but the
+    # outer call marker must not outlive its tool. Check inside the actual shell.
+    probe = (
+        'test "$GAP_AUTO_COMPACT_TOKENS" = 240000 && test "$GAP_SUBAGENT" = 1 '
+        '&& test -n "$GAP_LINKED_CANCEL" && test -z "$GAP_TOOL_CALL" '
+        '&& test -n "$GAP_SESSION_ID" && test -f "$GAP_SESSION_FILE" || exit 91; '
+    )
+    job_id = job("start", command=probe + "sleep 0.5; head -c 100000 /dev/zero | tr '\\0' x; echo END")["id"]
     assert job("list")[0]["id"] == job_id
     record = job("wait", id=job_id, timeout=5)
     assert record["status"] == "completed" and record["output_bytes"] > 100000

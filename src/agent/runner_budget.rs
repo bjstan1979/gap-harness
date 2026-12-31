@@ -107,6 +107,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resumed_limits_cannot_restore_spent_calls_or_extend_deadlines() {
+        let mut state = TurnBudget {
+            calls: 3,
+            requests: 2,
+            max_calls: 5,
+            max_requests: 10,
+            deadline: 120,
+            ..Default::default()
+        };
+        state.apply_limits(
+            TurnLimits {
+                calls: 0,
+                requests: 7,
+                seconds: 50,
+            },
+            100,
+        );
+        assert_eq!(
+            (state.remaining_calls(), state.max_requests, state.deadline),
+            (2, 7, 120)
+        );
+        let mut state = state.with_max_calls(Some(4)).with_max_requests(Some(20));
+        state.apply_limits(
+            TurnLimits {
+                calls: 100,
+                requests: 0,
+                seconds: 3,
+            },
+            110,
+        );
+        assert_eq!(
+            (state.remaining_calls(), state.max_requests, state.deadline),
+            (1, 7, 113)
+        );
+        assert_eq!((state.calls, state.requests), (3, 2));
+    }
+
+    #[test]
     fn wait_timeout_secs_caps_by_deadline_and_stops_when_spent() {
         let unlimited = TurnBudget::default();
         assert_eq!(unlimited.wait_timeout_secs(300), Some(300));

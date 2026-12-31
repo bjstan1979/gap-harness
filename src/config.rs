@@ -1,6 +1,14 @@
 //! Shared parsing primitives. Each domain owns its fallback and validation policy.
 use std::path::PathBuf;
 
+const AUTO_COMPACT: &str = "GAP_AUTO_COMPACT";
+const AUTO_COMPACT_TOKENS: &str = "GAP_AUTO_COMPACT_TOKENS";
+const LOGIN_SHELL: &str = "GAP_LOGIN_SHELL";
+const MAX_CONCURRENT_SUBAGENTS: &str = "GAP_MAX_CONCURRENT_SUBAGENTS";
+const MAX_TURN_TOOL_CALLS: &str = "GAP_MAX_TURN_TOOL_CALLS";
+const MAX_TURN_REQUESTS: &str = "GAP_MAX_TURN_REQUESTS";
+const MAX_TURN_SECS: &str = "GAP_MAX_TURN_SECS";
+
 pub(crate) fn trimmed(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|v| !v.is_empty())
 }
@@ -64,8 +72,8 @@ pub(crate) struct ContextConfig {
 impl ContextConfig {
     pub fn from_env() -> Self {
         Self::parse(
-            std::env::var("GAP_AUTO_COMPACT").ok().as_deref(),
-            std::env::var("GAP_AUTO_COMPACT_TOKENS").ok().as_deref(),
+            std::env::var(AUTO_COMPACT).ok().as_deref(),
+            std::env::var(AUTO_COMPACT_TOKENS).ok().as_deref(),
         )
     }
     fn parse(enabled: Option<&str>, tokens: Option<&str>) -> Self {
@@ -85,10 +93,8 @@ pub(crate) struct ExecutionConfig {
 impl ExecutionConfig {
     pub fn from_env() -> Self {
         Self::parse(
-            std::env::var("GAP_LOGIN_SHELL").ok().as_deref(),
-            std::env::var("GAP_MAX_CONCURRENT_SUBAGENTS")
-                .ok()
-                .as_deref(),
+            std::env::var(LOGIN_SHELL).ok().as_deref(),
+            std::env::var(MAX_CONCURRENT_SUBAGENTS).ok().as_deref(),
         )
     }
     fn parse(login: Option<&str>, units: Option<&str>) -> Self {
@@ -124,11 +130,72 @@ impl TurnLimits {
             }
         };
         Ok(Self {
-            calls: limit("GAP_MAX_TURN_TOOL_CALLS")?,
-            requests: limit("GAP_MAX_TURN_REQUESTS")?,
-            seconds: i64::try_from(limit("GAP_MAX_TURN_SECS")?)?,
+            calls: limit(MAX_TURN_TOOL_CALLS)?,
+            requests: limit(MAX_TURN_REQUESTS)?,
+            seconds: i64::try_from(limit(MAX_TURN_SECS)?)?,
         })
     }
+}
+
+/// Only emit fixed labels and parsed numbers/booleans. Paths, provider
+/// settings and raw environment values must never be serialized here.
+pub(crate) fn sources() -> anyhow::Result<serde_json::Value> {
+    use serde_json::json;
+    let root = if std::env::var_os("GAP_HOME").is_some_and(|v| !v.is_empty()) {
+        "GAP_HOME"
+    } else if cfg!(windows) {
+        "portable"
+    } else if std::env::var_os("HOME").is_some_and(|v| !v.is_empty()) {
+        "HOME"
+    } else {
+        "system"
+    };
+    let mut files = serde_json::Map::new();
+    for file in [
+        ConfigFile::AUTH,
+        ConfigFile::PROVIDERS,
+        ConfigFile::PROFILE,
+        ConfigFile::TOOLS,
+        ConfigFile::CONNECTIONS,
+    ] {
+        let source = if trimmed(std::env::var(file.key).ok().as_deref()).is_some() {
+            file.key
+        } else {
+            root
+        };
+        files.insert(file.name.into(), json!(source));
+    }
+    let context = ContextConfig::from_env();
+    let execution = ExecutionConfig::from_env();
+    let limits = TurnLimits::from_env()?;
+    let setting = |key: &str, value: serde_json::Value| {
+        let source = if std::env::var(key).is_ok() {
+            key
+        } else {
+            "default"
+        };
+        json!({"source":source,"value":value})
+    };
+    let numeric = |key: &str, value: serde_json::Value| {
+        if let Ok(raw) = std::env::var(key)
+            && positive(Some(&raw)).is_none()
+        {
+            json!({"source":"default","ignored":key,"value":value})
+        } else {
+            setting(key, value)
+        }
+    };
+    Ok(json!({
+        "files":files,
+        "web_search_key_source":crate::agent::web_tools::search_key_source(),
+        "auto_compact":setting(AUTO_COMPACT,json!(context.enabled)),
+        "compact_override_tokens":numeric(AUTO_COMPACT_TOKENS,json!(context.override_tokens)),
+        "login_shell":setting(LOGIN_SHELL,json!(execution.login_shell)),
+        "max_concurrent_subagents":numeric(MAX_CONCURRENT_SUBAGENTS,json!(execution.concurrency)),
+        "turn_tool_calls":setting(MAX_TURN_TOOL_CALLS,json!(limits.calls)),
+        "turn_requests":setting(MAX_TURN_REQUESTS,json!(limits.requests)),
+        "turn_seconds":setting(MAX_TURN_SECS,json!(limits.seconds))
+    }))
 }
 
 #[cfg(test)]
@@ -156,12 +223,9 @@ mod tests {
         );
         for invalid in ["", "-1", "9223372036854775808"] {
             assert!(
-                TurnLimits::read(|key| Ok(if key == "GAP_MAX_TURN_SECS" {
-                    invalid
-                } else {
-                    " 2 "
-                }
-                .to_owned()))
+                TurnLimits::read(|key| Ok(
+                    if key == MAX_TURN_SECS { invalid } else { " 2 " }.to_owned()
+                ))
                 .is_err()
             );
         }
