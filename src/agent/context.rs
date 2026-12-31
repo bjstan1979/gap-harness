@@ -14,16 +14,6 @@ pub const AUTO_COMPACT_RESERVE_TOKENS: usize = 20_000;
 pub const MAX_REDUCTION_LEVEL: u8 = 3;
 const EST_TOKENS_PER_IMAGE: usize = 1_600;
 
-pub fn auto_compact_enabled() -> bool {
-    std::env::var("GAP_AUTO_COMPACT")
-        .map(|v| v.trim() != "0")
-        .unwrap_or(true)
-}
-
-pub fn auto_compact_override_tokens() -> Option<usize> {
-    crate::config::positive(std::env::var("GAP_AUTO_COMPACT_TOKENS").ok().as_deref())
-}
-
 /// Scale with the actual model window. Explicit thresholds are capped at the
 /// window; the default leaves proportional headroom and a small-window reserve.
 pub fn compute_auto_compact_threshold(
@@ -60,11 +50,8 @@ pub fn effective_context_limit_with(
 /// - Auto-compaction enabled: matches the actual auto-compaction threshold.
 /// - Auto-compaction disabled (`GAP_AUTO_COMPACT=0`): falls back to the model's full window.
 pub fn effective_context_limit(context_window: usize) -> usize {
-    effective_context_limit_with(
-        context_window,
-        auto_compact_enabled(),
-        auto_compact_override_tokens(),
-    )
+    let config = crate::config::ContextConfig::from_env();
+    effective_context_limit_with(context_window, config.enabled, config.override_tokens)
 }
 
 pub fn estimate_tools_tokens(tools: &[ToolSpec]) -> usize {

@@ -1,5 +1,6 @@
 use super::{SessionPayload, SessionStore};
-use anyhow::{Context, Result};
+use crate::config::TurnLimits;
+use anyhow::Result;
 
 /// Dispatch reservations survive worker replacement. Zero means unlimited.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -21,17 +22,6 @@ fn tighter<T: Ord + Default>(old: T, new: T) -> T {
     }
 }
 
-fn limit(key: &str) -> Result<u64> {
-    match std::env::var(key) {
-        Ok(value) => value
-            .trim()
-            .parse()
-            .with_context(|| format!("Invalid {key}")),
-        Err(std::env::VarError::NotPresent) => Ok(0),
-        Err(e) => Err(e.into()),
-    }
-}
-
 impl TurnBudget {
     pub(super) fn load(session: &SessionStore, resume: Option<usize>) -> Result<Self> {
         let mut state = resume
@@ -45,16 +35,16 @@ impl TurnBudget {
                 })
             })
             .unwrap_or_default();
-        state.max_calls = tighter(state.max_calls, limit("GAP_MAX_TURN_TOOL_CALLS")?);
-        state.max_requests = tighter(state.max_requests, limit("GAP_MAX_TURN_REQUESTS")?);
-        let seconds = i64::try_from(limit("GAP_MAX_TURN_SECS")?)?;
-        if seconds > 0 {
-            state.deadline = tighter(
-                state.deadline,
-                chrono::Utc::now().timestamp().saturating_add(seconds),
-            );
-        }
+        state.apply_limits(TurnLimits::from_env()?, chrono::Utc::now().timestamp());
         Ok(state)
+    }
+
+    fn apply_limits(&mut self, limits: TurnLimits, now: i64) {
+        self.max_calls = tighter(self.max_calls, limits.calls);
+        self.max_requests = tighter(self.max_requests, limits.requests);
+        if limits.seconds > 0 {
+            self.deadline = tighter(self.deadline, now.saturating_add(limits.seconds));
+        }
     }
 
     pub(super) fn with_max_calls(mut self, max_calls: Option<u64>) -> Self {

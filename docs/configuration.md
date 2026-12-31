@@ -55,7 +55,7 @@ Linux 和 macOS 默认使用 `~/.gap-harness/`。Windows GNU 和 MSVC 版默认�
 
 | 变量 | 默认值 | 作用 |
 |---|---|---|
-| `GAP_AUTO_COMPACT` | 开启 | 自动压缩 |
+| `GAP_AUTO_COMPACT` | 开启 | 只有去除首尾空白后等于 0 才关闭，false 仍为开启 |
 | `GAP_AUTO_COMPACT_TOKENS` | 按窗口计算 | 大窗口默认按 80% 触发，不设固定上限。指定值不超过实际窗口；同轮再次压缩还要求实际窗口压力、足够的新增内容和可回收空间 |
 | `GAP_COMPACTION_MODEL` | 当前模型 | 压缩使用的模型，可用 provider/model 指定 |
 | `GAP_SUBAGENT_EFFORT` | 继承父级 | 子代理未显式指定档位时使用的默认值 |
@@ -100,6 +100,9 @@ Linux、macOS 的 Bash 和 Windows Git Bash 通过临时文件传递外层 Shell
 `GAP_TOOL_CALL` 由程序自己设置，用来识别每条命令启动的进程，请勿手动设置。
 
 ## 单轮资源与恢复边界
+
+下列三个 GAP_MAX_TURN 系列变量接受非负十进制整数，未设置或 0 表示不额外限制。空字符串、负数或溢出会报错。恢复时，已保存的预算与新限制取更严格的一项。命令行的工具和请求上限也只能收紧预算。恢复不会重置已消耗次数或推迟截止时间。
+
 
 - `GAP_MAX_TURN_TOOL_CALLS` 按实际派发逐个预扣，含失败及被中断的调用。达到上限后只允许最终报告。
 - `GAP_MAX_TURN_REQUESTS` 限制主模型逻辑请求（包括最终报告，不含压缩及网络内部重试）。耗尽直接返回预算不足。

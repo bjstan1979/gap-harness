@@ -1746,7 +1746,7 @@ fn settle_graph_unit(
 }
 
 /// Critical-Path DAG executor: dispatches ready units sorted by descending remaining
-/// critical-path depth `L(i)` up to `max_concurrent_units()`, auto-merges completed
+/// critical-path depth `L(i)` up to the configured concurrency, auto-merges completed
 /// worktrees so downstream waves branch from updated HEAD, unlocks dependents with
 /// zero parent round-trips, and optionally runs a post-merge authorized `verify` recipe.
 async fn execute_batch_graph(
@@ -1758,7 +1758,7 @@ async fn execute_batch_graph(
     progress_worker_id: Option<String>,
 ) -> GraphExecutionResult {
     let n = batch.specs.len();
-    let max_conc = execution_graph::max_concurrent_units();
+    let max_conc = crate::config::ExecutionConfig::from_env().concurrency;
     let mut outcomes: Vec<Option<AsyncWorkerOutcome>> = (0..n).map(|_| None).collect();
     let mut artifacts: HashMap<usize, UpstreamArtifact> = HashMap::new();
     let mut unit_ok: Vec<Option<bool>> = vec![None; n];

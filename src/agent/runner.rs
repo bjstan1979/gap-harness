@@ -11,11 +11,10 @@ use recovery::{close_dangling_tool_calls, compact_preview, settle_interrupted_ca
 
 use crate::agent::channels::ChannelHub;
 use crate::agent::context::{
-    ContextPressure, MAX_REDUCTION_LEVEL, auto_compact_enabled, auto_compact_override_tokens,
-    calibrate_context_tokens, compute_auto_compact_threshold, estimate_message_tokens,
-    estimate_messages_tokens, estimate_replayed_thinking_tokens, estimate_request_tokens,
-    estimate_tokens, is_context_error, read_progress, recovery_context_at_level,
-    recovery_user_char_limit,
+    ContextPressure, MAX_REDUCTION_LEVEL, calibrate_context_tokens, compute_auto_compact_threshold,
+    estimate_message_tokens, estimate_messages_tokens, estimate_replayed_thinking_tokens,
+    estimate_request_tokens, estimate_tokens, is_context_error, read_progress,
+    recovery_context_at_level, recovery_user_char_limit,
 };
 use crate::agent::context_broker::ContextBroker;
 use crate::agent::edit::FileViewTracker;
@@ -1481,8 +1480,9 @@ impl AgentRuntime {
                     .sum::<usize>()
         };
         let effective_ctx = calibrate_context_tokens(estimate(&raw_items), self.last_observed_ctx);
+        let compact = crate::config::ContextConfig::from_env();
         let threshold =
-            compute_auto_compact_threshold(self.context_window, auto_compact_override_tokens());
+            compute_auto_compact_threshold(self.context_window, compact.override_tokens);
         // A successful checkpoint survives steering and recovery. A custom low
         // trigger is not evidence that the provider is running out of space.
         let run_start = self.run_start(self.session.entries.len());
@@ -1498,7 +1498,7 @@ impl AgentRuntime {
             failed: self.summary_failed,
         };
         if turn.reduction_level == 0
-            && auto_compact_enabled()
+            && compact.enabled
             && effective_ctx >= threshold
             && policy.should_compact(
                 &raw_items,
