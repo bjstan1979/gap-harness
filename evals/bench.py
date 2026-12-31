@@ -25,7 +25,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from evals.tasks import ALL_TASKS, EvalTask, HARD_TASKS, STANDARD_TASKS
-from evals.telemetry import ACTION_TOOLS, analyze_trace_file, pressure_counts
+from evals.telemetry import (
+    ACTION_TOOLS,
+    analyze_long_horizon_sessions,
+    analyze_trace_file,
+    pressure_counts,
+)
 
 
 DEFAULT_BINARY = REPO_ROOT / "target" / "release" / "gap-harness"
@@ -64,11 +69,20 @@ def check_all_tasks(tasks: list[EvalTask]) -> int:
             task.setup(wd)
             init_git_repo(wd)
             ok, msg = task.verify(wd)
+            milestone_note = ""
+            if task.verify_milestones is not None:
+                ms = task.verify_milestones(wd)
+                passed_ms = sum(1 for _, m_ok, _ in ms if m_ok)
+                milestone_note = f" [milestones {passed_ms}/{len(ms)}]"
+                if not ms or passed_ms == len(ms):
+                    print(f"ERROR {task.name}: initial milestones unexpectedly all passed ({passed_ms}/{len(ms)})")
+                    bad += 1
+                    continue
             if ok:
-                print(f"ERROR {task.name}: initial workspace unexpectedly PASSED ({msg})")
+                print(f"ERROR {task.name}: initial workspace unexpectedly PASSED ({msg}){milestone_note}")
                 bad += 1
             else:
-                print(f"OK    {task.name}: initial workspace fails as expected ({msg[:100]})")
+                print(f"OK    {task.name}: initial workspace fails as expected ({msg[:100]}){milestone_note}")
     return 1 if bad else 0
 
 
@@ -87,6 +101,10 @@ def parse_ndjson_events(stdout: str) -> dict[str, Any]:
     input_tokens = 0
     output_tokens = 0
     cached_tokens = 0
+    pre_compact_input = 0
+    pre_compact_cached = 0
+    post_compact_input = 0
+    post_compact_cached = 0
     max_est_ctx = 0
     max_pruned = 0
     retries = 0
@@ -126,9 +144,18 @@ def parse_ndjson_events(stdout: str) -> dict[str, Any]:
             for k in ("inputTokens", "outputTokens", "cachedTokens"):
                 compact_tokens[k] += int(ev.get(k) or 0)
         elif et == "usage":
-            input_tokens += int(ev.get("inputTokens") or 0)
-            output_tokens += int(ev.get("outputTokens") or 0)
-            cached_tokens += int(ev.get("cachedTokens") or 0)
+            in_tok = int(ev.get("inputTokens") or 0)
+            out_tok = int(ev.get("outputTokens") or 0)
+            c_tok = int(ev.get("cachedTokens") or 0)
+            input_tokens += in_tok
+            output_tokens += out_tok
+            cached_tokens += c_tok
+            if compactions == 0:
+                pre_compact_input += in_tok
+                pre_compact_cached += c_tok
+            else:
+                post_compact_input += in_tok
+                post_compact_cached += c_tok
             max_est_ctx = max(max_est_ctx, int(ev.get("estContextTokens") or 0))
             max_pruned = max(max_pruned, int(ev.get("prunedCount") or 0))
         elif et == "retry":
@@ -163,6 +190,14 @@ def parse_ndjson_events(stdout: str) -> dict[str, Any]:
         "output_tokens": output_tokens,
         "cached_tokens": cached_tokens,
         "cache_hit_rate": round(cached_tokens / input_tokens, 4) if input_tokens else 0.0,
+        "compaction_cache": {
+            "pre_input": pre_compact_input,
+            "pre_cached": pre_compact_cached,
+            "pre_hit_rate": round(pre_compact_cached / pre_compact_input, 4) if pre_compact_input else 0.0,
+            "post_input": post_compact_input,
+            "post_cached": post_compact_cached,
+            "post_hit_rate": round(post_compact_cached / post_compact_input, 4) if post_compact_input else 0.0,
+        },
         "max_est_context_tokens": max_est_ctx,
         "max_pruned_count": max_pruned,
         "retries": retries,
@@ -183,7 +218,10 @@ def run_single_trial(
     model: str,
     timeout_sec: int,
     max_tool_calls: int,
-    *, fixed_effort: str | None = None,
+    *,
+    fixed_effort: str | None = None,
+    max_requests: int | None = None,
+    respect_task_budgets: bool = False,
 ) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=f"gap-eval-{task.name}-{ablation}-") as root_str:
         root = Path(root_str)
@@ -196,6 +234,12 @@ def run_single_trial(
         task.setup(wd)
         init_git_repo(wd)
 
+        eff_timeout = (task.timeout_sec or timeout_sec) if respect_task_budgets else timeout_sec
+        eff_tool_cap = (task.max_tool_calls or max_tool_calls) if respect_task_budgets else max_tool_calls
+        eff_max_requests = (
+            task.max_requests if (respect_task_budgets and task.max_requests is not None) else max_requests
+        )
+
         inherited = os.environ
         if fixed_effort:
             inherited = {k: v for k, v in inherited.items() if not k.startswith(("GAP_", "PI_GAP_"))}
@@ -205,7 +249,7 @@ def run_single_trial(
             "GAP_HOME": str(fake_home),
             "GAP_AUTH_PATH": str(auth_path),
             "PI_GAP_TRACE": str(trace_path),
-            "GAP_MAX_TURN_TOOL_CALLS": str(max_tool_calls),
+            "GAP_MAX_TURN_TOOL_CALLS": str(eff_tool_cap),
             "GAP_NOTIFY": "0",
             **task.extra_env,
             **ABLATION_ENVS[ablation],
@@ -215,52 +259,91 @@ def run_single_trial(
             cfg = fake_home / ".gap-harness"
             cfg.mkdir()
             (cfg / "model-thinking-levels.json").write_text(json.dumps({f"{provider}/{model}": fixed_effort}))
-            env.update(GAP_MAX_TURN_REQUESTS="24", GAP_ADAPTIVE_EFFORT="0",
-                       GAP_SUBAGENT_EFFORT=fixed_effort, GAP_SUBAGENT_MODEL=model,
-                       PYTHONDONTWRITEBYTECODE="1")
-        cmd = [
-            str(binary),
-            "-P",
-            provider,
-            "-m",
-            model,
-            "--json",
-            "-p",
-            task.prompt,
-        ]
+            env.update(
+                GAP_MAX_TURN_REQUESTS=str(eff_max_requests or 24),
+                GAP_ADAPTIVE_EFFORT="0",
+                GAP_SUBAGENT_EFFORT=fixed_effort,
+                GAP_SUBAGENT_MODEL=model,
+                PYTHONDONTWRITEBYTECODE="1",
+            )
+        elif eff_max_requests is not None:
+            env["GAP_MAX_TURN_REQUESTS"] = str(eff_max_requests)
+
+        prompts = [task.prompt, *task.turns]
+        session_id = f"eval-{task.name}-{trial_idx}" if len(prompts) > 1 else None
         t0 = time.monotonic()
         timed_out = False
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=wd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-            exit_code = proc.returncode
-            stdout = proc.stdout
-            stderr = proc.stderr
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = -1
-            stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        exit_code = 0
+        stdout_chunks: list[str] = []
+        stderr_chunks: list[str] = []
+
+        for turn_prompt in prompts:
+            elapsed = time.monotonic() - t0
+            remaining = max(1.0, eff_timeout - elapsed)
+            cmd = [str(binary), "-P", provider, "-m", model, "--json"]
+            if session_id is not None:
+                cmd.extend(["--session", session_id])
+            cmd.extend(["-p", turn_prompt])
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=wd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                )
+                exit_code = proc.returncode
+                stdout_chunks.append(proc.stdout)
+                stderr_chunks.append(proc.stderr)
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                exit_code = -1
+                out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                stdout_chunks.append(out_s)
+                stderr_chunks.append(err_s)
+                break
+            if exit_code != 0:
+                break
+
         wall_sec = round(time.monotonic() - t0, 2)
+        stdout = "\n".join(stdout_chunks)
+        stderr = "\n".join(stderr_chunks)
 
         parsed = parse_ndjson_events(stdout)
+        milestones_summary: dict[str, Any] | None = None
+        if task.verify_milestones is not None:
+            try:
+                ms_raw = task.verify_milestones(wd)
+                milestones_summary = {
+                    "passed": sum(1 for _, ok_m, _ in ms_raw if ok_m),
+                    "total": len(ms_raw),
+                    "items": [
+                        {"name": name, "passed": bool(ok_m), "detail": detail}
+                        for name, ok_m, detail in ms_raw
+                    ],
+                }
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                milestones_summary = {
+                    "passed": 0,
+                    "total": 0,
+                    "items": [{"name": "verifier_error", "passed": False, "detail": str(exc)}],
+                }
+
         try:
             artifact_ok, verify_msg = task.verify(wd)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             artifact_ok, verify_msg = False, f"Verifier error: {exc}"
         if fixed_effort:
             sessions = fake_home / ".gap-harness/sessions"
+            root_sessions = list(sessions.glob("*/*.jsonl"))
             workers = list(sessions.glob("*/*.subagents/*.jsonl"))
             parsed["worker_sessions"] = len(workers)
+            parsed["session_diagnostics"] = analyze_long_horizon_sessions([*root_sessions, *workers])
             parsed["journal_models"] = sorted({
                 f"{entry.get('provider')}/{entry.get('model')}"
-                for path in [*sessions.glob("*/*.jsonl"), *workers]
+                for path in [*root_sessions, *workers]
                 for line in path.read_text().splitlines() if '"type":"run"' in line
                 if (entry := json.loads(line)).get("type") == "run"
             })
@@ -272,6 +355,13 @@ def run_single_trial(
                 and parsed["telemetry"].get("subagent_requests", 0) >= 2
             ):
                 artifact_ok, verify_msg = False, "Two concurrent workers not observed"
+            if task.min_workers > 0 and not (
+                len(workers) >= task.min_workers
+                and parsed["tool_calls"].get("subagent", 0) >= 1
+                and parsed["telemetry"].get("peak_concurrent_streams", 0) >= min(2, task.min_workers)
+                and parsed["telemetry"].get("subagent_requests", 0) >= task.min_workers
+            ):
+                artifact_ok, verify_msg = False, f"At least {task.min_workers} concurrent workers not observed"
             if task.name == "undo_experiment_cleanup" and not parsed["tool_calls"].get("undo"):
                 artifact_ok, verify_msg = False, "Undo not observed"
 
@@ -289,7 +379,7 @@ def run_single_trial(
             and (not parsed["admitted_failure"])
         )
 
-        return {
+        result: dict[str, Any] = {
             "task": task.name,
             "category": task.category,
             "ablation": ablation,
@@ -307,6 +397,9 @@ def run_single_trial(
             "trace": trace_stats,
             **parsed,
         }
+        if milestones_summary is not None:
+            result["milestones"] = milestones_summary
+        return result
 
 
 def summarize_results(results: list[dict[str, Any]], provider: str, model: str, ablations: list[str]) -> str:

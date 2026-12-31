@@ -65,3 +65,14 @@ python3 -B -m evals.engineering --run --candidate target/release/gap-harness -k 
 Serial CLI runs use codex/gpt-6.2-sol at high effort, adaptive effort off, 240 seconds per process, 24 root requests and 40 tool calls as harness budget settings. The harness may allow a final answer after the budget. Each run uses a fresh repository and HOME, not a security sandbox. Server-side prompt caches and service latency cannot be controlled. Preserve `config.json`, `runs.jsonl` and `report.md` together. The JSONL is flushed after each trial; partial reports are not complete runs. Do not publish raw logs or model text. A failed grade, timeout or missing request telemetry returns nonzero.
 
 Compare quality first, including all failures. The Markdown totals include only the same successful (task, repetition) pairs with telemetry on both builds. Timing covers CLI startup through exit, excluding setup and external grading. Request/token counts use `done.telemetry` (root and worker model spans) plus root `compaction_usage` events; transport retries are separate, and worker-local compactions are not exposed. Tool counts are CLI events, not worker internals. Cached tokens are part of input, not an additional charge. One run is a diagnostic, not proof of an improvement.
+
+## Tier 2: Long-horizon benchmark (20–50 rounds, compaction & worktree conflicts)
+
+The pinned 12-task engineering suite above is a guardrail against regressions, not a ceiling test. Use `evals/long_horizon.py` for multi-file migrations, multi-document compaction survival, and multi-worker shared-file merge conflicts with 5-milestone grading and process diagnostics (`rereads`, `pre->post` compaction cache hit rate, `solo rounds`, `edit rework`, and `sec/milestone`).
+
+```sh
+python3 -B -m evals.long_horizon --check
+python3 -B -m evals.long_horizon --run --out evals/results/lh-baseline-01
+python3 -B -m evals.long_horizon --run --natural-window --tasks lh_natural_compaction_fix --out evals/results/lh-natural-01
+python3 -B -m evals.long_horizon --run --baseline <ref-bin> --candidate target/release/gap-harness -k 2 --out evals/results/lh-paired-01
+```

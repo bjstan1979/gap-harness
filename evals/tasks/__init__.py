@@ -15,6 +15,12 @@ class EvalTask:
     verify: Callable[[Path], tuple[bool, str]]
     tier: str = "standard"
     extra_env: dict[str, str] = field(default_factory=dict)
+    timeout_sec: int | None = None
+    max_requests: int | None = None
+    max_tool_calls: int | None = None
+    turns: tuple[str, ...] = ()
+    verify_milestones: Callable[[Path], list[tuple[str, bool, str]]] | None = None
+    min_workers: int = 0
 
 
 from .epistemic import TASKS as EPISTEMIC_TASKS

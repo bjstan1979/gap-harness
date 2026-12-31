@@ -472,5 +472,87 @@ def pressure_counts(events):
                 repeated_ranges=repeats, repeats_across_checkpoints=across)
 
 
+def analyze_long_horizon_sessions(session_files: list[Path]) -> dict[str, Any]:
+    """Extract long-horizon behavioral diagnostics from root/worker session JSONL files."""
+    rounds = 0
+    solo_rounds = 0
+    max_width = 0
+    edits_by_file: Counter[str] = Counter()
+    total_edits = 0
+    edit_errors = 0
+    edit_error_reasons: Counter[str] = Counter()
+    call_name_by_id: dict[str, str] = {}
+
+    for path in sorted(session_files):
+        if not path.is_file():
+            continue
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    entry = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("type") != "message":
+                    continue
+                msg = entry.get("message") or {}
+                role = msg.get("role")
+                if role == "assistant":
+                    tcs = msg.get("tool_calls") or []
+                    if tcs:
+                        rounds += 1
+                        width = len(tcs)
+                        if width == 1:
+                            solo_rounds += 1
+                        if width > max_width:
+                            max_width = width
+                    for tc in tcs:
+                        name = tc.get("name", "unknown")
+                        tc_id = tc.get("id", "")
+                        if tc_id:
+                            call_name_by_id[tc_id] = name
+                        if name == "edit":
+                            total_edits += 1
+                            try:
+                                args = json.loads(tc.get("arguments") or "{}")
+                            except json.JSONDecodeError:
+                                args = {}
+                            if isinstance(args, dict):
+                                if isinstance(args.get("path"), str) and args["path"].strip():
+                                    edits_by_file[args["path"].strip()] += 1
+                                elif isinstance(args.get("files"), list):
+                                    for item in args["files"]:
+                                        if isinstance(item, dict) and isinstance(item.get("path"), str):
+                                            p = item["path"].strip()
+                                            if p:
+                                                edits_by_file[p] += 1
+                elif role == "tool":
+                    tname = msg.get("tool_name") or call_name_by_id.get(msg.get("tool_call_id", ""), "unknown")
+                    if tname == "edit" and msg.get("is_error"):
+                        edit_errors += 1
+                        edit_error_reasons[classify_tool_error("edit", msg.get("content") or "")] += 1
+
+    rework_edits = sum(max(0, count - 1) for count in edits_by_file.values())
+    total_file_edits = sum(edits_by_file.values())
+    return {
+        "tool_batches": {
+            "rounds": rounds,
+            "solo": solo_rounds,
+            "max_width": max_width,
+            "solo_ratio": round(solo_rounds / rounds, 4) if rounds else 0.0,
+        },
+        "edit_rework": {
+            "total_edits": total_edits,
+            "total_file_edits": total_file_edits,
+            "unique_files": len(edits_by_file),
+            "rework_edits": rework_edits,
+            "edit_errors": edit_errors,
+            "error_reasons": dict(edit_error_reasons),
+        },
+    }
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
