@@ -18,9 +18,6 @@ use std::path::Path;
 use std::time::Instant;
 use tokio::sync::watch;
 
-/// Empirically tuned from Official Codex 1..6 stream concurrency scaling probe
-/// (`gpt-6.2-sol`: 170 TPS @ n=6; `gpt-6.1-terra`: 223 TPS @ n=6; 0% 429).
-pub const DEFAULT_MAX_CONCURRENT_UNITS: usize = 6;
 pub const MAX_GRAPH_UNITS: usize = 12;
 const MAX_VERIFY_OUTPUT_CHARS: usize = 12_000;
 
@@ -47,16 +44,6 @@ pub struct ExecutionPlan {
     /// Downstream dependent indices for each unit `index`.
     pub dependents: Vec<Vec<usize>>,
     pub has_dependencies: bool,
-}
-
-pub fn max_concurrent_units() -> usize {
-    crate::config::positive(
-        std::env::var("GAP_MAX_CONCURRENT_SUBAGENTS")
-            .ok()
-            .as_deref(),
-    )
-    .unwrap_or(DEFAULT_MAX_CONCURRENT_UNITS)
-    .min(8)
 }
 
 /// Parse an optional `verify` field (accepts either a shell command string or

@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 static LOGIN_ENV: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
 
 fn use_login_shell_every_call() -> bool {
-    std::env::var("GAP_LOGIN_SHELL").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+    crate::config::ExecutionConfig::from_env().login_shell
 }
 
 /// Probe login-shell environment variables once per process so `bash -c` inherits

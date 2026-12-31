@@ -6,7 +6,7 @@ use super::mouse::copy_to_clipboard;
 use super::text::{clean, one_line, wrap};
 use super::theme::ThemeId;
 use super::{Frontend, UiAsyncMsg, hud};
-use crate::agent::context::{auto_compact_enabled, effective_context_limit};
+use crate::agent::context::effective_context_limit_with;
 use crate::agent::runner::{
     AgentEvent, AgentRuntime, Recovery, UserMessage, classify_user_message,
 };
@@ -490,8 +490,13 @@ impl Frontend {
             .as_deref()
             .map(|b| format!(" ({b}{})", if app.vcs.dirty { "*" } else { "" }))
             .unwrap_or_default();
-        let ctx_limit = effective_context_limit(app.context_window);
-        let ctx_desc = if auto_compact_enabled() {
+        let config = crate::config::ContextConfig::from_env();
+        let ctx_limit = effective_context_limit_with(
+            app.context_window,
+            config.enabled,
+            config.override_tokens,
+        );
+        let ctx_desc = if config.enabled {
             format!(
                 "compact at {}, window {}",
                 hud::fmt_tokens(ctx_limit as u64),
