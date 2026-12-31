@@ -263,20 +263,24 @@ impl AppState {
                     self.ui_state = AgentUiState::Ready;
                 }
                 if aborted {
-                    self.push_system(match status {
-                        RunStatus::BudgetExhausted => "Turn budget exhausted.",
-                        RunStatus::Interrupted => {
-                            "Connection interrupted. The unfinished reply was not kept. /continue picks up from the last completed step."
+                    use crate::agent::runner::ErrorKind;
+                    match status {
+                        RunStatus::BudgetExhausted => {
+                            self.push_error(ErrorKind::Budget, "Turn budget exhausted.")
                         }
-                        RunStatus::Failed => "Turn failed.",
-                        _ => "Turn stopped.",
-                    });
+                        RunStatus::Interrupted => self.push_error(
+                            ErrorKind::Connection,
+                            "Connection interrupted. The unfinished reply was not kept.",
+                        ),
+                        RunStatus::Failed => self.push_error(ErrorKind::Other, "Turn failed."),
+                        _ => self.push_system("Turn stopped."),
+                    }
                 }
             }
             AgentEvent::Telemetry(_) | AgentEvent::ExecutionTiming { .. } => {}
-            AgentEvent::Error(e) => {
+            AgentEvent::Error { kind, message } => {
                 self.ui_state = AgentUiState::Error;
-                self.push_system(format!("Error: {e}"));
+                self.push_error(kind, format!("Error: {message}"));
             }
         }
     }

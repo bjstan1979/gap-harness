@@ -15,7 +15,7 @@ fn update_rows(app: &mut AppState, width: usize) {
         app.show_tool_details,
     )
         .hash(&mut view_h);
-    let banner = app.blocks.iter().all(|b| matches!(b, UiBlock::System(_)));
+    let banner = app.blocks.iter().all(|b| matches!(b, UiBlock::System { .. }));
     if banner {
         (app.model.as_str(), app.provider.as_str(), &app.cwd).hash(&mut view_h);
     }
@@ -77,10 +77,10 @@ fn update_rows(app: &mut AppState, width: usize) {
             UiBlock::User(text) => {
                 let has_prior_turn = app.blocks[..idx]
                     .iter()
-                    .any(|b| !matches!(b, UiBlock::System(_)));
+                    .any(|b| !matches!(b, UiBlock::System { .. }));
                 (0, text, has_prior_turn).hash(&mut h);
             }
-            UiBlock::System(text) => (1, text).hash(&mut h),
+            UiBlock::System { text, error } => (1, text, error.map(|k| k as u8)).hash(&mut h),
             UiBlock::Assistant { text, thinking } => {
                 let active = app.busy && idx + 1 == count;
                 let expanded = app.is_thinking_expanded(idx);
@@ -184,7 +184,7 @@ fn block_lines(
         UiBlock::User(text) => {
             if app.blocks[..idx]
                 .iter()
-                .any(|b| !matches!(b, UiBlock::System(_)))
+                .any(|b| !matches!(b, UiBlock::System { .. }))
             {
                 let rule_w = width.saturating_sub(4).min(36);
                 if rule_w >= 8 {
@@ -313,7 +313,34 @@ fn block_lines(
                 lines.push((Line::raw(""), None, RowWrap::default()));
             }
         }
-        UiBlock::System(msg) => {
+        UiBlock::System { text: msg, error } => {
+            if let Some(kind) = error {
+                // Classified error: left bar frame + recovery hint, so it
+                // stands out from the notice stream and says what to do next.
+                let bar = Span::styled("  ┃ ", Style::default().fg(t.error));
+                for (line, wrap) in wrap_plain_lines(
+                    &clean(msg),
+                    bar.clone(),
+                    Style::default().fg(t.error).add_modifier(Modifier::BOLD),
+                    width,
+                ) {
+                    lines.push((line, None, wrap));
+                }
+                if let Some(hint) = kind.hint() {
+                    for (line, wrap) in wrap_plain_lines(
+                        hint,
+                        bar,
+                        Style::default().fg(t.text_secondary).add_modifier(Modifier::ITALIC),
+                        width,
+                    ) {
+                        lines.push((line, None, wrap));
+                    }
+                }
+                if !matches!(app.blocks.get(idx + 1), None | Some(UiBlock::System { .. })) {
+                    lines.push((Line::raw(""), None, RowWrap::default()));
+                }
+                return lines;
+            }
             let color =
                 if msg.starts_with("Error:") || msg.contains("failed:") || msg.contains("Failed") {
                     t.error
@@ -340,7 +367,7 @@ fn block_lines(
             ) {
                 lines.push((line, None, wrap));
             }
-            if !matches!(app.blocks.get(idx + 1), None | Some(UiBlock::System(_))) {
+            if !matches!(app.blocks.get(idx + 1), None | Some(UiBlock::System { .. })) {
                 lines.push((Line::raw(""), None, RowWrap::default()));
             }
         }
@@ -491,21 +518,29 @@ pub(super) fn wrap_styled_lines_1to1(
 
 fn render_welcome_banner(lines: &mut Vec<Line<'static>>, app: &AppState, t: &ThemePalette) {
     lines.push(Line::raw(""));
-    // Brand mark: the gap itself, two blocks with space between. Full blocks
-    // only: half blocks render dark on the System theme native palette.
-    lines.push(Line::from(vec![
-        Span::styled(
-            "  █ █ ",
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            "gap-harness",
-            Style::default()
-                .fg(t.text_bright)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  ·  ready to work", Style::default().fg(t.text_secondary)),
-    ]));
+    // Logo: two solid pillars with the gap between them, accent cooling into
+    // accent_alt across the mark. Full blocks only, so it stays solid on the
+    // System theme's native palette too.
+    let pillar = |color: ratatui::style::Color| {
+        Span::styled("██████", Style::default().fg(color).add_modifier(Modifier::BOLD))
+    };
+    for row in 0..3 {
+        let mut spans = vec![Span::raw("  "), pillar(t.accent), Span::raw("    ")];
+        spans.push(pillar(t.accent_alt));
+        if row == 1 {
+            spans.push(Span::styled(
+                "   gap-harness",
+                Style::default()
+                    .fg(t.text_bright)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(
+                "  ·  ready to work",
+                Style::default().fg(t.text_secondary),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
     lines.push(Line::from(vec![
         Span::styled("    model     ", Style::default().fg(t.muted)),
         Span::styled(

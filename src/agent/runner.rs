@@ -172,7 +172,37 @@ pub enum AgentEvent {
     TurnDone {
         status: RunStatus,
     },
-    Error(String),
+    Error {
+        kind: ErrorKind,
+        message: String,
+    },
+}
+
+/// What kind of failure reached the user, so the frontend can show the right
+/// recovery hint instead of guessing from message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Provider/network failure: retrying usually works.
+    Connection,
+    /// Turn budget (requests/tools/time) ran out.
+    Budget,
+    /// Local state could not be saved (goal, alarms, linked jobs).
+    Persistence,
+    /// Anything else.
+    Other,
+}
+
+impl ErrorKind {
+    pub fn hint(self) -> Option<&'static str> {
+        match self {
+            Self::Connection => Some("Check the connection, then /continue to pick up."),
+            Self::Budget => Some("Send a follow-up to keep going, or narrow the task."),
+            Self::Persistence => {
+                Some("Local state was not saved. Check disk space and permissions.")
+            }
+            Self::Other => None,
+        }
+    }
 }
 
 /// Ends at provider completion or when the request is dropped (e.g. on
@@ -692,13 +722,17 @@ impl AgentRuntime {
         }
         if status == RunStatus::Cancelled {
             if let Err(err) = std::fs::write(super::cancel_chain::scope(&self.session), []) {
-                let _ = event_tx.send(AgentEvent::Error(format!(
-                    "Could not cancel linked jobs: {err}"
-                )));
+                let _ = event_tx.send(AgentEvent::Error {
+                    kind: ErrorKind::Persistence,
+                    message: format!("Could not cancel linked jobs: {err}"),
+                });
             }
         }
         if let Err(err) = self.apply_goal_updates() {
-            let _ = event_tx.send(AgentEvent::Error(format!("Cannot save goal: {err}")));
+            let _ = event_tx.send(AgentEvent::Error {
+                kind: ErrorKind::Persistence,
+                message: format!("Cannot save goal: {err}"),
+            });
         }
         self.gate.armed = false;
         let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
@@ -708,9 +742,10 @@ impl AgentRuntime {
             }
             Ok(false) => {}
             Err(err) => {
-                let _ = event_tx.send(AgentEvent::Error(format!(
-                    "Could not save alarm cancellation: {err}"
-                )));
+                let _ = event_tx.send(AgentEvent::Error {
+                    kind: ErrorKind::Persistence,
+                    message: format!("Could not save alarm cancellation: {err}"),
+                });
             }
         }
         let run_error = matches!(status, RunStatus::Interrupted | RunStatus::Failed)
@@ -738,7 +773,15 @@ impl AgentRuntime {
             telemetry_summary.clone(),
         );
         if let Some(err) = result.as_ref().err().or(saved.as_ref().err()) {
-            let _ = event_tx.send(AgentEvent::Error(err.to_string()));
+            let kind = if matches!(status, RunStatus::Interrupted) {
+                ErrorKind::Connection
+            } else {
+                ErrorKind::Other
+            };
+            let _ = event_tx.send(AgentEvent::Error {
+                kind,
+                message: err.to_string(),
+            });
         }
         if let Some(summary) = telemetry_summary {
             let _ = event_tx.send(AgentEvent::Telemetry(summary));
@@ -795,7 +838,10 @@ impl AgentRuntime {
             }
 
             if budget.requests_exhausted() {
-                let _ = event_tx.send(AgentEvent::Error("Turn request limit reached".into()));
+                let _ = event_tx.send(AgentEvent::Error {
+                    kind: ErrorKind::Budget,
+                    message: "Turn request limit reached".into(),
+                });
                 return Ok(RunStatus::BudgetExhausted);
             }
             // Only between complete tool batches: never break assistant/tool pairing.
@@ -1088,7 +1134,10 @@ impl AgentRuntime {
                 && (!output.tool_calls.is_empty() || looks_like_raw_tool_call(&output.text))
             {
                 dispatch::abort_early_tasks(early_tasks);
-                let _ = event_tx.send(AgentEvent::Error("Turn tool or time limit reached. The model attempted another tool call instead of returning a final answer.".into()));
+                let _ = event_tx.send(AgentEvent::Error {
+                    kind: ErrorKind::Budget,
+                    message: "Turn tool or time limit reached. The model attempted another tool call instead of returning a final answer.".into(),
+                });
                 return Ok(RunStatus::BudgetExhausted);
             }
             if output.stop_reason.is_none() {

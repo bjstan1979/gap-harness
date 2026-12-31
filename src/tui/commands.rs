@@ -150,7 +150,10 @@ impl Frontend {
                 _ = crate::agent::shell::cancelled(&mut cancel_rx) => None,
             };
             if let Err(err) = guard.apply_goal_updates() {
-                let _ = agent_tx.send(AgentEvent::Error(format!("Cannot save goal: {err}")));
+                let _ = agent_tx.send(AgentEvent::Error {
+                    kind: crate::agent::runner::ErrorKind::Persistence,
+                    message: format!("Cannot save goal: {err}"),
+                });
             }
             let msg = match outcome {
                 Some(Ok(notice)) => UiAsyncMsg::Compacted {

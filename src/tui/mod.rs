@@ -947,7 +947,10 @@ impl Frontend {
                 .run_user_shell(&command, &id, &tx, cancel_rx)
                 .await;
             if let Err(e) = result {
-                let _ = tx.send(AgentEvent::Error(e.to_string()));
+                let _ = tx.send(AgentEvent::Error {
+                    kind: crate::agent::runner::ErrorKind::Other,
+                    message: e.to_string(),
+                });
             }
             let _ = tx.send(AgentEvent::TurnDone {
                 status: RunStatus::Completed,

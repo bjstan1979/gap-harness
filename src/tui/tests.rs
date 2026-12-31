@@ -1431,7 +1431,10 @@ fn transcript_copy_rejoins_soft_wrapped_paths_and_preserves_hard_breaks() {
         elapsed_ms: Some(12),
     });
     app.show_tool_details = true;
-    app.blocks.push(UiBlock::System(long_path.into()));
+    app.blocks.push(UiBlock::System {
+        text: long_path.into(),
+        error: None,
+    });
 
     let mut terminal = Terminal::new(TestBackend::new(60, 40)).unwrap();
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();

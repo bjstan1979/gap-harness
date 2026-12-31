@@ -49,7 +49,12 @@ pub enum UiBlock {
         started_at: Option<Instant>,
         elapsed_ms: Option<u64>,
     },
-    System(String),
+    System {
+        text: String,
+        /// Set when this notice is a classified error; drives the error
+        /// frame and recovery hint in the transcript.
+        error: Option<crate::agent::runner::ErrorKind>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -795,7 +800,17 @@ impl AppState {
     }
 
     pub fn push_system(&mut self, msg: impl Into<String>) {
-        self.blocks.push(UiBlock::System(msg.into()));
+        self.blocks.push(UiBlock::System {
+            text: msg.into(),
+            error: None,
+        });
+    }
+
+    pub fn push_error(&mut self, kind: crate::agent::runner::ErrorKind, msg: impl Into<String>) {
+        self.blocks.push(UiBlock::System {
+            text: msg.into(),
+            error: Some(kind),
+        });
     }
 
     pub fn last_answer(&self) -> Option<&str> {

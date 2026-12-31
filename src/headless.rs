@@ -195,7 +195,10 @@ async fn turn(
             Ok(status)
         }
         Recovery::Uncertain(message) => {
-            let _ = tx.send(AgentEvent::Error(message));
+            let _ = tx.send(AgentEvent::Error {
+            kind: crate::agent::runner::ErrorKind::Other,
+            message,
+        });
             let _ = tx.send(AgentEvent::TurnDone {
                 status: RunStatus::Interrupted,
             });
@@ -316,7 +319,7 @@ async fn print_text(mut rx: mpsc::UnboundedReceiver<AgentEvent>) {
                 ));
             }
             AgentEvent::Retry(text) => note(&format!("\n[retry] {text}")),
-            AgentEvent::Error(e) => note(&format!("\n[error] {e}")),
+            AgentEvent::Error { message: e, .. } => note(&format!("\n[error] {e}")),
             AgentEvent::TurnDone { .. } => {
                 let _ = writeln!(std::io::stdout());
                 break;
@@ -455,7 +458,7 @@ async fn print_json(
             },
             AgentEvent::GapStatus(s) => json!({ "type": "gap_status", "status": s }),
             AgentEvent::Steered(text) => json!({ "type": "steered", "text": text }),
-            AgentEvent::Error(e) => {
+            AgentEvent::Error { message: e, .. } => {
                 error = Some(e.clone());
                 if result_only {
                     continue;

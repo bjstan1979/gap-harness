@@ -638,7 +638,7 @@ pub async fn run_acp_server(
                                         }),
                                     );
                                 }
-                                AgentEvent::Error(e) => {
+                                AgentEvent::Error { message: e, .. } => {
                                     send_session_update(
                                         &tx_stream,
                                         &sid_stream,

@@ -1396,7 +1396,7 @@ async fn run_one_subagent(
                     phase = Phase::Idle;
                     emit_child(format!("retrying: {}", compact_clip(&note, 60)), tool_calls);
                 }
-                AgentEvent::Error(e) => {
+                AgentEvent::Error { message: e, .. } => {
                     emit_child(format!("error: {}", compact_clip(&e, 60)), tool_calls);
                     last_error = Some(e);
                 }
