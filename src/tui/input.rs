@@ -438,7 +438,7 @@ fn completion_key(app: &mut AppState, key: KeyEvent) -> Handled {
                 app.accept_completion(item);
                 return Handled::Yes(None);
             }
-            (KeyCode::Esc, _) if !app.runtime_busy() => {
+            (KeyCode::Esc, _) => {
                 app.slash_dismissed = true;
                 return Handled::Yes(None);
             }

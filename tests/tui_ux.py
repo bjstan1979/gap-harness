@@ -236,6 +236,20 @@ def interjection_does_not_displace_the_task(t):
 
 
 @case
+def escape_dismisses_commands_before_stopping_a_turn(t):
+    t.start().plan([bash("sleep 20"), DONE], OK)
+    t.type("go", "Enter")
+    t.wait("TOOL:bash")
+    t.type("/")
+    t.wait("Commands (")
+    t.keys("Escape")
+    t.wait(lambda screen: "Commands (" not in screen and "TOOL:bash" in screen, 2)
+    assert t.editor() == "/"
+    t.keys("Escape")
+    t.wait("Turn stopped.", 3)
+
+
+@case
 def commands_during_a_turn_do_not_freeze_the_interface(t):
     t.start().plan([bash("sleep 20"), DONE], OK)
     t.type("go", "Enter")
