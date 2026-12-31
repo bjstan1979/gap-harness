@@ -35,6 +35,7 @@ def suite_hash() -> str:
         root / "tasks" / "__init__.py",
         root / "tasks" / "long_horizon.py",
         root / "tasks" / "long_horizon_ext.py",
+        root / "tasks" / "long_horizon_blindspots.py",
     ]
     return hashlib.sha256("".join(map(digest, files)).encode()).hexdigest()
 

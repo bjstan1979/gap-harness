@@ -21,6 +21,8 @@ class EvalTask:
     turns: tuple[str, ...] = ()
     verify_milestones: Callable[[Path], list[tuple[str, bool, str]]] | None = None
     min_workers: int = 0
+    required_tools: tuple[str, ...] = ()
+    interrupt_after_tools: int = 0
 
 
 from .epistemic import TASKS as EPISTEMIC_TASKS

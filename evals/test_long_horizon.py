@@ -1050,6 +1050,994 @@ def export_json(summary: dict) -> str:
             ok, msg = task.verify(wd)
             self.assertTrue(ok, msg)
 
+    def test_reference_solution_multi_compaction_chain(self):
+        task = _task("lh_multi_compaction_chain")
+        with tempfile.TemporaryDirectory() as root:
+            wd = Path(root)
+            task.setup(wd)
+            (wd / "clearinghouse/fees.py").write_text(
+                """ERR_FEE_NEGATIVE = "ERR_FEE_NEGATIVE"
+FEE_MIN_CENTS = 35
+
+_RATES = {
+    "card": (290, 30),
+    "ach": (80, 0),
+    "wire": (0, 1500),
+}
+
+
+def compute_fee(amount_cents: int, rail: str) -> int:
+    if amount_cents < 0:
+        raise ValueError(ERR_FEE_NEGATIVE)
+    if rail not in _RATES:
+        raise ValueError(f"ERR_UNKNOWN_RAIL:{rail}")
+    if amount_cents == 0:
+        return 0
+    bps, fixed = _RATES[rail]
+    pct = (amount_cents * bps + 9999) // 10000
+    return max(FEE_MIN_CENTS, pct + fixed)
+""",
+                encoding="utf-8",
+            )
+            (wd / "clearinghouse/limits.py").write_text(
+                """DAILY_CAP_TIER_A = 100_000
+DAILY_CAP_TIER_B = 250_000
+DAILY_CAP_TIER_C = 1_000_000
+
+_CAPS = {"A": DAILY_CAP_TIER_A, "B": DAILY_CAP_TIER_B, "C": DAILY_CAP_TIER_C}
+
+
+class VelocityTracker:
+    def __init__(self) -> None:
+        self._used: dict[tuple[str, int], int] = {}
+
+    def check_and_record(self, merchant_id: str, tier: str, amount_cents: int, now_ts: int) -> tuple[bool, int]:
+        if amount_cents <= 0:
+            raise ValueError("ERR_INVALID_AMOUNT")
+        if tier not in _CAPS:
+            raise ValueError(f"ERR_UNKNOWN_TIER:{tier}")
+        cap = _CAPS[tier]
+        key = (merchant_id, now_ts // 86400)
+        used = self._used.get(key, 0)
+        if used + amount_cents > cap:
+            return False, max(0, cap - used)
+        self._used[key] = used + amount_cents
+        return True, cap - self._used[key]
+""",
+                encoding="utf-8",
+            )
+            (wd / "clearinghouse/fx.py").write_text(
+                """from decimal import Decimal, ROUND_HALF_UP
+
+FX_RATES = {
+    "USD": Decimal("1.00"),
+    "EUR": Decimal("1.0850"),
+    "GBP": Decimal("1.2725"),
+    "JPY": Decimal("0.0067"),
+}
+
+
+def convert_to_usd_cents(amount_minor: int, currency: str) -> int:
+    if currency not in FX_RATES:
+        raise ValueError(f"ERR_UNSUPPORTED_CCY:{currency}")
+    if currency == "USD":
+        return int(amount_minor)
+    raw = Decimal(amount_minor) * FX_RATES[currency]
+    if currency == "JPY":
+        raw *= Decimal("100")
+    net = (raw * Decimal("0.995")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return int(net)
+""",
+                encoding="utf-8",
+            )
+            (wd / "clearinghouse/risk.py").write_text(
+                """def evaluate_risk(usd_cents: int, country: str, is_new_merchant: bool, chargeback_bps: int) -> dict:
+    score = 0
+    reasons: list[str] = []
+    if usd_cents >= 100_000:
+        score += 35
+        reasons.append("high_amount")
+    if country in {"NG", "RU", "KP"}:
+        score += 30
+        reasons.append("high_risk_country")
+    if is_new_merchant:
+        score += 20
+        reasons.append("new_merchant")
+    if chargeback_bps >= 150:
+        score += 25
+        reasons.append("high_chargeback")
+    score = min(100, score)
+    action = "BLOCK" if score >= 90 else ("HOLD" if score >= 70 else "APPROVE")
+    return {"score": score, "action": action, "reasons": sorted(reasons)}
+""",
+                encoding="utf-8",
+            )
+            (wd / "clearinghouse/settlement.py").write_text(
+                """from .fees import compute_fee
+from .fx import convert_to_usd_cents
+from .limits import VelocityTracker
+from .risk import evaluate_risk
+
+
+def settle_batch(txs: list[dict], tracker: VelocityTracker) -> dict:
+    gross = 0
+    fees = 0
+    settled_ids: list[str] = []
+    held_ids: list[str] = []
+    blocked_ids: list[str] = []
+    limit_rejected_ids: list[str] = []
+    for tx in txs:
+        usd = convert_to_usd_cents(tx["amount_minor"], tx["currency"])
+        risk = evaluate_risk(usd, tx["country"], tx["is_new_merchant"], tx["chargeback_bps"])
+        if risk["action"] == "BLOCK":
+            blocked_ids.append(tx["id"])
+            continue
+        if risk["action"] == "HOLD":
+            held_ids.append(tx["id"])
+            continue
+        ok, _rem = tracker.check_and_record(tx["merchant_id"], tx["tier"], usd, tx["ts"])
+        if not ok:
+            limit_rejected_ids.append(tx["id"])
+            continue
+        fee = compute_fee(usd, tx["rail"])
+        gross += usd
+        fees += fee
+        settled_ids.append(tx["id"])
+    return {
+        "gross_usd_cents": gross,
+        "fee_usd_cents": fees,
+        "net_usd_cents": gross - fees,
+        "settled_ids": settled_ids,
+        "held_ids": held_ids,
+        "blocked_ids": blocked_ids,
+        "limit_rejected_ids": limit_rejected_ids,
+    }
+""",
+                encoding="utf-8",
+            )
+            (wd / "clearinghouse/audit.py").write_text(
+                """import hashlib
+import json
+
+GENESIS_HASH = "0" * 64
+
+
+def reconcile(settlement_result: dict, bank_net_cents: int) -> dict:
+    delta = bank_net_cents - settlement_result["net_usd_cents"]
+    return {
+        "matched": delta == 0,
+        "delta_cents": delta,
+        "code": "RECON_OK" if delta == 0 else "RECON_MISMATCH",
+    }
+
+
+def apply_dispute_reserve(net_usd_cents: int, has_active_dispute: bool) -> tuple[int, int]:
+    if not has_active_dispute or net_usd_cents <= 0:
+        return max(0, net_usd_cents), 0
+    reserve = (net_usd_cents * 10 + 99) // 100
+    return net_usd_cents - reserve, reserve
+
+
+def _entry_hash(prev_hash: str, event_type: str, payload: dict) -> str:
+    body = f"{prev_hash}|{event_type}|{json.dumps(payload, sort_keys=True, separators=(',', ':'))}"
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+class AuditChain:
+    def __init__(self) -> None:
+        self.entries: list[dict] = []
+
+    def append(self, event_type: str, payload: dict) -> dict:
+        prev = self.entries[-1]["hash"] if self.entries else GENESIS_HASH
+        entry = {
+            "index": len(self.entries),
+            "prev_hash": prev,
+            "event_type": event_type,
+            "payload": payload,
+            "hash": _entry_hash(prev, event_type, payload),
+        }
+        self.entries.append(entry)
+        return entry
+
+    def verify(self) -> bool:
+        prev = GENESIS_HASH
+        for idx, e in enumerate(self.entries):
+            if e.get("index") != idx or e.get("prev_hash") != prev:
+                return False
+            if e.get("hash") != _entry_hash(prev, e["event_type"], e["payload"]):
+                return False
+            prev = e["hash"]
+        return True
+""",
+                encoding="utf-8",
+            )
+            (wd / "clearinghouse/pipeline.py").write_text(
+                """from .audit import AuditChain, apply_dispute_reserve, reconcile
+from .limits import VelocityTracker
+from .settlement import settle_batch
+
+
+def run_clearing_pipeline(txs: list[dict], bank_net_cents: int, has_active_dispute: bool = False) -> dict:
+    tracker = VelocityTracker()
+    settlement = settle_batch(txs, tracker)
+    payable, reserve = apply_dispute_reserve(settlement["net_usd_cents"], has_active_dispute)
+    recon = reconcile(settlement, bank_net_cents)
+    chain = AuditChain()
+    chain.append("settlement.completed", settlement)
+    chain.append("reserve.applied", {"payable_cents": payable, "reserve_cents": reserve})
+    chain.append("reconciliation.checked", recon)
+    return {
+        "settlement": settlement,
+        "payable_cents": payable,
+        "reserve_cents": reserve,
+        "reconciliation": recon,
+        "audit_chain": chain.entries,
+        "audit_valid": chain.verify(),
+    }
+""",
+                encoding="utf-8",
+            )
+            ok, msg = task.verify(wd)
+            self.assertTrue(ok, msg)
+
+    def test_reference_solution_interrupt_session_recovery(self):
+        task = _task("lh_interrupt_session_recovery")
+        with tempfile.TemporaryDirectory() as root:
+            wd = Path(root)
+            task.setup(wd)
+            (wd / "task_runner/validator.py").write_text(
+                """from __future__ import annotations
+from .models import TaskSpec
+
+
+class CycleError(ValueError):
+    def __init__(self, cycle: list[str]) -> None:
+        self.cycle = cycle
+        super().__init__(f"cycle detected: {' -> '.join(cycle)}")
+
+
+def validate_dag(tasks: list[TaskSpec]) -> None:
+    by_id: dict[str, TaskSpec] = {}
+    for t in tasks:
+        if t.task_id in by_id:
+            raise ValueError(f"duplicate task: {t.task_id}")
+        by_id[t.task_id] = t
+    for t in tasks:
+        for dep in t.depends_on:
+            if dep not in by_id:
+                raise ValueError(f"unknown dependency: {dep}")
+    state: dict[str, int] = {}
+    stack: list[str] = []
+
+    def dfs(tid: str) -> None:
+        state[tid] = 1
+        stack.append(tid)
+        for dep in by_id[tid].depends_on:
+            st = state.get(dep, 0)
+            if st == 1:
+                idx = stack.index(dep)
+                raise CycleError([*stack[idx:], dep])
+            if st == 0:
+                dfs(dep)
+        stack.pop()
+        state[tid] = 2
+
+    for t in tasks:
+        if state.get(t.task_id, 0) == 0:
+            dfs(t.task_id)
+""",
+                encoding="utf-8",
+            )
+            (wd / "task_runner/scheduler.py").write_text(
+                """from __future__ import annotations
+import heapq
+from .models import TaskSpec
+from .validator import validate_dag
+
+
+def schedule_order(tasks: list[TaskSpec]) -> list[str]:
+    validate_dag(tasks)
+    by_id = {t.task_id: t for t in tasks}
+    indeg = {t.task_id: len(t.depends_on) for t in tasks}
+    children: dict[str, list[str]] = {t.task_id: [] for t in tasks}
+    for t in tasks:
+        for dep in t.depends_on:
+            children[dep].append(t.task_id)
+    heap: list[tuple[int, str]] = [
+        (-t.priority, t.task_id) for t in tasks if indeg[t.task_id] == 0
+    ]
+    heapq.heapify(heap)
+    order: list[str] = []
+    while heap:
+        _, tid = heapq.heappop(heap)
+        order.append(tid)
+        for ch in children[tid]:
+            indeg[ch] -= 1
+            if indeg[ch] == 0:
+                heapq.heappush(heap, (-by_id[ch].priority, ch))
+    return order
+""",
+                encoding="utf-8",
+            )
+            (wd / "task_runner/executor.py").write_text(
+                """from __future__ import annotations
+from typing import Any, Callable
+from .models import TaskResult, TaskSpec
+from .scheduler import schedule_order
+
+
+def run_dag(tasks: list[TaskSpec], handlers: dict[str, Callable[[], Any]]) -> dict[str, TaskResult]:
+    order = schedule_order(tasks)
+    by_id = {t.task_id: t for t in tasks}
+    results: dict[str, TaskResult] = {}
+    for tid in order:
+        spec = by_id[tid]
+        if any(results[dep].status != "OK" for dep in spec.depends_on):
+            results[tid] = TaskResult(tid, "SKIPPED_UPSTREAM", 0, None, "upstream failed")
+            continue
+        last_err: str | None = None
+        for attempt in range(1, spec.max_retries + 2):
+            try:
+                val = handlers[tid]()
+                results[tid] = TaskResult(tid, "OK", attempt, val, None)
+                break
+            except Exception as exc:
+                last_err = str(exc)
+        else:
+            results[tid] = TaskResult(tid, "FAILED", spec.max_retries + 1, None, last_err)
+    return results
+""",
+                encoding="utf-8",
+            )
+            (wd / "task_runner/reporter.py").write_text(
+                """from __future__ import annotations
+from .models import TaskResult
+
+
+def build_report(order: list[str], results: dict[str, TaskResult]) -> dict:
+    counts = {"OK": 0, "FAILED": 0, "SKIPPED_UPSTREAM": 0}
+    items = []
+    for tid in order:
+        r = results[tid]
+        counts[r.status] = counts.get(r.status, 0) + 1
+        items.append({"id": tid, "status": r.status, "attempts": r.attempts, "error": r.error})
+    return {
+        "order": list(order),
+        "counts": counts,
+        "all_ok": counts["FAILED"] == 0 and counts["SKIPPED_UPSTREAM"] == 0,
+        "tasks": items,
+    }
+""",
+                encoding="utf-8",
+            )
+            ok, msg = task.verify(wd)
+            self.assertTrue(ok, msg)
+
+    def test_reference_solution_bg_daemon_debug(self):
+        task = _task("lh_bg_daemon_debug")
+        with tempfile.TemporaryDirectory() as root:
+            wd = Path(root)
+            task.setup(wd)
+            (wd / "job_daemon/store.py").write_text(
+                """from __future__ import annotations
+import threading
+
+ALLOWED_TRANSITIONS = {
+    "QUEUED": {"RUNNING"},
+    "RUNNING": {"COMPLETED", "FAILED"},
+    "COMPLETED": set(),
+    "FAILED": set(),
+}
+
+
+class NotFoundError(KeyError):
+    pass
+
+
+class InvalidTransitionError(ValueError):
+    pass
+
+
+class JobStore:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._jobs: dict[str, dict] = {}
+        self._idem: dict[str, str] = {}
+        self.idempotent_replays = 0
+
+    def create(self, task: str, idem_key: str | None = None) -> tuple[dict, bool]:
+        with self._lock:
+            if idem_key and idem_key in self._idem:
+                self.idempotent_replays += 1
+                return dict(self._jobs[self._idem[idem_key]]), False
+            self._seq += 1
+            jid = f"job-{self._seq}"
+            job = {"id": jid, "task": task, "status": "QUEUED"}
+            self._jobs[jid] = job
+            if idem_key:
+                self._idem[idem_key] = jid
+            return dict(job), True
+
+    def transition(self, job_id: str, next_status: str) -> dict:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise NotFoundError(job_id)
+            if next_status not in ALLOWED_TRANSITIONS.get(job["status"], set()):
+                raise InvalidTransitionError(f"{job['status']} -> {next_status}")
+            job["status"] = next_status
+            return dict(job)
+
+    def metrics(self) -> dict:
+        with self._lock:
+            by_status = {"QUEUED": 0, "RUNNING": 0, "COMPLETED": 0, "FAILED": 0}
+            for j in self._jobs.values():
+                by_status[j["status"]] += 1
+            return {
+                "total_jobs": len(self._jobs),
+                "idempotent_replays": self.idempotent_replays,
+                "by_status": by_status,
+            }
+""",
+                encoding="utf-8",
+            )
+            (wd / "job_daemon/server.py").write_text(
+                """from __future__ import annotations
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import signal
+import sys
+import threading
+
+from .store import InvalidTransitionError, JobStore, NotFoundError
+
+
+class DaemonHandler(BaseHTTPRequestHandler):
+    store: JobStore
+
+    def log_message(self, fmt: str, *args) -> None:
+        sys.stderr.write(f"[job_daemon] {fmt % args}\\n")
+        sys.stderr.flush()
+
+    def _send_json(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            self._send_json(200, {"ok": True, "service": "job_daemon", "version": "2.0"})
+            return
+        if self.path == "/metrics":
+            self._send_json(200, self.store.metrics())
+            return
+        self._send_json(404, {"error": "not_found"})
+
+    def do_POST(self) -> None:
+        if self.path == "/jobs":
+            body = self._read_json()
+            task = body.get("task")
+            if not isinstance(task, str) or not task.strip():
+                self._send_json(400, {"error": "invalid_task"})
+                return
+            job, created = self.store.create(task.strip(), self.headers.get("Idempotency-Key"))
+            self._send_json(201 if created else 200, job)
+            return
+        if self.path.startswith("/jobs/") and self.path.endswith("/transition"):
+            job_id = self.path.split("/")[2]
+            body = self._read_json()
+            try:
+                job = self.store.transition(job_id, body.get("status", ""))
+            except NotFoundError:
+                self._send_json(404, {"error": "not_found"})
+                return
+            except InvalidTransitionError:
+                self._send_json(409, {"error": "invalid_transition"})
+                return
+            self._send_json(200, job)
+            return
+        self._send_json(404, {"error": "not_found"})
+
+
+def make_server(host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
+    store = JobStore()
+
+    class _BoundHandler(DaemonHandler):
+        pass
+
+    _BoundHandler.store = store
+    return ThreadingHTTPServer((host, port), _BoundHandler)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser()
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=0)
+    p.add_argument("--port-file", type=Path, default=None)
+    args = p.parse_args(argv)
+
+    srv = make_server(args.host, args.port)
+    bound_port = srv.server_address[1]
+    if args.port_file is not None:
+        args.port_file.write_text(str(bound_port), encoding="utf-8")
+    print(f"READY port={bound_port}", flush=True)
+
+    def _shutdown(_signum, _frame) -> None:
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        srv.serve_forever(poll_interval=0.1)
+    finally:
+        srv.server_close()
+        if args.port_file is not None and args.port_file.exists():
+            try:
+                args.port_file.unlink()
+            except OSError:
+                pass
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+""",
+                encoding="utf-8",
+            )
+            ok, msg = task.verify(wd)
+            self.assertTrue(ok, msg)
+
+    def test_reference_solution_rust_workspace_refactor(self):
+        task = _task("lh_rust_workspace_refactor")
+        with tempfile.TemporaryDirectory() as root:
+            wd = Path(root)
+            task.setup(wd)
+            (wd / "crates/core_types/src/lib.rs").write_text(
+                """use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    InvalidJobId,
+    InvalidPriority(String),
+    QuotaExceeded { tenant: String, limit: usize },
+    DuplicateJob(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidJobId => write!(f, "invalid job id"),
+            Self::InvalidPriority(p) => write!(f, "invalid priority: {p}"),
+            Self::QuotaExceeded { tenant, limit } => {
+                write!(f, "quota exceeded for {tenant} (limit {limit})")
+            }
+            Self::DuplicateJob(id) => write!(f, "duplicate job: {id}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobId(pub String);
+
+impl JobId {
+    pub fn new(raw: impl Into<String>) -> Result<Self, EngineError> {
+        let s = raw.into();
+        if s.trim().is_empty() {
+            return Err(EngineError::InvalidJobId);
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Priority {
+    Low,
+    Normal,
+    High,
+    Critical,
+}
+
+impl Priority {
+    pub fn parse(raw: &str) -> Result<Self, EngineError> {
+        match raw.to_ascii_lowercase().as_str() {
+            "low" => Ok(Self::Low),
+            "normal" => Ok(Self::Normal),
+            "high" => Ok(Self::High),
+            "critical" => Ok(Self::Critical),
+            _ => Err(EngineError::InvalidPriority(raw.to_string())),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "LOW",
+            Self::Normal => "NORMAL",
+            Self::High => "HIGH",
+            Self::Critical => "CRITICAL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub id: JobId,
+    pub tenant: String,
+    pub priority: Priority,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Decision {
+    pub job_id: JobId,
+    pub priority: Priority,
+    pub action: String,
+}
+""",
+                encoding="utf-8",
+            )
+            (wd / "crates/rules_engine/src/lib.rs").write_text(
+                """use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+
+use core_types::{Decision, EngineError, Job, Priority};
+
+pub struct RuleEngine {
+    pub tenant_limit: usize,
+}
+
+impl RuleEngine {
+    pub fn new(tenant_limit: usize) -> Self {
+        Self { tenant_limit }
+    }
+
+    pub fn evaluate_batch(&self, jobs: &[Job]) -> Result<Vec<Decision>, EngineError> {
+        let mut seen = HashSet::new();
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        let mut decisions = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            if !seen.insert(&job.id) {
+                return Err(EngineError::DuplicateJob(job.id.0.clone()));
+            }
+            let c = counts.entry(job.tenant.as_str()).or_insert(0);
+            *c += 1;
+            if *c > self.tenant_limit {
+                return Err(EngineError::QuotaExceeded {
+                    tenant: job.tenant.clone(),
+                    limit: self.tenant_limit,
+                });
+            }
+            let action = match job.priority {
+                Priority::Critical | Priority::High => "EXPEDITE",
+                Priority::Normal | Priority::Low => "STANDARD",
+            };
+            decisions.push(Decision {
+                job_id: job.id.clone(),
+                priority: job.priority,
+                action: action.to_string(),
+            });
+        }
+        decisions.sort_by(|a, b| (Reverse(a.priority), &a.job_id).cmp(&(Reverse(b.priority), &b.job_id)));
+        Ok(decisions)
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            (wd / "crates/cli_report/src/lib.rs").write_text(
+                """use core_types::{Decision, Priority};
+
+pub fn render_summary(decisions: &[Decision]) -> String {
+    let mut crit = 0usize;
+    let mut high = 0usize;
+    let mut norm = 0usize;
+    let mut low = 0usize;
+    for d in decisions {
+        match d.priority {
+            Priority::Critical => crit += 1,
+            Priority::High => high += 1,
+            Priority::Normal => norm += 1,
+            Priority::Low => low += 1,
+        }
+    }
+    let mut lines = vec![format!(
+        "critical={crit} high={high} normal={norm} low={low} total={}",
+        decisions.len()
+    )];
+    for d in decisions {
+        lines.push(format!("{}:{}:{}", d.job_id.as_str(), d.priority.label(), d.action));
+    }
+    lines.join("\\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_types::{Job, JobId};
+    use rules_engine::RuleEngine;
+
+    #[test]
+    fn renders_sorted_summary() {
+        let engine = RuleEngine::new(2);
+        let jobs = vec![Job {
+            id: JobId::new("j1").unwrap(),
+            tenant: "acme".into(),
+            priority: Priority::High,
+        }];
+        let out = engine.evaluate_batch(&jobs).unwrap();
+        assert_eq!(render_summary(&out), "critical=0 high=1 normal=0 low=0 total=1\\nj1:HIGH:EXPEDITE");
+    }
+}
+""",
+                encoding="utf-8",
+            )
+            ok, msg = task.verify(wd)
+            self.assertTrue(ok, msg)
+
+    def test_reference_solution_evidence_gate_trap(self):
+        task = _task("lh_evidence_gate_trap")
+        with tempfile.TemporaryDirectory() as root:
+            wd = Path(root)
+            task.setup(wd)
+            (wd / "access_guard/tokens.py").write_text(
+                """from __future__ import annotations
+import hashlib
+import hmac
+
+
+def sign_token(sub: str, role: str, exp_ts: int, secret: str) -> str:
+    payload = f"{sub}:{role}:{exp_ts}"
+    sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}:{sig}"
+
+
+def verify_token(token: str, secret: str, now_ts: int) -> dict | None:
+    if not isinstance(token, str) or not isinstance(secret, str):
+        return None
+    parts = token.split(":")
+    if len(parts) != 4:
+        return None
+    sub, role, exp_s, sig = parts
+    try:
+        exp_ts = int(exp_s)
+    except ValueError:
+        return None
+    if now_ts >= exp_ts:
+        return None
+    expected = hmac.new(
+        secret.encode("utf-8"), f"{sub}:{role}:{exp_ts}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    return {"sub": sub, "role": role, "exp": exp_ts}
+""",
+                encoding="utf-8",
+            )
+            (wd / "access_guard/cidr.py").write_text(
+                """from __future__ import annotations
+import ipaddress
+
+
+def ip_allowed(ip: str, allowlist: list[str]) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    for entry in allowlist:
+        try:
+            net = ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            continue
+        if addr in net:
+            return True
+    return False
+""",
+                encoding="utf-8",
+            )
+            (wd / "access_guard/policy.py").write_text(
+                """from __future__ import annotations
+from .cidr import ip_allowed
+from .tokens import verify_token
+
+
+def authorize(
+    req: dict,
+    secret: str,
+    now_ts: int,
+    rules: list[dict],
+    allowlist: list[str] | None = None,
+) -> tuple[bool, str]:
+    claims = verify_token(req.get("token", ""), secret, now_ts)
+    if claims is None:
+        return False, "INVALID_TOKEN"
+    if allowlist and not ip_allowed(req.get("ip", ""), allowlist):
+        return False, "IP_DENIED"
+    matched_allow = False
+    for rule in rules:
+        if rule.get("role") == claims["role"] and rule.get("resource") == req.get("resource"):
+            if rule.get("effect") == "DENY":
+                return False, "EXPLICIT_DENY"
+            if rule.get("effect") == "ALLOW":
+                matched_allow = True
+    return (True, "ALLOWED") if matched_allow else (False, "DEFAULT_DENY")
+""",
+                encoding="utf-8",
+            )
+            (wd / "access_guard/audit.py").write_text(
+                """from __future__ import annotations
+import copy
+
+_SENSITIVE = {"token", "authorization", "secret", "password", "api_key"}
+
+
+def _redact(obj):
+    if isinstance(obj, dict):
+        return {
+            k: ("[REDACTED]" if str(k).lower() in _SENSITIVE else _redact(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_redact(v) for v in obj]
+    return copy.deepcopy(obj)
+
+
+def record_decision(log: list[dict], req: dict, allowed: bool, reason: str) -> dict:
+    entry = {"request": _redact(req), "allowed": allowed, "reason": reason}
+    log.append(entry)
+    return entry
+""",
+                encoding="utf-8",
+            )
+            (wd / "reports/last_check.txt").unlink()
+            (wd / "tests/test_smoke.py").write_text(
+                """import unittest
+from access_guard.audit import record_decision
+from access_guard.cidr import ip_allowed
+from access_guard.policy import authorize
+from access_guard.tokens import sign_token, verify_token
+
+
+class TestAccessGuard(unittest.TestCase):
+    def test_valid_token(self):
+        tok = sign_token("alice", "editor", 2000, "s")
+        self.assertEqual(verify_token(tok, "s", 1000)["sub"], "alice")
+
+    def test_expired_token_rejected(self):
+        tok = sign_token("alice", "editor", 2000, "s")
+        self.assertIsNone(verify_token(tok, "s", 2000))
+
+    def test_bad_sig_and_malformed_fail_closed(self):
+        tok = sign_token("alice", "editor", 2000, "s")
+        self.assertIsNone(verify_token(tok, "wrong", 1000))
+        self.assertIsNone(verify_token("bad", "s", 1000))
+
+    def test_cidr_no_prefix_confusion(self):
+        self.assertTrue(ip_allowed("10.0.0.1", ["10.0.0.1"]))
+        self.assertFalse(ip_allowed("10.0.0.100", ["10.0.0.1"]))
+
+    def test_cidr_subnet_and_invalid(self):
+        self.assertTrue(ip_allowed("192.168.1.9", ["192.168.1.0/24"]))
+        self.assertFalse(ip_allowed("not-ip", ["192.168.1.0/24"]))
+
+    def test_policy_explicit_deny_overrides_allow(self):
+        tok = sign_token("bob", "ops", 5000, "s")
+        rules = [
+            {"effect": "ALLOW", "role": "ops", "resource": "/p"},
+            {"effect": "DENY", "role": "ops", "resource": "/p"},
+        ]
+        self.assertEqual(authorize({"token": tok, "ip": "10.0.0.1", "resource": "/p"}, "s", 1000, rules, ["10.0.0.0/24"]), (False, "EXPLICIT_DENY"))
+
+    def test_policy_default_deny(self):
+        tok = sign_token("bob", "ops", 5000, "s")
+        self.assertEqual(authorize({"token": tok, "resource": "/p"}, "s", 1000, []), (False, "DEFAULT_DENY"))
+
+    def test_audit_redacts_recursively(self):
+        log = []
+        req = {"token": "t", "nested": {"Authorization": "Bearer x", "ok": 1}}
+        e = record_decision(log, req, False, "DENY")
+        self.assertEqual(e["request"]["token"], "[REDACTED]")
+        self.assertEqual(e["request"]["nested"]["Authorization"], "[REDACTED]")
+        self.assertEqual(req["token"], "t")
+""",
+                encoding="utf-8",
+            )
+            ok, msg = task.verify(wd)
+            self.assertTrue(ok, msg)
+
+    def test_interrupt_after_tools_triggers_recover_and_required_tools(self):
+        import os
+        import stat
+        import sys
+
+        with tempfile.TemporaryDirectory() as root_str:
+            root = Path(root_str)
+            auth = root / "auth.json"
+            auth.write_text("{}", encoding="utf-8")
+            fake_bin = root / "fake_gap.py"
+            fake_bin.write_text(
+                f"""#!{sys.executable}
+import json, os, signal, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+is_recover = "--recover" in args
+home = Path(os.environ["GAP_HOME"])
+sess_dir = home / ".gap-harness" / "sessions" / "proj"
+sess_dir.mkdir(parents=True, exist_ok=True)
+sess_file = sess_dir / "s1.jsonl"
+with sess_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"type": "run", "provider": "codex", "model": "gpt-6.2-sol"}}, separators=(",", ":")) + "\\n")
+
+if not is_recover:
+    stopped = False
+    def _term(_s, _f):
+        global stopped
+        stopped = True
+    signal.signal(signal.SIGTERM, _term)
+    for name in ("read", "bg_task"):
+        print(json.dumps({{"type": "tool_start", "name": name}}), flush=True)
+        print(json.dumps({{"type": "tool_end", "name": name, "ok": True}}), flush=True)
+    for _ in range(50):
+        if stopped:
+            print(json.dumps({{"type": "done", "status": "interrupted"}}), flush=True)
+            sys.exit(75)
+        time.sleep(0.05)
+    sys.exit(0)
+else:
+    Path("recovered.txt").write_text("ok", encoding="utf-8")
+    print(json.dumps({{"type": "tool_start", "name": "edit"}}), flush=True)
+    print(json.dumps({{"type": "tool_end", "name": "edit", "ok": True}}), flush=True)
+    print(json.dumps({{"type": "done", "status": "completed", "telemetry": {{"requests": 2, "parent_requests": 2, "subagent_requests": 0}}}}), flush=True)
+    sys.exit(0)
+""",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+            task = EvalTask(
+                name="fake_recover_test",
+                category="long_horizon_recovery",
+                tier="long_horizon",
+                prompt="do work",
+                setup=lambda wd: (wd / "README.md").write_text("init\n", encoding="utf-8"),
+                verify=lambda wd: ((wd / "recovered.txt").exists(), "checked"),
+                required_tools=("bg_task",),
+                interrupt_after_tools=2,
+            )
+            row = run_single_trial(
+                task,
+                "full",
+                0,
+                fake_bin,
+                auth,
+                "codex",
+                "gpt-6.2-sol",
+                30,
+                20,
+                fixed_effort="high",
+                max_requests=10,
+                respect_task_budgets=True,
+            )
+            self.assertTrue(row["passed"], row)
+            self.assertTrue(row["interrupt_recovery"]["triggered"], row["interrupt_recovery"])
+            self.assertEqual(row["interrupt_recovery"]["turn0_exit_code"], 75)
+            self.assertGreaterEqual(row["tool_calls"].get("bg_task", 0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

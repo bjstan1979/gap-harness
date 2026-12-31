@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -259,6 +260,106 @@ def parse_ndjson_events(stdout: str) -> dict[str, Any]:
     }
 
 
+def _preserve_rust_toolchain_env(env: dict[str, str], real_home: Path) -> None:
+    """Keep host Rust toolchain usable even when HOME is redirected to a temp dir."""
+    rustup_dir = real_home / ".rustup"
+    cargo_dir = real_home / ".cargo"
+    cargo_bin = cargo_dir / "bin"
+    if "RUSTUP_HOME" not in env and rustup_dir.is_dir():
+        env["RUSTUP_HOME"] = str(rustup_dir)
+    if "CARGO_HOME" not in env and cargo_dir.is_dir():
+        env["CARGO_HOME"] = str(cargo_dir)
+    if cargo_bin.is_dir():
+        cur_path = env.get("PATH", "")
+        parts = cur_path.split(os.pathsep) if cur_path else []
+        if str(cargo_bin) not in parts:
+            env["PATH"] = f"{cargo_bin}{os.pathsep}{cur_path}" if cur_path else str(cargo_bin)
+
+
+def _run_interruptible_turn(
+    cmd: list[str],
+    wd: Path,
+    env: dict[str, str],
+    remaining: float,
+    interrupt_after_tools: int,
+) -> tuple[int, str, str, bool, bool, int]:
+    """Run Turn 0 and send SIGTERM once `interrupt_after_tools` tool_end events arrive."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=wd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    stderr_chunks: list[str] = []
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            stderr_chunks.append(line)
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    timed_out_flag = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out_flag.set()
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+    timer = threading.Timer(remaining, _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    stdout_lines: list[str] = []
+    tool_ends = 0
+    interrupted = False
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            stdout_lines.append(line)
+            s = line.strip()
+            if s.startswith("{"):
+                try:
+                    ev = json.loads(s)
+                except json.JSONDecodeError:
+                    ev = None
+                if isinstance(ev, dict) and ev.get("type") == "tool_end":
+                    tool_ends += 1
+                    if not interrupted and tool_ends >= interrupt_after_tools:
+                        interrupted = True
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    finally:
+        timer.cancel()
+        stderr_thread.join(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+    return (
+        proc.returncode if proc.returncode is not None else -1,
+        "".join(stdout_lines),
+        "".join(stderr_chunks),
+        timed_out_flag.is_set() and not interrupted,
+        interrupted,
+        tool_ends,
+    )
+
+
 def run_single_trial(
     task: EvalTask,
     ablation: str,
@@ -298,6 +399,7 @@ def run_single_trial(
                 for k, v in inherited.items()
                 if k == "GAP_CACHE_TRACE" or not k.startswith(("GAP_", "PI_GAP_"))
             }
+        real_home = Path.home()
         env = {
             **inherited,
             "HOME": str(fake_home),
@@ -309,6 +411,7 @@ def run_single_trial(
             **task.extra_env,
             **ABLATION_ENVS[ablation],
         }
+        _preserve_rust_toolchain_env(env, real_home)
 
         if fixed_effort:
             cfg = fake_home / ".gap-harness"
@@ -325,20 +428,58 @@ def run_single_trial(
             env["GAP_MAX_TURN_REQUESTS"] = str(eff_max_requests)
 
         prompts = [task.prompt, *task.turns]
-        session_id = f"eval-{task.name}-{trial_idx}" if len(prompts) > 1 else None
+        session_id = (
+            f"eval-{task.name}-{trial_idx}"
+            if (len(prompts) > 1 or task.interrupt_after_tools > 0)
+            else None
+        )
         t0 = time.monotonic()
         timed_out = False
         exit_code = 0
         stdout_chunks: list[str] = []
         stderr_chunks: list[str] = []
+        interrupt_info: dict[str, Any] | None = None
 
-        for turn_prompt in prompts:
+        turn_plan: list[tuple[str, str | None]] = [("prompt", p) for p in prompts]
+        turn_idx = 0
+        while turn_idx < len(turn_plan):
+            mode, turn_prompt = turn_plan[turn_idx]
             elapsed = time.monotonic() - t0
             remaining = max(1.0, eff_timeout - elapsed)
             cmd = [str(binary), "-P", provider, "-m", model, "--json"]
             if session_id is not None:
                 cmd.extend(["--session", session_id])
-            cmd.extend(["-p", turn_prompt])
+            if mode == "recover":
+                cmd.append("--recover")
+            else:
+                assert turn_prompt is not None
+                cmd.extend(["-p", turn_prompt])
+
+            if turn_idx == 0 and task.interrupt_after_tools > 0:
+                code, out_s, err_s, was_timeout, interrupted, tool_ends = _run_interruptible_turn(
+                    cmd, wd, env, remaining, task.interrupt_after_tools
+                )
+                exit_code = code
+                stdout_chunks.append(out_s)
+                stderr_chunks.append(err_s)
+                interrupt_info = {
+                    "triggered": interrupted,
+                    "turn0_exit_code": code,
+                    "tool_ends_before_interrupt": tool_ends,
+                }
+                if was_timeout:
+                    timed_out = True
+                    exit_code = -1
+                    break
+                if interrupted:
+                    turn_plan.insert(1, ("recover", None))
+                    turn_idx += 1
+                    continue
+                if exit_code != 0:
+                    break
+                turn_idx += 1
+                continue
+
             try:
                 proc = subprocess.run(
                     cmd,
@@ -361,6 +502,7 @@ def run_single_trial(
                 break
             if exit_code != 0:
                 break
+            turn_idx += 1
 
         wall_sec = round(time.monotonic() - t0, 2)
         stdout = "\n".join(stdout_chunks)
@@ -419,6 +561,12 @@ def run_single_trial(
                 artifact_ok, verify_msg = False, f"At least {task.min_workers} concurrent workers not observed"
             if task.name == "undo_experiment_cleanup" and not parsed["tool_calls"].get("undo"):
                 artifact_ok, verify_msg = False, "Undo not observed"
+            for req_tool in task.required_tools:
+                if not parsed["tool_calls"].get(req_tool):
+                    artifact_ok, verify_msg = False, f"Required tool not observed: {req_tool}"
+                    break
+            if task.interrupt_after_tools > 0 and not (interrupt_info and interrupt_info.get("triggered")):
+                artifact_ok, verify_msg = False, "Mid-flight interrupt + --recover not triggered"
 
         completed = not timed_out and exit_code == 0 and parsed["done_status"] == "completed"
         passed = completed and artifact_ok
@@ -454,6 +602,8 @@ def run_single_trial(
         }
         if milestones_summary is not None:
             result["milestones"] = milestones_summary
+        if interrupt_info is not None:
+            result["interrupt_recovery"] = interrupt_info
         return result
 
 
