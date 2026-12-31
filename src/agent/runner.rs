@@ -1587,6 +1587,15 @@ impl AgentRuntime {
             .collect();
         let missing_len = missing.len();
         messages.splice(0..0, missing);
+        let mut prefix_anchor = if matches!(
+            messages.get(missing_len),
+            Some(ChatMessage::User { content, .. })
+                if content.starts_with("[Compacted Session Summary]\n")
+        ) {
+            missing_len + 1
+        } else {
+            missing_len
+        };
         if let Some(plan) = self.session.latest_plan().filter(PlanState::has_incomplete) {
             let visible = messages.iter().any(|m| {
                 matches!(
@@ -1603,19 +1612,24 @@ impl AgentRuntime {
                 )
             });
             if !visible {
-                let insert_at = if matches!(
-                    messages.get(missing_len),
-                    Some(ChatMessage::User { content, .. })
-                        if content.starts_with("[Compacted Session Summary]\n")
-                ) {
-                    missing_len + 1
-                } else {
-                    missing_len
-                };
                 let note = self.format_restored_plan_note(&plan, reduced, turn.reduction_level);
-                messages.insert(insert_at, ChatMessage::user(note));
+                messages.insert(prefix_anchor, ChatMessage::user(note));
+                prefix_anchor += 1;
             }
         }
+        // Post-compaction read progress only depends on compacted-away reads,
+        // which remain immutable until the next compaction. Anchoring it in the
+        // fixed prefix right after the summary (instead of the moving tail) keeps
+        // subsequent requests strictly append-only for KV-cache and WebSocket
+        // `previous_response_id` delta continuation.
+        let tail_progress = if reduced {
+            progress
+        } else {
+            if let Some(progress_msg) = progress {
+                messages.insert(prefix_anchor, progress_msg);
+            }
+            None
+        };
         for note in [&turn.recovery, &turn.correction].into_iter().flatten() {
             messages.push(ChatMessage::user(note.clone()));
         }
@@ -1625,7 +1639,7 @@ impl AgentRuntime {
                 turn.reduction_level
             )));
         }
-        messages.extend(progress);
+        messages.extend(tail_progress);
         // Outside the summary and history reduction path. Never promote user data
         // to the system prompt or expose it to the compactor as a new request.
         if let Some(note) = constraint {

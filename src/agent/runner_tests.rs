@@ -745,3 +745,104 @@ fn truncated_restored_plan_hint_supplies_valid_entry_id_and_dereferences() {
     assert!(orphan_note.contains("[Plan truncated for overflow recovery]"));
     assert!(!orphan_note.contains("history_ref("));
 }
+
+#[tokio::test]
+async fn post_compaction_read_progress_stays_in_stable_prefix_for_append_only_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rt = test_runtime(dir.path());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+    let provider = ProviderClient::new(
+        ProviderKind::Codex,
+        crate::provider::auth_store::AuthStore::new(dir.path().join("auth.json")),
+    )
+    .unwrap();
+
+    let mut turn = rt
+        .begin_user_request("fix the compacted service".into(), &tx, false)
+        .unwrap();
+    rt.record_run(ProviderKind::Codex, RunStatus::Running).unwrap();
+
+    // Simulate a pre-compaction read that gets compacted away.
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::Assistant {
+                content: String::new(),
+                thinking: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_r1".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"src/old.py"}"#.into(),
+                }],
+                responses: None,
+            },
+        })
+        .unwrap();
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::Tool {
+                tool_call_id: "call_r1".into(),
+                tool_name: "read".into(),
+                content: "File: src/old.py (120 lines, showing 1..120)\n1 | pass".into(),
+                is_error: false,
+                images: Vec::new(),
+                process: None,
+            },
+        })
+        .unwrap();
+    let kept_from = rt.session.entries.len();
+    rt.session
+        .append(SessionPayload::Compaction {
+            summary: "## Key Decisions\n- preserve API".into(),
+            kept_from_index: kept_from,
+            source_map: "e_1..e_3".into(),
+        })
+        .unwrap();
+
+    let (msgs1, _) = rt
+        .prepare_context(&provider, "sys", &[], &mut turn, &tx, &mut cancel_rx)
+        .await
+        .unwrap();
+    assert_eq!(msgs1.len(), 3);
+    assert!(matches!(&msgs1[0], ChatMessage::User { content, .. } if content == "fix the compacted service"));
+    assert!(matches!(&msgs1[1], ChatMessage::User { content, .. } if content.starts_with("[Compacted Session Summary]\n")));
+    assert!(matches!(&msgs1[2], ChatMessage::Harness { content } if content.starts_with("[Read progress this turn;")));
+
+    // Next step appends an assistant turn + a new read tool result.
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::Assistant {
+                content: String::new(),
+                thinking: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "call_r2".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"src/new.py"}"#.into(),
+                }],
+                responses: None,
+            },
+        })
+        .unwrap();
+    rt.session
+        .append(SessionPayload::Message {
+            message: ChatMessage::Tool {
+                tool_call_id: "call_r2".into(),
+                tool_name: "read".into(),
+                content: "File: src/new.py (40 lines, showing 1..40)\n1 | x = 1".into(),
+                is_error: false,
+                images: Vec::new(),
+                process: None,
+            },
+        })
+        .unwrap();
+
+    let (msgs2, _) = rt
+        .prepare_context(&provider, "sys", &[], &mut turn, &tx, &mut cancel_rx)
+        .await
+        .unwrap();
+    assert_eq!(msgs2.len(), 5);
+    // Strict append-only invariant: msgs1 must be an exact prefix of msgs2!
+    let json1 = serde_json::to_value(&msgs1).unwrap();
+    let json2 = serde_json::to_value(&msgs2[..msgs1.len()]).unwrap();
+    assert_eq!(json1, json2, "post-compaction prefix must stay identical across steps");
+}
