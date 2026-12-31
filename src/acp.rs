@@ -580,7 +580,10 @@ pub async fn run_acp_server(
                                     settings.current.effort = effort;
                                     send_config_options(&tx_out, &sid, &settings);
                                 }
-                                Some("/subagent-model" | "/worker-model" | "/fast-model") => {
+                                // A concurrent provider switch installs its own defaults.
+                                Some("/subagent-model" | "/worker-model" | "/fast-model")
+                                    if Arc::ptr_eq(&settings.provider, &prov) =>
+                                {
                                     settings.current.subagents = subagents;
                                 }
                                 _ => {}
