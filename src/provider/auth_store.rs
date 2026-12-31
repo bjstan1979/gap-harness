@@ -306,15 +306,10 @@ pub struct AuthStore {
 
 impl AuthStore {
     pub fn default_path() -> Result<Self> {
-        if let Ok(override_path) = std::env::var("GAP_AUTH_PATH") {
-            let trimmed = override_path.trim();
-            if !trimmed.is_empty() {
-                return Ok(Self::new(PathBuf::from(trimmed)));
-            }
-        }
-        let home = crate::agent::home_dir()
-            .ok_or_else(|| anyhow!("Could not determine home directory"))?;
-        Ok(Self::new(home.join(".gap-harness").join("auth.json")))
+        crate::config::ConfigFile::AUTH
+            .path()
+            .map(Self::new)
+            .ok_or_else(|| anyhow!("Could not determine home directory"))
     }
 
     pub fn new(path: PathBuf) -> Self {
@@ -1025,7 +1020,7 @@ mod tests {
 
     #[tokio::test]
     async fn default_path_is_independent_and_creates_private_files() {
-        if std::env::var_os("GAP_AUTH_PATH").is_none() {
+        if std::env::var_os(crate::config::ConfigFile::AUTH.key).is_none() {
             let store = AuthStore::default_path().unwrap();
             assert!(
                 store.path().ends_with(".gap-harness/auth.json"),

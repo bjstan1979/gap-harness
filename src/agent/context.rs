@@ -21,10 +21,7 @@ pub fn auto_compact_enabled() -> bool {
 }
 
 pub fn auto_compact_override_tokens() -> Option<usize> {
-    std::env::var("GAP_AUTO_COMPACT_TOKENS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&n| n > 0)
+    crate::config::positive(std::env::var("GAP_AUTO_COMPACT_TOKENS").ok().as_deref())
 }
 
 /// Scale with the actual model window. Explicit thresholds are capped at the
