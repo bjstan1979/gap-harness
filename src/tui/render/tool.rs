@@ -81,8 +81,17 @@ pub(super) fn draw(
     let head = format!("{} {}", tool_icon(view.name), view.name);
     let room = width
         .saturating_sub(4 + head.width() + 2 + exit_badge.width() + meta.width() + time.width());
+    // Mutating calls carry a left bar so a fast-scrolling run of reads never
+    // hides the moment something on disk actually changed.
+    // Running calls only: finished history stays marker-free so copied
+    // transcripts keep their common left margin.
+    let lead = if read_only || view.done {
+        Span::raw("  ")
+    } else {
+        Span::styled("▎ ", Style::default().fg(name_color))
+    };
     let mut head_spans = vec![
-        Span::raw("  "),
+        lead,
         Span::styled(format!("{icon} "), head_style(icon_color)),
         Span::styled(head, head_style(name_color)),
         Span::raw("  "),
@@ -117,6 +126,8 @@ pub(super) fn draw(
             err_color
         } else if is_diff && line.starts_with("@@") {
             t.accent
+        } else if is_diff {
+            t.text_secondary
         } else {
             t.muted
         };

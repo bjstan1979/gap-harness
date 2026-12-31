@@ -146,6 +146,26 @@ fn dim_hud_style(fg: Color, muted: Color) -> Style {
     Style::default().fg(color)
 }
 
+/// Blend two RGB colors; `k` is the weight of `b` in percent.
+fn blend(a: Color, b: Color, k: u16) -> Color {
+    match (a, b) {
+        (Color::Rgb(r, g, bl), Color::Rgb(mr, mg, mb)) => {
+            let mix = |x: u8, y: u8| ((x as u16 * (100 - k) + y as u16 * k) / 100) as u8;
+            Color::Rgb(mix(r, mr), mix(g, mg), mix(bl, mb))
+        }
+        (c, _) => c,
+    }
+}
+
+/// Breathing pulse for live states: brightness swells and settles over ~1.6s
+/// (16 animation ticks at 100ms), so a long turn reads as alive, not stuck.
+fn breathe(fg: Color, bg: Color, tick: usize) -> Color {
+    // Triangle wave 0..8..0 mapped to a 0..38% lift toward the text color.
+    let phase = (tick % 16) as i32;
+    let tri = if phase <= 8 { phase } else { 16 - phase };
+    blend(fg, bg, (tri * 38 / 8) as u16)
+}
+
 fn hud_label_style(t: &ThemePalette) -> Style {
     let style = Style::default().fg(t.input_hint);
     if t.input_hint == Color::Reset {
@@ -260,7 +280,7 @@ pub fn build_hud_lines(
     };
     l1.push(Span::styled(
         model_label,
-        dim_hud_style(t.accent_alt, t.muted),
+        Style::default().fg(t.pill_fg).bg(t.pill_bg),
     ));
     if let Some(ref cm) = app.compaction_model
         && cols >= 110
@@ -435,23 +455,30 @@ pub fn build_hud_lines(
 
 fn format_state_span(state: &AgentUiState, tick: usize, t: &ThemePalette) -> Span<'static> {
     let spin = SPINNER_FRAMES[tick % SPINNER_FRAMES.len()];
+    // Live states get a badge background and a breathing foreground so the eye
+    // lands on "what is it doing right now" before anything else in the HUD.
+    let live = |label: String, color: Color| {
+        Span::styled(
+            label,
+            Style::default()
+                .fg(breathe(color, t.text_bright, tick))
+                .bg(t.active_bg)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
     match state {
         AgentUiState::Ready => Span::styled("● READY", dim_hud_style(t.success, t.muted)),
-        AgentUiState::Working => {
-            Span::styled(format!("{spin} WORKING"), dim_hud_style(t.accent, t.muted))
-        }
-        AgentUiState::Thinking => Span::styled(
-            format!("{spin} THINKING"),
-            dim_hud_style(t.warning, t.muted),
+        AgentUiState::Working => live(format!("{spin} WORKING"), t.accent),
+        AgentUiState::Thinking => live(format!("{spin} THINKING"), t.warning),
+        AgentUiState::ToolUse(name) => live(format!("{spin} TOOL:{name}"), t.accent_alt),
+        AgentUiState::Compacting => live(format!("{spin} COMPACT"), t.warning),
+        AgentUiState::Error => Span::styled(
+            "✖ ERROR",
+            Style::default()
+                .fg(t.error)
+                .bg(t.active_bg)
+                .add_modifier(Modifier::BOLD),
         ),
-        AgentUiState::ToolUse(name) => Span::styled(
-            format!("{spin} TOOL:{name}"),
-            dim_hud_style(t.accent_alt, t.muted),
-        ),
-        AgentUiState::Compacting => {
-            Span::styled(format!("{spin} COMPACT"), dim_hud_style(t.warning, t.muted))
-        }
-        AgentUiState::Error => Span::styled("✖ ERROR", dim_hud_style(t.error, t.muted)),
     }
 }
 

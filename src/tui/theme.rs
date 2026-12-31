@@ -83,11 +83,16 @@ struct DarkColors {
     separator: Color,
     input_outline: Color,
     accent: Color,
+    // Semantic colors carry each theme's temperature instead of one shared set.
+    success: Color,
+    warning: Color,
+    error: Color,
+    info: Color,
 }
 
 impl DarkColors {
     fn palette(self) -> ThemePalette {
-        let success = rgb(0x65D892);
+        let success = self.success;
         ThemePalette {
             bg: self.canvas,
             overlay_bg: self.panel,
@@ -106,10 +111,10 @@ impl DarkColors {
 
             accent: self.accent,
             accent_alt: self.secondary,
-            info: rgb(0x8CCCF6),
+            info: self.info,
             success,
-            warning: rgb(0xF5C16E),
-            error: rgb(0xFF8290),
+            warning: self.warning,
+            error: self.error,
 
             pill_bg: self.control,
             pill_fg: self.text,
@@ -265,6 +270,10 @@ impl ThemeId {
                 separator: rgb(0x4B5565),
                 input_outline: rgb(0x606F85),
                 accent: rgb(0x7EB3FF),
+                success: rgb(0x7FD8A4),
+                warning: rgb(0xE8C07A),
+                error: rgb(0xFF8FA3),
+                info: rgb(0x8CCCF6),
             }
             .palette(),
             Self::Vesper => DarkColors {
@@ -280,6 +289,10 @@ impl ThemeId {
                 separator: rgb(0x494D51),
                 input_outline: rgb(0x6B7077),
                 accent: rgb(0x7DBCB8),
+                success: rgb(0x8FC7A8),
+                warning: rgb(0xD9B98A),
+                error: rgb(0xE59AA4),
+                info: rgb(0x9FC3D9),
             }
             .palette(),
             Self::GruvboxDark => DarkColors {
@@ -295,6 +308,10 @@ impl ThemeId {
                 separator: rgb(0x544D45),
                 input_outline: rgb(0x757065),
                 accent: rgb(0xE4ADD0),
+                success: rgb(0xB8D98A),
+                warning: rgb(0xF2C879),
+                error: rgb(0xFF9E8A),
+                info: rgb(0xA8C8D8),
             }
             .palette(),
         }

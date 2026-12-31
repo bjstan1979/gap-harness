@@ -491,12 +491,19 @@ pub(super) fn wrap_styled_lines_1to1(
 
 fn render_welcome_banner(lines: &mut Vec<Line<'static>>, app: &AppState, t: &ThemePalette) {
     lines.push(Line::raw(""));
+    // Brand mark: the gap itself, drawn as two brackets with space between.
     lines.push(Line::from(vec![
         Span::styled(
-            "  ◆ gap-harness",
+            "  ▐▌ ",
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  Ready to work", Style::default().fg(t.text_secondary)),
+        Span::styled(
+            "gap-harness",
+            Style::default()
+                .fg(t.text_bright)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ·  ready to work", Style::default().fg(t.text_secondary)),
     ]));
     lines.push(Line::from(vec![
         Span::styled("    model     ", Style::default().fg(t.muted)),
