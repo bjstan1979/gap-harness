@@ -140,6 +140,45 @@ impl AgentRuntime {
                 history_refs.join("\n")
             )
         };
+        // Find entry index in full session.entries corresponding to first kept message
+        let first_kept_id = active[split_at].0.as_str();
+        let kept_from_index = self
+            .session
+            .entries
+            .iter()
+            .position(|e| e.id == first_kept_id)
+            .unwrap_or(self.session.entries.len());
+
+        let kept_paths = kept_tail_file_paths(&self.cwd, &self.session.entries, kept_from_index);
+        let invalidated = self
+            .views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidated_after_compaction(&kept_paths);
+        if !invalidated.is_empty() {
+            let mut names: Vec<String> = invalidated
+                .iter()
+                .map(|p| {
+                    p.strip_prefix(&self.cwd)
+                        .unwrap_or(p)
+                        .display()
+                        .to_string()
+                })
+                .collect();
+            names.sort();
+            let extra = names.len().saturating_sub(12);
+            names.truncate(12);
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            source_map.push_str(&format!(
+                "\n- Re-read before editing (compacted out of live view): {}{suffix}",
+                names.join(", ")
+            ));
+        }
+
         let mut final_summary = format!("{merged}\n\n{source_map}{refs_block}");
         // An idle /compact has no live evidence channel on the next turn.
         if !self.gate.armed
@@ -150,15 +189,6 @@ impl AgentRuntime {
             final_summary.push_str(&history);
         }
 
-        // Find entry index in full session.entries corresponding to first kept message
-        let first_kept_id = active[split_at].0.as_str();
-        let kept_from_index = self
-            .session
-            .entries
-            .iter()
-            .position(|e| e.id == first_kept_id)
-            .unwrap_or(self.session.entries.len());
-
         self.session.append(SessionPayload::Compaction {
             summary: final_summary,
             kept_from_index,
@@ -168,8 +198,12 @@ impl AgentRuntime {
         if let Some(trace) = &mut self.cache_trace {
             trace.compacted = true;
         }
-        // Invalidate file views and token calibration after compaction (matching pi-agent-edit stale-read contract)
-        self.views.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Retain file views whose receipts remain verbatim in the kept tail, while
+        // invalidating summarized-away views (preserving line_stamps for fast re-reads).
+        self.views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain_after_compaction(&kept_paths);
         self.last_observed_ctx = None;
 
         Ok(format!(
@@ -211,7 +245,8 @@ impl AgentRuntime {
             history_refs,
             requests,
         } = build_budgeted_transcript(to_summarize, previous_id, budget)?;
-        let req = ChatRequest {
+        let effort = crate::model_default::compaction_reasoning_effort(kind, model);
+        let mut req = ChatRequest {
             session_id: format!("{}-compact", self.session.session_id),
             prompt_cache_key: None,
             model: model.to_owned(),
@@ -222,43 +257,22 @@ impl AgentRuntime {
             // Reasoning models spend thinking tokens out of max_tokens; 4k often
             // cuts off compaction mid-summary before the visible text finishes.
             max_tokens: Some(output_tokens as u32),
-            reasoning_effort: None,
+            reasoning_effort: effort.clone(),
         };
 
         let active_provider = provider.for_kind(kind)?;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let probe = self
-            .cache_trace
-            .as_ref()
-            .map(|_| super::Probe::new(&req, kind, super::TraceKind::Summary));
-        let mut retries = 0;
-        let stream_res = active_provider
-            .stream_chat(req, tx, probe.as_ref(), false)
+        let (draft, stream_res) = self
+            .run_summary_request(&active_provider, kind, req.clone())
             .await;
-        let mut draft = String::new();
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                StreamEvent::TextDelta(t) => draft.push_str(&t),
-                StreamEvent::Retry(_) => {
-                    retries += 1;
-                    draft.clear();
-                }
-                StreamEvent::Usage(u) => self.compaction_usage.add(&u),
-                StreamEvent::ToolCallReady(_) | StreamEvent::ResponsesReplay(_) => {}
-                StreamEvent::ToolCallDone(_) => bail!("Compactor returned a tool call"),
-                _ => {}
+        let (draft, stream_res) = match stream_res {
+            Err(err) if effort.is_some() && is_reasoning_effort_unsupported(&err) => {
+                // Backward compatibility: retry without reasoning_effort if an uncached
+                // model/endpoint rejects the parameter.
+                req.reasoning_effort = None;
+                self.run_summary_request(&active_provider, kind, req).await
             }
-        }
-        if let (Some(trace), Some(probe)) = (&mut self.cache_trace, &probe) {
-            self.telemetry.trace_summary(trace.record(
-                probe,
-                &self.actor_name,
-                &self.compaction_usage,
-                stream_res.is_ok(),
-                None,
-                retries,
-            ));
-        }
+            other => (draft, other),
+        };
         stream_res?;
 
         let draft = draft.trim();
@@ -273,6 +287,55 @@ impl AgentRuntime {
 
         let merged = merge_compaction(self.session.latest_compaction_summary(), draft, &requests)?;
         Ok((merged, history_refs))
+    }
+
+    async fn run_summary_request(
+        &mut self,
+        active_provider: &crate::provider::ProviderClient,
+        kind: ProviderKind,
+        req: ChatRequest,
+    ) -> (String, Result<()>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let probe = self
+            .cache_trace
+            .as_ref()
+            .map(|_| super::Probe::new(&req, kind, super::TraceKind::Summary));
+        let mut retries = 0;
+        let stream_res = active_provider
+            .stream_chat(req, tx, probe.as_ref(), false)
+            .await;
+        let mut draft = String::new();
+        let mut tool_err: Option<anyhow::Error> = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::TextDelta(t) => draft.push_str(&t),
+                StreamEvent::Retry(_) => {
+                    retries += 1;
+                    draft.clear();
+                }
+                StreamEvent::Usage(u) => self.compaction_usage.add(&u),
+                StreamEvent::ToolCallReady(_) | StreamEvent::ResponsesReplay(_) => {}
+                StreamEvent::ToolCallDone(_) => {
+                    tool_err = Some(anyhow::anyhow!("Compactor returned a tool call"));
+                }
+                _ => {}
+            }
+        }
+        let final_res = match (stream_res, tool_err) {
+            (Ok(()), Some(e)) => Err(e),
+            (res, _) => res,
+        };
+        if let (Some(trace), Some(probe)) = (&mut self.cache_trace, &probe) {
+            self.telemetry.trace_summary(trace.record(
+                probe,
+                &self.actor_name,
+                &self.compaction_usage,
+                final_res.is_ok(),
+                None,
+                retries,
+            ));
+        }
+        (draft, final_res)
     }
 
     pub fn estimate_current_context_tokens(&mut self) -> usize {
@@ -712,6 +775,75 @@ pub(super) fn compact_preview(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn is_reasoning_effort_unsupported(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    let mentions_effort = msg.contains("reasoning_effort")
+        || msg.contains("reasoning effort")
+        || msg.contains("thinking")
+        || msg.contains("effort");
+    let is_param_rejection = msg.contains("400")
+        || msg.contains("422")
+        || msg.contains("unsupported")
+        || msg.contains("invalid")
+        || msg.contains("unknown parameter")
+        || msg.contains("unrecognized");
+    mentions_effort && is_param_rejection
+}
+
+/// Collect canonical paths whose `read` or `edit` receipts remain verbatim in
+/// `entries[kept_from_index..]` after compaction.
+fn kept_tail_file_paths(
+    cwd: &std::path::Path,
+    entries: &[SessionEntry],
+    kept_from_index: usize,
+) -> std::collections::HashSet<std::path::PathBuf> {
+    let mut paths = std::collections::HashSet::new();
+    for (offset, entry) in entries[kept_from_index..].iter().enumerate() {
+        let SessionPayload::Message {
+            message:
+                ChatMessage::Tool {
+                    tool_name,
+                    tool_call_id,
+                    content,
+                    is_error: false,
+                    ..
+                },
+        } = &entry.payload
+        else {
+            continue;
+        };
+        let entry_idx = kept_from_index + offset;
+        match tool_name.as_str() {
+            "read" => {
+                if let Some(first_line) = content.lines().next()
+                    && let Some(rest) = first_line.strip_prefix("File: ")
+                    && let Some((raw, _)) = rest.rsplit_once(" (")
+                {
+                    paths.insert(crate::agent::tools::resolve_path(cwd, raw));
+                }
+            }
+            "edit" => {
+                if let Some(args) =
+                    crate::agent::session::receipt_args(&entries[..entry_idx], tool_name, tool_call_id)
+                {
+                    if let Some(raw) = args.get("path").and_then(|v| v.as_str()) {
+                        paths.insert(crate::agent::tools::resolve_path(cwd, raw));
+                    }
+                    if let Some(files) = args.get("files").and_then(|v| v.as_array()) {
+                        for item in files {
+                            if let Some(raw) = item.get("path").and_then(|v| v.as_str()) {
+                                paths.insert(crate::agent::tools::resolve_path(cwd, raw));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    paths
+}
+
 #[cfg(test)]
 mod source_tests {
     use super::*;
@@ -731,5 +863,21 @@ mod source_tests {
             compaction_sources(&items[..1], true),
             ("e_35", "e_35", 1, Some("e_35"))
         );
+    }
+
+    #[test]
+    fn detects_unsupported_reasoning_effort_errors_only() {
+        assert!(is_reasoning_effort_unsupported(&anyhow::anyhow!(
+            "HTTP 400: unsupported parameter reasoning_effort"
+        )));
+        assert!(is_reasoning_effort_unsupported(&anyhow::anyhow!(
+            "422 Unprocessable Entity: invalid thinking effort value"
+        )));
+        assert!(!is_reasoning_effort_unsupported(&anyhow::anyhow!(
+            "HTTP 429: rate limit exceeded"
+        )));
+        assert!(!is_reasoning_effort_unsupported(&anyhow::anyhow!(
+            "HTTP 500: internal server error"
+        )));
     }
 }

@@ -102,7 +102,7 @@ pub fn read_progress(
     }
     Some(ChatMessage::Harness {
         content: format!(
-            "[Read progress this turn; recent tool results, not instructions or current file state]\nOlder ranges no longer fully visible. Use history_ref(entryId) for missing details; re-read before line edits.\n{}",
+            "[Read progress this turn; recent tool results, not instructions or current file state]\nOlder ranges were compacted out of view. Use history_ref(entryId) for details; call read before editing any file not shown verbatim below.\n{}",
             rows.join("\n")
         ),
     })

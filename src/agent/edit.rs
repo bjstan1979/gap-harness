@@ -258,6 +258,38 @@ impl FileViewTracker {
         self.views.clear();
         self.resumed.clear();
     }
+
+    /// Paths currently tracked in `views` that are outside `keep_paths`.
+    pub(in crate::agent) fn invalidated_after_compaction(
+        &self,
+        keep_paths: &std::collections::HashSet<PathBuf>,
+    ) -> Vec<PathBuf> {
+        let keep_keys: std::collections::HashSet<PathBuf> =
+            keep_paths.iter().map(|p| file_key(p)).collect();
+        let mut dropped: Vec<PathBuf> = self
+            .views
+            .keys()
+            .filter(|k| !keep_keys.contains(*k))
+            .cloned()
+            .collect();
+        dropped.sort();
+        dropped
+    }
+
+    /// Retain file views whose receipts are still verbatim in the post-compaction
+    /// kept tail, while invalidating summarized-away views (preserving their
+    /// `line_stamps` in `resumed` so a clean partial read restores full line
+    /// coverage when the file is unchanged on disk).
+    pub(in crate::agent) fn retain_after_compaction(
+        &mut self,
+        keep_paths: &std::collections::HashSet<PathBuf>,
+    ) {
+        let keep_keys: std::collections::HashSet<PathBuf> =
+            keep_paths.iter().map(|p| file_key(p)).collect();
+        let stamps = self.line_stamps();
+        self.views.retain(|k, _| keep_keys.contains(k));
+        self.resumed = stamps;
+    }
 }
 
 pub(crate) fn snapshot_verify_targets(
@@ -2620,6 +2652,30 @@ mod tests {
         assert!(views.is_fresh(&file, bytes));
         assert!(!views.snapshot(&file).unwrap().read_full);
         assert!(!views.is_fresh(&file, b"changed\ntwo\n"));
+    }
+
+    #[test]
+    fn retain_after_compaction_keeps_visible_tail_and_stamps_older_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let kept = dir.path().join("kept.py");
+        let older = dir.path().join("older.py");
+        let kept_bytes = b"def kept():\n    return 1\n";
+        let older_bytes = b"def older():\n    return 2\n";
+        let mut views = FileViewTracker::default();
+        views.record_ranges(&kept, kept_bytes, 2, &[(1, 2)], true);
+        views.record_ranges(&older, older_bytes, 2, &[(1, 2)], true);
+
+        let keep_set = std::collections::HashSet::from([kept.clone()]);
+        let dropped = views.invalidated_after_compaction(&keep_set);
+        assert_eq!(dropped, vec![file_key(&older)]);
+
+        views.retain_after_compaction(&keep_set);
+        assert!(views.is_fresh(&kept, kept_bytes));
+        assert!(!views.is_fresh(&kept, b"def kept():\n    return 99\n"));
+        assert!(!views.is_fresh(&older, older_bytes));
+        // A clean partial read of the unchanged older file restores full coverage via resumed stamps.
+        views.record_ranges(&older, older_bytes, 2, &[(1, 1)], false);
+        assert!(views.is_fresh(&older, older_bytes));
     }
 
     fn apply_edits(

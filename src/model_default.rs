@@ -263,6 +263,30 @@ pub fn clamp_to(available: &[String], requested: &str) -> String {
     available.first().cloned().unwrap_or_else(|| "off".into())
 }
 
+/// Default reasoning effort for compaction summarization: prefer `"low"` on
+/// models with adjustable thinking levels, while returning `None` for models
+/// that do not support reasoning or only expose a single fixed effort level.
+pub fn compaction_reasoning_effort(provider: ProviderKind, model: &str) -> Option<String> {
+    let levels = supported_thinking_levels(provider, model);
+    compaction_reasoning_effort_from_levels(&levels)
+}
+
+fn compaction_reasoning_effort_from_levels(levels: &[String]) -> Option<String> {
+    let adjustable = levels
+        .iter()
+        .filter(|l| !matches!(l.as_str(), "" | "off" | "default"))
+        .count();
+    if adjustable == 0 || levels.len() <= 1 {
+        return None;
+    }
+    let clamped = clamp_to(levels, "low");
+    if matches!(clamped.as_str(), "" | "off" | "default") {
+        None
+    } else {
+        Some(clamped)
+    }
+}
+
 /// Cycle to the next supported thinking level for `(provider, model)` on Shift+Tab.
 /// Returns `None` if the model has at most one fixed thinking level.
 pub fn cycle_thinking_level(
@@ -927,5 +951,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_effort_defaults_to_low_and_skips_unadjustable_models() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            compaction_reasoning_effort_from_levels(&s(&["off", "low", "medium", "high"])),
+            Some("low".into())
+        );
+        assert_eq!(
+            compaction_reasoning_effort_from_levels(&s(&["medium", "high"])),
+            Some("medium".into())
+        );
+        assert_eq!(compaction_reasoning_effort_from_levels(&s(&["off"])), None);
+        assert_eq!(compaction_reasoning_effort_from_levels(&s(&["high"])), None);
+        assert_eq!(compaction_reasoning_effort_from_levels(&[]), None);
+        assert_eq!(
+            compaction_reasoning_effort(ProviderKind::Codex, "gpt-6.2-sol"),
+            Some("low".into())
+        );
     }
 }
