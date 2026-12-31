@@ -621,7 +621,12 @@ impl CodexProvider {
             probe.observe(&body);
         }
         let url = self.resolve_url();
-        let codex_session_id = clamp_prompt_cache_key(&req.session_id);
+        // Local WS pool key stays per-actor (`req.session_id`) so parallel subagents
+        // each keep their own dedicated WebSocket + `previous_response_id` delta chain.
+        // The wire `session-id` header carries `effective_prompt_cache_key()` so the
+        // WS upgrade L7 router pins sibling workers onto the same KV-cache shard.
+        let ws_pool_key = clamp_prompt_cache_key(&req.session_id);
+        let cache_route_id = clamp_prompt_cache_key(req.effective_prompt_cache_key());
         let user_agent = codex_user_agent();
 
         let extract_account = |c: &OAuthEntry| -> Result<String> {
@@ -653,7 +658,7 @@ impl CodexProvider {
             }
             headers.insert("accept", HeaderValue::from_static("text/event-stream"));
             headers.insert("content-type", HeaderValue::from_static("application/json"));
-            if let Some(ref sid) = codex_session_id
+            if let Some(ref sid) = cache_route_id
                 && let Ok(v) = HeaderValue::from_str(sid)
             {
                 headers.insert("session-id", v);
@@ -668,11 +673,11 @@ impl CodexProvider {
 
         // Preferred path matching Pi: persistent Codex WebSocket with `previous_response_id`
         // delta continuation, transparently falling back to SSE on pre-event transport failure.
-        if self.ws_pool.should_try_ws(codex_session_id.as_deref())
+        if self.ws_pool.should_try_ws(ws_pool_key.as_deref())
             && let Some(ws_url) = resolve_codex_ws_url(&url)
             && let Ok(account_id) = extract_account(&cred)
         {
-            let ws_req_id = codex_session_id
+            let ws_req_id = ws_pool_key
                 .clone()
                 .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
             if let Ok(ws_headers) = build_headers(&cred, &ws_req_id) {
@@ -684,7 +689,7 @@ impl CodexProvider {
                             headers: &ws_headers,
                             model: &req.model,
                             full_body: &body,
-                            session_key: codex_session_id.as_deref(),
+                            session_key: ws_pool_key.as_deref(),
                             account_id: &account_id,
                         },
                         &tx,
