@@ -68,7 +68,7 @@ Linux 和 macOS 默认使用 `~/.gap-harness/`。Windows GNU 和 MSVC 版默认�
 
 默认以会话工作目录为边界。框架从 Bash 语法树提取输出重定向和常见命令（如 tee、cp、mv、mkdir）的字面目标，每次调用最多记录一个边界事件。启用证据反馈时，模型会收到可能越界的提示，交付快照也会提醒复核。提示无法证明写入已经发生。变量、脚本内部操作、命令中切换目录和其他 Shell 语法可能漏报或误报。
 
-Linux 上需要限制写入时，在仓库根目录用 `GAP_SHELL_WRITE_ROOT="$PWD" gap-harness` 启动。该变量接受已存在的绝对目录，拒绝文件系统根目录。需要可用的 `/usr/bin/bwrap` 和挂载命名空间。配置无效或隔离启动失败时，命令会失败，不会自动降级。
+Linux 上可用 `GAP_SHELL_WRITE_ROOT` 限制写入。需要限制写入时，在仓库根目录用 `GAP_SHELL_WRITE_ROOT="$PWD" gap-harness` 启动。该变量接受已存在的绝对目录，拒绝文件系统根目录。需要可用的 `/usr/bin/bwrap` 和挂载命名空间。配置无效或隔离启动失败时，命令会失败，不会自动降级。
 
 前台 Shell、后台任务及其子进程以只读方式挂载宿主文件系统，指定目录可写，使用独立的 /dev，TMPDIR 指向指定目录。该模式跳过登录环境探测，依赖仓库外缓存、会话文件写入或固定 /tmp 路径的命令可能失败。此设置仅约束 Shell 进程的文件系统写入，框架自身的编辑工具和日志不受此开关限制。它不隔离网络或宿主服务，也不应作为运行不可信代码的完整沙箱。
 
@@ -137,3 +137,60 @@ Windows 下，从资源管理器右键“以管理员身份运行”且没有命
 
 Worker 专属设置中的 `parent`（不区分大小写）直接使用父模型，跳过全局设置。
 通过 `/subagent-model status` 查看各角色的默认值及来源。自定义提供商会为未限定的模型名补上父模型的端点。
+
+## 环境变量补充索引
+
+前文各节为用户配置。下表按用途列出其余选项。除明确列出的回退链外，每个选项只影响对应模块。应用将环境传给子进程时，普通环境变量可能随之继承。请勿在日志或工单中粘贴密钥。
+
+### 用户配置
+
+| 变量 | 默认值 | 作用与优先级 |
+| --- | --- | --- |
+| `GAP_CONNECTIONS_PATH` | 应用目录下的 connections.json | 指定 MCP 连接文件，空白回退到默认路径 |
+| `GAP_TOOLS_JSON_PATH` | 应用目录下的 tools.json | 指定脚本工具配置，空白回退到默认路径 |
+| `GAP_MAX_CONCURRENT_SUBAGENTS` | 6 | 每批子任务并发数，正整数最高取 8，零或解析失败取默认值 |
+| `GAP_LOGIN_SHELL` | 关闭 | 设为 1、true 或 yes 强制 Bash 使用登录模式，区分大小写 |
+| `GAP_WEB_SEARCH_KEY` | 无 | 优先使用连接文件中启用的 Tavily 密钥，其次此变量，最后 TAVILY_API_KEY |
+| `GAP_WINDOWS_TERMINAL` | 自动 | Windows 设为 0 禁用自动切换终端 |
+
+### 高级配置
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `GAP_BG_TASK_MAX_SECS` | 604800 | 后台任务硬时限上限，1 至 604800 秒，与任务指定的硬时限取较小值，非法值报错 |
+| `GAP_DISABLE_SUBAGENTS` | 关闭 | 设为 1 禁用 subagent 工具 |
+| `GAP_ALL_TOOLS_RESIDENT` | 关闭 | 1、true、yes 启用工具常驻，忽略大小写 |
+| `GAP_FAST_CONNECT_RETRIES` | 3 | 快速连接失败重试限制，非负整数，仍受网络重试总数限制 |
+| `GAP_WEB_SEARCH_URL` | https://api.tavily.com/search | 自定义搜索地址会接收密钥，只使用可信服务 |
+
+### 提供商配置
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `GAP_CODEX_TRANSPORT` | auto | sse 或 http 选择 SSE，ws、websocket 或 websocket-cached 选择 WebSocket，其他值自动选择 |
+| `CODEX_BASE_URL` | https://chatgpt.com/backend-api | Codex 服务根地址，仅使用可信端点 |
+| `GAP_OAUTH_CALLBACK_HOST` | 127.0.0.1 | Codex 登录回调主机，未设置时尝试 PI_OAUTH_CALLBACK_HOST |
+| `CODEBUDDY_ENDPOINT` | 按网络选择 | 自定义服务地址优先于网络设置 |
+| `CODEBUDDY_NETWORK` | internal | internal、ioa 选择内网，其他值选择公网 |
+| `CODEBUDDY_AUTH` | auto | 可指定 api 或 oauth，其他值自动选择 |
+| `CODEBUDDY_API_KEY` | 无 | api 模式必需，勿输出到诊断日志 |
+| `CODEBUDDY_MODEL` | 提供商默认 | 指定 CodeBuddy 模型 |
+| `CODEBUDDY_TENANT_ID` | 未指定 | 租户标识 |
+| `CODEBUDDY_ENTERPRISE_ID` | 未指定 | 企业标识 |
+| `CODEBUDDY_USER_ID` | 未指定 | 用户标识 |
+| `CODEBUDDY_TRANSIENT_400_RETRIES` | 4 | 瞬时 400 重试次数，非负整数，受退避序列长度限制 |
+| `CODEBUDDY_STABLE_CONVERSATION` | 开启 | 设为 0 禁用稳定会话标识 |
+| `CODEBUDDY_CONVERSATION_MAP_MAX` | 1000 | 会话映射容量，正整数 |
+
+### 诊断配置
+
+`GAP_CACHE_TRACE`、`GAP_CODEX_TIMING`、`GAP_CODEX_PING` 默认关闭，分别设为 1 开启缓存跟踪、Codex 计时或连接探测。探测同时开启计时。证据跟踪文件见前文 `PI_GAP_TRACE`。
+
+### 内部进程协议
+
+以下名称由运行时按任务设置或清理，请勿写进全局启动配置。
+
+- `GAP_SESSION_FILE`、`GAP_SESSION_DIR`、`GAP_SESSION_ID` 向命令传递会话位置和标识。
+- `GAP_HARNESS_EXE`、`GAP_TOOL_CALL` 标记可执行文件及工具调用。
+- `GAP_LINKED_CANCEL`、`GAP_SUBAGENT` 传递取消链和子代理标记。
+- `GAP_WORKER_JOB` 用于 Windows 作业关联。
