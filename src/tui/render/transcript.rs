@@ -491,10 +491,11 @@ pub(super) fn wrap_styled_lines_1to1(
 
 fn render_welcome_banner(lines: &mut Vec<Line<'static>>, app: &AppState, t: &ThemePalette) {
     lines.push(Line::raw(""));
-    // Brand mark: the gap itself, drawn as two brackets with space between.
+    // Brand mark: the gap itself, two blocks with space between. Full blocks
+    // only: half blocks render dark on the System theme native palette.
     lines.push(Line::from(vec![
         Span::styled(
-            "  ▐▌ ",
+            "  █ █ ",
             Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
