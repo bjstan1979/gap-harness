@@ -445,13 +445,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 def pressure_counts(events):
     """Exact repeated line coordinates, not proof of unchanged file content."""
     seen = {}
+    ranges = []
     checkpoints = reads = repeats = across = 0
     for event in events:
         if event["kind"] == "compact":
@@ -459,9 +456,21 @@ def pressure_counts(events):
         elif event["kind"] == "read":
             reads += 1
             key = event["file"], event["start"], event["end"]
+            ranges.append(key)
             if key in seen:
                 repeats += 1
                 across += seen[key] < checkpoints
             seen[key] = checkpoints
-    return dict(ranged_reads=reads, checkpoints=checkpoints,
+    # Merge inclusive spans without allocating one entry per line.
+    last_file, right, overlap = None, 0, 0
+    for file, start, end in sorted(ranges):
+        if file != last_file:
+            last_file, right = file, 0
+        overlap += max(0, min(right, end) - start + 1)
+        right = max(right, end)
+    return dict(ranged_reads=reads, checkpoints=checkpoints, repeated_lines=overlap,
                 repeated_ranges=repeats, repeats_across_checkpoints=across)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
