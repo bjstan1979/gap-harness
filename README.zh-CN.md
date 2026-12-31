@@ -7,7 +7,7 @@
 ## 设计理念与目标
 
 - **核心理念：“薄” Harness，“厚”模型**
-  - **把 Harness 做薄**：不堆砌刚性工作流状态机、不用高频提醒打断模型、不塞入脆弱的异步外部 linter（已移除异步 LSP / shadow 后台校验），也不捆绑 10+ MB 的 C 语法解析状态表（零 `tree-sitter` 依赖）。工具面收敛为清晰的两层（9 个常驻 + 11 个按需加载），保持低噪音与高确定性。
+  - **把 Harness 做薄**：不堆砌刚性工作流状态机、不用高频提醒打断模型、不塞入脆弱的异步外部 linter（已移除异步 LSP / shadow 后台校验），也不捆绑 10+ MB 的 C 语法解析状态表（零 `tree-sitter` 依赖）。工具面收敛为清晰的两层（10 个常驻 + 10 个按需加载），保持低噪音与高确定性。
   - **把判断还给厚模型**：固定所选思考档位不擅自降级或震荡；正常回合不对活动历史做局部剪枝；不做强制合约锁或猜测性改写。Harness 只负责把**真实、精确、低延迟的客观事实**送达模型，由模型自主规划、验证与决策何时结束。
 - **核心目标：帮助 Agent 高效、准确地完成任务**
   - **高效**：零 fork 原生工作区探索（`read` / `glob` / `grep` / `repo_map`，基于轻量词法扫描器）、无冲突并行工具波次、支持内联 `verify` 与草稿 `retry` 的精准 `edit`（出错只改字段，免重传整段代码）、长命令自动转后台（`yield_ms`）、Codex WebSocket 复用与增量续传，以及带 `ContextBroker` 预热的进程内并发 / DAG `subagent`（子代理首轮即可直接编辑预加载文件）。
@@ -17,9 +17,9 @@
 
 - **原生 `pi-gap` 认识论纪律**：内建 `<goal>` 长期目标锚定、同步确定性进程事实与低噪音证据追踪，只在先前通过的检查失效、退出状态与输出矛盾或陷入重复循环时提示。
 - **越界留痕**：基于轻量词法扫描自动记录工作目录外的写文件与字面量 Shell 写操作，仅记录不拦截、不篡改工具输出。
-- **两层原生工具面（9 常驻 + 11 按需）**：
-  - **常驻工具（Turn 1 即在 wire 上）**：`read`、`glob`、`grep`、`repo_map`、`edit`、`bash`、`bg_task`、`tool_search`、`history_ref`。
-  - **按需延迟工具（通过 `tool_search` 挂载，关联成对工具自动同载）**：`web_fetch`、`web_search`、`skill`、`mcp_search`、`mcp_call`、`tool_register`、`script_call`、`subagent`、`update_plan`、`undo`、`schedule`（设 `GAP_ALL_TOOLS_RESIDENT=1` 可首轮全量挂载）。
+- **两层原生工具面（10 常驻 + 10 按需）**：
+  - **常驻工具（Turn 1 即在 wire 上）**：`read`、`glob`、`grep`、`repo_map`、`edit`、`bash`、`bg_task`、`tool_search`、`history_ref`、`subagent`。
+  - **按需延迟工具（通过 `tool_search` 挂载，关联成对工具自动同载）**：`web_fetch`、`web_search`、`skill`、`mcp_search`、`mcp_call`、`tool_register`、`script_call`、`update_plan`、`undo`、`schedule`（设 `GAP_ALL_TOOLS_RESIDENT=1` 可首轮全量挂载）。
 - **独立凭据存储**：读写 `~/.gap-harness/auth.json`（可用 `GAP_AUTH_PATH` 指定路径，`0600` 原子写回 + 进程间文件锁 + 5 分钟预刷新），与 Pi 凭据完全隔离，避免单次有效 OAuth refresh token 并发冲突。Codex 模型目录与思考档位缓存仍会只读合并 `~/.pi/agent/`（存在时合并，不存在不影响运行）。
 - **无权限确认（薄框架边界）**：模型可直接读写宿主机文件系统并执行命令，不会弹出逐条审批；**无人值守或执行不可信任务时，请运行在容器或专用受限账户中**。
 - **内置双 Provider + 任意 OpenAI 兼容端点**：
@@ -35,7 +35,7 @@
   - **Ratatui TUI**：双行 HUD（状态 / 模型 / GAP 模式 / Git 分支 + 上下文进度条与缓存命中率）、原生 Markdown / 代码块 / 表格 / Diff 渲染、鼠标拖拽选中自动复制、斜杠命令实时补全浮窗、输入历史（`↑`/`↓`）、`Ctrl+D` 退出、双击 `Ctrl+C`（先清输入再退出）、运行中消息排队（`Alt+M` 立即插话、`Alt+↑` 取出重编辑、`Alt+X` 清空队列）、`/resume` 交互式会话选择器、`/theme` 实时主题切换、`/tools` 工具面板、`/plugin` 可选插件、`/session` 与 `/hotkeys` 面板；退出非空会话自动打印 `gap-harness --session <id>` 续接命令。
   - **无头结构化模式（`--json` + `--session <id>`）**：按行输出 NDJSON 事件流，便于脚本或父 Agent 编排。
   - **纯文本回答（`--no-tools -p`）**：禁止模型调用工具，仅用于单次无头请求。
-  - **ACP 服务端（`--acp`）**：独立 Agent Client Protocol（JSON-RPC 2.0 over stdio）外壳，支持 `initialize`、`session/new`、`session/load`、`session/resume`、`session/prompt`、`session/set_config_option`、`session/cancel`、`session/close`，可在编辑器中切换模型/思考强度并在提示中附带图片。
+  - **ACP 服务端（`--acp`）**：独立 Agent Client Protocol（JSON-RPC 2.0 over stdio）外壳，支持 `initialize`、`session/new`、`session/load`、`session/resume`、`session/prompt`、`session/set_config_option`、`session/cancel`、`session/close`，可在编辑器中切换模型/思考强度并在提示中附带图片。编辑器随会话传入的 `mcpServers`（stdio 与 HTTP）与 `connections.json` 合并使用，同名时以编辑器为准，仅在该会话及其子代理内有效，会话关闭时结束。
 - **个人偏好外置（核心提示词保持内建）**：可选 `~/.gap-harness/user.md`（可用 `GAP_USER_PROFILE_PATH` 指定）存放称呼、语言/沟通风格等个人偏好，会话启动时冻结并以 `<user_preferences>` 隔离注入（全文发送，请勿放入密钥），不覆盖内置核心提示词与 `pi-gap` 规则。
 
 主模型每步沿用所选思考档位；未设置时交由提供商决定，不因工具出错自动切换档位。子代理默认继承父级档位（受目标模型支持列表限制）。
@@ -299,7 +299,7 @@ GNU 和 MSVC 版均可单文件分发（约 14 MB）。将 `.exe` 放在可写�
 
 ## 可选的 MCP 访问
 
-Gap 内置 MCP 客户端，支持 stdio 和 HTTP，默认读取 `~/.gap-harness/connections.json`（可用 `GAP_CONNECTIONS_PATH` 指定），仅配置可信服务。Agent 用 `tool_search` 加载 `mcp_search` 和 `mcp_call`（成对自动挂载），默认匹配不超过 6 项展示完整 schema，支持单次最多 8 个顺序批量调用。
+Gap 内置 MCP 客户端，支持 stdio 和 HTTP，默认读取 `~/.gap-harness/connections.json`（可用 `GAP_CONNECTIONS_PATH` 指定），仅配置可信服务。Agent 用 `tool_search` 加载 `mcp_search` 和 `mcp_call`（成对自动挂载），默认匹配不超过 6 项展示完整 schema，支持单次最多 8 个顺序批量调用。配置文件修改后下次调用即生效；个别条目写错时只跳过该条，并在工具结果中说明。取消进行中的 stdio 调用会结束该服务进程，下次调用自动重新启动。
 
 也可以单独安装 [MCPorter](https://github.com/openclaw/mcporter)（`npm install -g mcporter`），检测到可执行文件时 `<environment>` 会提示用法，Agent 通过 `bash` 按需调用。
 

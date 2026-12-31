@@ -5,6 +5,7 @@ subset; --report never stops early.
 """
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import signal
@@ -427,6 +428,28 @@ def external_editor_round_trip(t):
     t.wait("draft|edited typed")
     t.type("!")
     assert t.editor() == "draft|edited typed!"
+
+
+@case
+def full_redraw_keeps_the_session(t):
+    t.start().type("draft", "F5")
+    time.sleep(2.5)  # A terminal query that goes unanswered gives up after 2 s.
+    t.type(" kept")
+    assert t.editor() == "draft kept" and "EXIT=" not in t.screen()
+
+
+@case
+def emoji_lines_survive_a_closed_overlay(t):
+    t.start().ask("go", [text("\n\n".join(f"row{i} ⚠️ tail{i} ❤️ z{i}" for i in range(20))), DONE])
+    for panel in ("/tools", "/theme"):
+        t.type(panel, "Enter")
+        time.sleep(.4)
+        t.keys("Escape")
+        time.sleep(.4)
+        rows = [row for row in t.screen().splitlines() if re.search(r"row\d+ ", row)]
+        # Terminals disagree on the width of these characters, hence the optional second space.
+        broken = [row for row in rows if not re.search(r"row(\d+) ⚠️ {1,2}tail\1 ❤️ {1,2}z\1\b", row)]
+        assert rows and not broken, broken
 
 
 @case

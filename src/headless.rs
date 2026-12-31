@@ -196,9 +196,9 @@ async fn turn(
         }
         Recovery::Uncertain(message) => {
             let _ = tx.send(AgentEvent::Error {
-            kind: crate::agent::runner::ErrorKind::Other,
-            message,
-        });
+                kind: crate::agent::runner::ErrorKind::Other,
+                message,
+            });
             let _ = tx.send(AgentEvent::TurnDone {
                 status: RunStatus::Interrupted,
             });

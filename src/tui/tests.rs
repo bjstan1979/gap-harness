@@ -1045,7 +1045,7 @@ fn working_frames_flush_atomically_and_only_show_cursor_in_editor() {
     let writer = FrameWriter::new(recorded.clone());
     let viewport = Viewport::Fixed(Rect::new(0, 0, 100, 28));
     let mut screen = Terminal::with_options(
-        CrosstermBackend::new(writer.clone()),
+        EmojiSafe::new(writer.clone()),
         TerminalOptions {
             viewport: viewport.clone(),
         },
@@ -1100,7 +1100,7 @@ fn working_frames_flush_atomically_and_only_show_cursor_in_editor() {
     let recorded_ns = RecordingWriter::default();
     let writer_ns = FrameWriter::new(recorded_ns.clone());
     let mut screen_ns = Terminal::with_options(
-        CrosstermBackend::new(writer_ns.clone()),
+        EmojiSafe::new(writer_ns.clone()),
         TerminalOptions { viewport },
     )
     .unwrap();

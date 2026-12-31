@@ -15,7 +15,10 @@ fn update_rows(app: &mut AppState, width: usize) {
         app.show_tool_details,
     )
         .hash(&mut view_h);
-    let banner = app.blocks.iter().all(|b| matches!(b, UiBlock::System { .. }));
+    let banner = app
+        .blocks
+        .iter()
+        .all(|b| matches!(b, UiBlock::System { .. }));
     if banner {
         (app.model.as_str(), app.provider.as_str(), &app.cwd).hash(&mut view_h);
     }
@@ -330,7 +333,9 @@ fn block_lines(
                     for (line, wrap) in wrap_plain_lines(
                         hint,
                         bar,
-                        Style::default().fg(t.text_secondary).add_modifier(Modifier::ITALIC),
+                        Style::default()
+                            .fg(t.text_secondary)
+                            .add_modifier(Modifier::ITALIC),
                         width,
                     ) {
                         lines.push((line, None, wrap));
@@ -521,16 +526,64 @@ fn render_welcome_banner(lines: &mut Vec<Line<'static>>, app: &AppState, t: &The
     // Logo: two Greek columns in braille dots, one cracked, one broken, the
     // fallen capital and rubble between them. The gap is what collapsed.
     let logo: Vec<Vec<Span<'static>>> = vec![
-        vec![Span::raw("⠀⠀⠀"), Span::styled("⣤⣤⣤⣤⣤⣤", Style::default().fg(t.accent))],
-        vec![Span::raw("⠀⠀⠀⠀"), Span::styled("⣿⢻⡟⢿⣿", Style::default().fg(t.accent))],
-        vec![Span::raw("⠀⠀⠀⠀"), Span::styled("⣿⢼⡗⣇⢸", Style::default().fg(t.accent))],
-        vec![Span::raw("⠀⠀⠀⠀"), Span::styled("⣿⢹⡯⣯⢸", Style::default().fg(t.accent)), Span::raw("⠀⠀⠀⠀"), Span::styled("⣤⣤⡄⣤⡠", Style::default().fg(t.accent_alt))],
-        vec![Span::raw("⠀⠀⠀⠀"), Span::styled("⣿⣸⡇⢋⢲", Style::default().fg(t.accent)), Span::raw("⠀⠀⠀⠀⠀⠀"), Span::styled("⣿⢺⡧⠋", Style::default().fg(t.accent_alt))],
-        vec![Span::raw("⠀⠀⠀⠀"), Span::styled("⣿⢺⡃⢼⢽", Style::default().fg(t.accent)), Span::raw("⠀⠀⠀⠀⠀⠀"), Span::styled("⣿⢨⡄⣤⢠", Style::default().fg(t.accent_alt))],
-        vec![Span::raw("⠀⠀⠀⠀"), Span::styled("⢟⢈⠁⣾⢼", Style::default().fg(t.accent)), Span::raw("⠀⠀⠀⠀⠀⠀"), Span::styled("⣿⢸⣿⣿⢹", Style::default().fg(t.accent_alt))],
-        vec![Span::raw("⠀⠀⠀⠀"), Span::styled("⣿⢺⠂⣽⢻", Style::default().fg(t.accent)), Span::raw("⠀⠀"), Span::styled("⡀", Style::default().fg(t.muted)), Span::raw("⠀⠀⠀"), Span::styled("⣿⢸⡏⣿⣸", Style::default().fg(t.accent_alt))],
-        vec![Span::raw("⠀⠀⠀"), Span::styled("⢠⣿⣼⣧⣿⣼⡄", Style::default().fg(t.accent)), Span::styled("⣆⠶⣿⠖⣤", Style::default().fg(t.muted)), Span::styled("⣿⣼⣧⣿⣿⡄", Style::default().fg(t.accent_alt))],
-        vec![Span::raw("⠀"), Span::styled("⠤⠤", Style::default().fg(t.muted)), Span::styled("⠭⠍⠭⠍⠭⠭", Style::default().fg(t.accent)), Span::styled("⠽⠬⠷⠾⠦⠿⠯", Style::default().fg(t.muted)), Span::styled("⠩⠭⠭⠭⠭", Style::default().fg(t.accent_alt)), Span::styled("⠤⠤", Style::default().fg(t.muted))],
+        vec![
+            Span::raw("⠀⠀⠀"),
+            Span::styled("⣤⣤⣤⣤⣤⣤", Style::default().fg(t.accent)),
+        ],
+        vec![
+            Span::raw("⠀⠀⠀⠀"),
+            Span::styled("⣿⢻⡟⢿⣿", Style::default().fg(t.accent)),
+        ],
+        vec![
+            Span::raw("⠀⠀⠀⠀"),
+            Span::styled("⣿⢼⡗⣇⢸", Style::default().fg(t.accent)),
+        ],
+        vec![
+            Span::raw("⠀⠀⠀⠀"),
+            Span::styled("⣿⢹⡯⣯⢸", Style::default().fg(t.accent)),
+            Span::raw("⠀⠀⠀⠀"),
+            Span::styled("⣤⣤⡄⣤⡠", Style::default().fg(t.accent_alt)),
+        ],
+        vec![
+            Span::raw("⠀⠀⠀⠀"),
+            Span::styled("⣿⣸⡇⢋⢲", Style::default().fg(t.accent)),
+            Span::raw("⠀⠀⠀⠀⠀⠀"),
+            Span::styled("⣿⢺⡧⠋", Style::default().fg(t.accent_alt)),
+        ],
+        vec![
+            Span::raw("⠀⠀⠀⠀"),
+            Span::styled("⣿⢺⡃⢼⢽", Style::default().fg(t.accent)),
+            Span::raw("⠀⠀⠀⠀⠀⠀"),
+            Span::styled("⣿⢨⡄⣤⢠", Style::default().fg(t.accent_alt)),
+        ],
+        vec![
+            Span::raw("⠀⠀⠀⠀"),
+            Span::styled("⢟⢈⠁⣾⢼", Style::default().fg(t.accent)),
+            Span::raw("⠀⠀⠀⠀⠀⠀"),
+            Span::styled("⣿⢸⣿⣿⢹", Style::default().fg(t.accent_alt)),
+        ],
+        vec![
+            Span::raw("⠀⠀⠀⠀"),
+            Span::styled("⣿⢺⠂⣽⢻", Style::default().fg(t.accent)),
+            Span::raw("⠀⠀"),
+            Span::styled("⡀", Style::default().fg(t.muted)),
+            Span::raw("⠀⠀⠀"),
+            Span::styled("⣿⢸⡏⣿⣸", Style::default().fg(t.accent_alt)),
+        ],
+        vec![
+            Span::raw("⠀⠀⠀"),
+            Span::styled("⢠⣿⣼⣧⣿⣼⡄", Style::default().fg(t.accent)),
+            Span::styled("⣆⠶⣿⠖⣤", Style::default().fg(t.muted)),
+            Span::styled("⣿⣼⣧⣿⣿⡄", Style::default().fg(t.accent_alt)),
+        ],
+        vec![
+            Span::raw("⠀"),
+            Span::styled("⠤⠤", Style::default().fg(t.muted)),
+            Span::styled("⠭⠍⠭⠍⠭⠭", Style::default().fg(t.accent)),
+            Span::styled("⠽⠬⠷⠾⠦⠿⠯", Style::default().fg(t.muted)),
+            Span::styled("⠩⠭⠭⠭⠭", Style::default().fg(t.accent_alt)),
+            Span::styled("⠤⠤", Style::default().fg(t.muted)),
+        ],
     ];
     for (row, spans) in logo.into_iter().enumerate() {
         let mut spans = spans;

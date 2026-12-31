@@ -255,6 +255,12 @@ pub fn exec_skill_with_home(args: &Value, cwd: &Path, home: Option<&Path>) -> Re
             }
             out.push('\n');
             out.push_str(&body);
+            let size = fs::metadata(&entry.file).map_or(0, |meta| meta.len());
+            if size > MAX_SKILL_BODY_BYTES as u64 {
+                out.push_str(&format!(
+                    "\n\n[SKILL.md truncated: first {MAX_SKILL_BODY_BYTES} of {size} bytes; use read on the file for the rest]"
+                ));
+            }
             Ok(out)
         }
         other => bail!("Unsupported skill action '{other}'. Use 'load', 'list', or 'search'."),
@@ -269,32 +275,60 @@ fn read_prefix(path: &Path, max_bytes: usize) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// `name` and `description`, the only fields used here. The description may be
+/// a block (`|`, `>`), run over several lines or be quoted, as many published
+/// skills have it. Line breaks do not matter in a listing.
 fn parse_frontmatter_meta(text: &str) -> (Option<String>, Option<String>) {
     let stripped = text.trim_start_matches('\u{feff}');
     let mut lines = stripped.lines();
     if lines.next().map(str::trim) != Some("---") {
         return (None, None);
     }
+    let mut lines = lines
+        .take_while(|line| !matches!(line.trim_end(), "---" | "..."))
+        .peekable();
     let mut name: Option<String> = None;
     let mut desc: Option<String> = None;
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed == "---" || trimmed == "..." {
-            break;
+    while let Some(line) = lines.next() {
+        let Some((key @ ("name" | "description"), first)) = line.split_once(':') else {
+            continue;
+        };
+        let first = first.trim();
+        let mut value = if is_block_header(first) {
+            String::new()
+        } else {
+            first.to_owned()
+        };
+        while let Some(more) =
+            lines.next_if(|line| line.trim().is_empty() || line.starts_with([' ', '\t']))
+        {
+            value.push(' ');
+            value.push_str(more.trim());
         }
-        if let Some(rest) = line.strip_prefix("name:") {
-            let v = unquote_yaml(rest.trim());
-            if !v.is_empty() && v.chars().count() <= 128 {
-                name = Some(v);
-            }
-        } else if let Some(rest) = line.strip_prefix("description:") {
-            let v = unquote_yaml(rest.trim());
-            if !v.is_empty() && !matches!(v.as_str(), "|" | ">" | "|-" | ">-") {
-                desc = Some(truncate_desc(&v, 220));
-            }
+        let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+        let value = unquote_yaml(&value);
+        if value.is_empty() {
+            continue;
+        }
+        if key == "description" {
+            desc = Some(truncate_desc(&value, 220));
+        } else if value.chars().count() <= 128 {
+            name = Some(value);
         }
     }
     (name, desc)
+}
+
+/// `|` or `>` with optional indentation and chomping marks, or a comment.
+fn is_block_header(value: &str) -> bool {
+    value.strip_prefix(['|', '>']).is_some_and(|rest| {
+        rest.split('#')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .chars()
+            .all(|c| matches!(c, '+' | '-') || c.is_ascii_digit())
+    })
 }
 
 fn strip_frontmatter(text: &str) -> &str {
@@ -317,11 +351,11 @@ fn strip_frontmatter(text: &str) -> &str {
 }
 
 fn unquote_yaml(raw: &str) -> String {
-    if raw.len() >= 2
-        && ((raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\'')))
-    {
-        raw[1..raw.len() - 1].to_owned()
+    let inside = |quote| raw.strip_prefix(quote)?.strip_suffix(quote);
+    if let Some(text) = inside('"') {
+        text.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else if let Some(text) = inside('\'') {
+        text.replace("''", "'")
     } else {
         raw.to_owned()
     }
@@ -389,6 +423,47 @@ fn list_bundled_files(skill_dir: &Path) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn descriptions_may_span_lines_and_be_quoted() {
+        let parse = |body: &str| parse_frontmatter_meta(&format!("---\n{body}\n---\nBody\n"));
+        for (body, expected) in [
+            (
+                "description: >-\n  Make\n  slides.\n\n  Or not.\nlicense: MIT",
+                "Make slides. Or not.",
+            ),
+            ("description: |\r\n  Make\r\n  slides.\r", "Make slides."),
+            ("description: >2 # folded\n    Make slides.", "Make slides."),
+            (
+                "description:\n  Make slides:\n  all kinds.",
+                "Make slides: all kinds.",
+            ),
+            ("description: Make\n  slides.\nother: x", "Make slides."),
+            (r#"description: "Say \"hi\"""#, r#"Say "hi""#),
+            ("description: 'It''s\n  here'", "It's here"),
+            ("description: > 5 files", "> 5 files"),
+        ] {
+            assert_eq!(parse(body).1.as_deref(), Some(expected), "{body:?}");
+        }
+        assert_eq!(
+            parse("description: |\nname: demo"),
+            (Some("demo".into()), None)
+        );
+        assert_eq!(
+            parse("metadata:\n  name: inner\nname: outer").0.as_deref(),
+            Some("outer")
+        );
+    }
+
+    #[test]
+    fn a_cut_off_skill_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".agents/skills/big");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "x".repeat(MAX_SKILL_BODY_BYTES + 1)).unwrap();
+        let loaded = exec_skill_with_home(&json!({"name": "big"}), tmp.path(), None).unwrap();
+        assert!(loaded.contains("[SKILL.md truncated: first 131072 of 131073 bytes"));
+    }
 
     #[test]
     fn workspace_skill_overrides_user_skill_and_loads_with_bundled_files() {

@@ -66,6 +66,7 @@ pub struct ParentSubagentCtx {
     pub parent_session_id: String,
     pub parent_session_path: PathBuf,
     pub parent_env_context: String,
+    pub mcp_servers: std::sync::Arc<super::mcp_hub::ClientServers>,
     pub depth: u8,
     pub channels: ChannelHub,
     pub context_broker: ContextBroker,
@@ -1258,6 +1259,7 @@ async fn run_one_subagent(
     };
     child.prompt_cache_key = Some(format!("{}-{mode_tag}", parent.parent_session_id));
     child.constraints = parent.constraints.clone();
+    child.mcp_servers = std::sync::Arc::clone(&parent.mcp_servers);
     child.context_window = if model == parent.parent_model {
         parent.parent_context_window
     } else {
@@ -2610,6 +2612,7 @@ mod tests {
             depth: 0,
             channels: ChannelHub::new(),
             context_broker: ContextBroker::new(),
+            mcp_servers: Default::default(),
             parent_cancel: rx,
             events: None,
         };

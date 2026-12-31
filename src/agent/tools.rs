@@ -2,7 +2,7 @@ use crate::agent::context_broker::ContextBroker;
 use crate::agent::edit::{EditOp, EditPlan, FileViewTracker, lock_file, lock_read, plan_edits};
 use crate::agent::fs_tools::{exec_glob, exec_grep, exec_repo_map, extract_outline};
 use crate::agent::image::{detect_supported_image_mime, process_image};
-use crate::agent::mcp_hub::{exec_mcp_call, exec_mcp_search};
+use crate::agent::mcp_hub::{ClientServers, exec_mcp_call, exec_mcp_search};
 use crate::agent::runner::AgentEvent;
 use crate::agent::script_tools::exec_script_call;
 #[cfg(test)]
@@ -157,6 +157,7 @@ pub struct SharedToolEnv<'a> {
     pub events: Option<&'a mpsc::UnboundedSender<AgentEvent>>,
     pub subagent_ctx: Option<ParentSubagentCtx>,
     pub context_broker: Option<&'a ContextBroker>,
+    pub mcp_servers: &'a ClientServers,
 }
 
 /// Exclusive mutable context for session-mutating barrier tools.
@@ -170,6 +171,7 @@ pub struct ExclusiveToolContext<'a> {
     pub session: &'a mut SessionStore,
     pub cancel_rx: &'a mut watch::Receiver<bool>,
     pub events: Option<&'a mpsc::UnboundedSender<AgentEvent>>,
+    pub mcp_servers: &'a ClientServers,
 }
 
 /// Only pure read-only tools (no `FileViewTracker` / `ContextBroker` mutation)
@@ -270,10 +272,28 @@ pub async fn execute_concurrent_tool(
         };
     }
     if matches!(name, "read" | "web_fetch" | "web_search") || supports_early_readonly(name) {
-        return execute_readonly_tool(name, args, env.cwd, env.views, env.context_broker).await;
+        // Nothing here has side effects, so an abort may simply stop waiting.
+        return tokio::select! {
+            biased;
+            _ = super::shell::cancelled(&mut cancel_rx) => ToolOutput {
+                process: None,
+                content: "Error: Command aborted".into(),
+                images: Vec::new(),
+                is_error: true,
+            },
+            out = execute_readonly_tool(name, args, env.cwd, env.views, env.context_broker) => out,
+        };
     }
     if name == "mcp_call" {
-        return match exec_mcp_call(args, env.cwd, &env.session.path).await {
+        return match exec_mcp_call(
+            args,
+            env.cwd,
+            &env.session.path,
+            env.mcp_servers,
+            &mut cancel_rx,
+        )
+        .await
+        {
             Ok(out) => out,
             Err(e) => ToolOutput {
                 process: None,
@@ -310,8 +330,14 @@ pub async fn execute_concurrent_tool(
                 Err(e) => Err(anyhow::anyhow!("skill task panicked: {e}")),
             }
         }
-        "mcp_search" => exec_mcp_search(args, env.cwd).await,
-        "script_call" => exec_script_call(args, env.cwd, &env.session.path).await,
+        "mcp_search" => tokio::select! {
+            biased;
+            _ = super::shell::cancelled(&mut cancel_rx) => {
+                Err(anyhow::anyhow!("Command aborted"))
+            }
+            found = exec_mcp_search(args, env.cwd, env.mcp_servers) => found,
+        },
+        "script_call" => exec_script_call(args, env.cwd, &env.session.path, &mut cancel_rx).await,
         "edit" => {
             let original = args;
             let args = args.clone();
@@ -466,6 +492,7 @@ pub async fn execute_exclusive_tool(
                 events: ctx.events,
                 subagent_ctx: None,
                 context_broker: None,
+                mcp_servers: ctx.mcp_servers,
             };
             let out =
                 execute_concurrent_tool(ctx.call_id, name, args, &env, ctx.cancel_rx.clone()).await;
@@ -2072,6 +2099,7 @@ mod tests {
                 session: &mut session,
                 cancel_rx: &mut cancel_rx,
                 events: None,
+                mcp_servers: &ClientServers::default(),
             },
         )
         .await;
@@ -2096,6 +2124,7 @@ mod tests {
                 session: &mut session,
                 cancel_rx: &mut cancel_rx,
                 events: None,
+                mcp_servers: &ClientServers::default(),
             },
         )
         .await;
@@ -2135,6 +2164,7 @@ mod tests {
                 session: &mut session,
                 cancel_rx: &mut cancel_rx,
                 events: None,
+                mcp_servers: &ClientServers::default(),
             },
         )
         .await;
@@ -2859,6 +2889,7 @@ mod tests {
             events: None,
             subagent_ctx: None,
             context_broker: None,
+            mcp_servers: &ClientServers::default(),
         };
         let out = execute_concurrent_tool(
             "call_ghost",

@@ -6,7 +6,6 @@ use crate::provider::types::{
 };
 use crate::provider::{interrupted, is_transient_code, rejected};
 use anyhow::{Result, bail};
-use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -626,7 +625,7 @@ pub(super) async fn parse_responses_sse_stream(
     if let Some(t) = &mut timing {
         t.mark("headers_ms");
     }
-    let mut stream = resp.bytes_stream().eventsource();
+    let mut stream = crate::provider::sse::events(resp.bytes_stream().boxed());
     let mut state = CodexStreamState::new(model);
 
     while let Some(ev) = stream.next().await {

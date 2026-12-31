@@ -110,22 +110,85 @@ pub struct AccountSummary {
     pub expires: i64,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone)]
 struct ProviderAccounts {
-    #[serde(default)]
     active: String,
-    #[serde(default)]
     profiles: BTreeMap<String, OAuthEntry>,
+    /// Profiles that cannot be used, because of a hand edit or a newer version.
+    /// They may hold the only copy of a refresh token, so every write puts them
+    /// back as they were.
+    damaged: Map<String, Value>,
+    /// Fields of the section other than `active` and `profiles`.
+    extra: Map<String, Value>,
 }
 
+/// Takes the place of a profile name when a whole section is unusable.
+const DAMAGED_SECTION: &str = "(damaged section)";
+
 impl ProviderAccounts {
+    fn parse(section: Option<&Value>) -> Self {
+        let mut out = Self::default();
+        let mut fields = match section {
+            None => return out,
+            Some(Value::Object(fields)) => fields.clone(),
+            Some(other) => {
+                out.damaged.insert(DAMAGED_SECTION.into(), other.clone());
+                return out;
+            }
+        };
+        if let Some(Value::String(active)) = fields.remove("active") {
+            out.active = active;
+        }
+        match fields.remove("profiles") {
+            None => {}
+            Some(Value::Object(profiles)) => {
+                for (name, raw) in profiles {
+                    match serde_json::from_value(raw.clone()) {
+                        Ok(entry) => {
+                            out.profiles.insert(name, entry);
+                        }
+                        Err(_) => {
+                            out.damaged.insert(name, raw);
+                        }
+                    }
+                }
+            }
+            Some(other) => {
+                out.damaged.insert(DAMAGED_SECTION.into(), other);
+            }
+        }
+        out.extra = fields;
+        out
+    }
+
+    fn to_value(&self) -> Result<Value> {
+        let mut profiles = Map::new();
+        for (name, entry) in &self.profiles {
+            profiles.insert(name.clone(), serde_json::to_value(entry)?);
+        }
+        for (name, raw) in &self.damaged {
+            // A new login under the same name takes its place.
+            profiles.entry(name).or_insert_with(|| raw.clone());
+        }
+        let mut section = self.extra.clone();
+        section.insert("active".into(), self.active.clone().into());
+        section.insert("profiles".into(), profiles.into());
+        Ok(section.into())
+    }
+
     fn resolve_name(&self, name: &str, provider: &str) -> Result<String> {
         self.profiles
             .get_key_value(name)
             .map(|(key, _)| key)
             .or_else(|| self.profiles.keys().find(|k| k.eq_ignore_ascii_case(name)))
             .cloned()
-            .ok_or_else(|| anyhow!("Account '{name}' not found for {provider}"))
+            .ok_or_else(|| {
+                if self.damaged.contains_key(name) {
+                    anyhow!("Account '{name}' for {provider} is damaged in auth.json; repair or remove it, or log in again")
+                } else {
+                    anyhow!("Account '{name}' not found for {provider}")
+                }
+            })
     }
 }
 
@@ -181,11 +244,7 @@ fn canonical_provider_key(provider: &str) -> &str {
 
 fn load_provider_accounts(map: &Map<String, Value>, provider: &str) -> ProviderAccounts {
     let canonical = canonical_provider_key(provider);
-    let mut pa: ProviderAccounts = map
-        .get(ACCOUNTS_KEY)
-        .and_then(|v| v.get(canonical))
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let mut pa = ProviderAccounts::parse(map.get(ACCOUNTS_KEY).and_then(|v| v.get(canonical)));
 
     // Seed any existing top-level single-account credential so it is never lost.
     let top_keys: &[&str] = if canonical == "openai-codex" {
@@ -273,15 +332,18 @@ fn store_provider_accounts(
     let root = map
         .entry(ACCOUNTS_KEY.to_owned())
         .or_insert_with(|| Value::Object(Map::new()));
-    if !root.is_object() {
-        *root = Value::Object(Map::new());
-    }
+    let unusable = (!root.is_object())
+        .then(|| std::mem::replace(root, Value::Object(Map::new())))
+        .filter(|old| !old.is_null());
     if let Some(obj) = root.as_object_mut() {
-        if pa.profiles.is_empty() {
+        if pa.profiles.is_empty() && pa.damaged.is_empty() {
             obj.remove(canonical);
         } else {
-            obj.insert(canonical.to_owned(), serde_json::to_value(pa)?);
+            obj.insert(canonical.to_owned(), pa.to_value()?);
         }
+    }
+    if let Some(old) = unusable {
+        map.insert(format!("{ACCOUNTS_KEY}_damaged"), old);
     }
     Ok(())
 }
@@ -523,6 +585,14 @@ impl AuthStore {
         let mut map = self.read_raw()?;
         let canonical = canonical_provider_key(provider);
         let mut pa = load_provider_accounts(&map, canonical);
+        if !pa.profiles.contains_key(target) && pa.damaged.remove(target).is_some() {
+            store_provider_accounts(&mut map, canonical, &pa)?;
+            write_json_atomic_0600(&self.path, &Value::Object(map))?;
+            return Ok(pa
+                .profiles
+                .get(&pa.active)
+                .map(|e| to_summary(canonical, &pa.active, true, e)));
+        }
         let resolved = pa.resolve_name(target, canonical)?;
         pa.profiles.remove(&resolved);
         let next_active = if pa.active == resolved {
@@ -1140,5 +1210,71 @@ mod tests {
             store.get_oauth("openai-codex").unwrap().unwrap().access,
             "tok1"
         );
+    }
+
+    #[tokio::test]
+    async fn damaged_accounts_survive_every_write_until_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(dir.path().join("auth.json"));
+        let entry = |token: &str| serde_json::json!({"type":"oauth","access":token,"refresh":token,"expires":1});
+        let write = |value: Value| fs::write(store.path(), value.to_string()).unwrap();
+        // `expires` as a string is what a hand edit leaves behind.
+        let broken =
+            serde_json::json!({"type":"oauth","access":"b","refresh":"keep","expires":"soon"});
+        write(serde_json::json!({
+            "codebuddy": entry("a"),
+            "_accounts": {"codebuddy": {
+                "active": "one", "note": 7,
+                "profiles": {"one": entry("a"), "two": broken}
+            }}
+        }));
+        let fresh: OAuthEntry = serde_json::from_value(entry("c")).unwrap();
+        assert_eq!(store.list_accounts("codebuddy").unwrap().len(), 1);
+        store
+            .save_account("codebuddy", Some("three"), &fresh)
+            .await
+            .unwrap();
+        store.switch_account("codebuddy", "one").await.unwrap();
+        store
+            .rename_account("codebuddy", "one", "uno")
+            .await
+            .unwrap();
+        let section =
+            |store: &AuthStore| store.read_raw().unwrap()[ACCOUNTS_KEY]["codebuddy"].clone();
+        assert_eq!(section(&store)["profiles"]["two"], broken);
+        assert_eq!(section(&store)["note"], 7);
+        let refused = store.switch_account("codebuddy", "two").await.unwrap_err();
+        assert!(refused.to_string().contains("damaged"), "{refused}");
+
+        store.remove_account("codebuddy", "uno").await.unwrap();
+        store.remove_account("codebuddy", "three").await.unwrap();
+        assert_eq!(section(&store)["profiles"]["two"], broken);
+        // Logging in again under that name, or removing it, is the way out.
+        store
+            .save_account("codebuddy", Some("two"), &fresh)
+            .await
+            .unwrap();
+        assert_eq!(section(&store)["profiles"]["two"]["access"], "c");
+        store.remove_account("codebuddy", "two").await.unwrap();
+        assert!(section(&store).is_null());
+
+        for accounts in [
+            serde_json::json!({"codebuddy": ["old"]}),
+            serde_json::json!({"codebuddy": {"active": "x", "profiles": ["old"]}}),
+            serde_json::json!(["old"]),
+        ] {
+            write(serde_json::json!({"_accounts": accounts}));
+            store
+                .save_account("codebuddy", Some("new"), &fresh)
+                .await
+                .unwrap();
+            store
+                .save_account("codebuddy", Some("newer"), &fresh)
+                .await
+                .unwrap();
+            let text = fs::read_to_string(store.path()).unwrap();
+            assert!(text.contains("\"old\""), "{text}");
+            assert_eq!(store.list_accounts("codebuddy").unwrap().len(), 2);
+        }
     }
 }

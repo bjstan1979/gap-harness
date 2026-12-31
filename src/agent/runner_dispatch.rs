@@ -699,6 +699,7 @@ impl AgentRuntime {
             parent_session_id: self.session.session_id.clone(),
             parent_session_path: self.session.path.clone(),
             parent_env_context: self.env_context.clone(),
+            mcp_servers: std::sync::Arc::clone(&self.mcp_servers),
             depth: self.subagent_depth,
             channels: self.channels.clone(),
             context_broker: self.context_broker.clone(),
@@ -1122,6 +1123,7 @@ impl AgentRuntime {
                     subagent_ctx,
                     context_broker: (self.subagent_mode == SubagentMode::Root)
                         .then_some(&self.context_broker),
+                    mcp_servers: &self.mcp_servers,
                 };
                 let mut pending: FuturesUnordered<_> = wave
                     .iter()
@@ -1500,6 +1502,7 @@ impl AgentRuntime {
                     session: &mut self.session,
                     cancel_rx,
                     events: Some(event_tx),
+                    mcp_servers: &self.mcp_servers,
                 };
                 let started = Instant::now();
                 let result = execute_exclusive_tool(&item.tc.name, &args, &mut ctx).await;
@@ -1543,6 +1546,7 @@ impl AgentRuntime {
                 events: Some(event_tx),
                 subagent_ctx: None,
                 context_broker: None,
+                mcp_servers: &self.mcp_servers,
             };
             // Keep the original command for evidence and journal replay.
             let mut execution = check.clone();

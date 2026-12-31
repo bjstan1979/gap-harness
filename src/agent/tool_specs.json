@@ -66,7 +66,7 @@
   },
   {
     "name": "tool_search",
-    "description": "Search and load full schemas for deferred tools (such as web_fetch, web_search, skill, mcp_search, mcp_call, tool_register, script_call, subagent, update_plan, undo, schedule). Paired tools (web_search+web_fetch, mcp_search+mcp_call, tool_register+script_call) auto-load together in one call. Matched tools are mounted onto the next turn's schema and summarized immediately.",
+    "description": "Search and load full schemas for deferred tools (such as web_fetch, web_search, skill, mcp_search, mcp_call, tool_register, script_call, update_plan, undo, schedule). Paired tools (web_search+web_fetch, mcp_search+mcp_call, tool_register+script_call) auto-load together in one call. Matched tools are mounted onto the next turn's schema and summarized immediately.",
     "parameters": {
       "type": "object",
       "properties": {

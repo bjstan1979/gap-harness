@@ -158,12 +158,7 @@ impl AgentRuntime {
         if !invalidated.is_empty() {
             let mut names: Vec<String> = invalidated
                 .iter()
-                .map(|p| {
-                    p.strip_prefix(&self.cwd)
-                        .unwrap_or(p)
-                        .display()
-                        .to_string()
-                })
+                .map(|p| p.strip_prefix(&self.cwd).unwrap_or(p).display().to_string())
                 .collect();
             names.sort();
             let extra = names.len().saturating_sub(12);
@@ -823,9 +818,11 @@ fn kept_tail_file_paths(
                 }
             }
             "edit" => {
-                if let Some(args) =
-                    crate::agent::session::receipt_args(&entries[..entry_idx], tool_name, tool_call_id)
-                {
+                if let Some(args) = crate::agent::session::receipt_args(
+                    &entries[..entry_idx],
+                    tool_name,
+                    tool_call_id,
+                ) {
                     if let Some(raw) = args.get("path").and_then(|v| v.as_str()) {
                         paths.insert(crate::agent::tools::resolve_path(cwd, raw));
                     }

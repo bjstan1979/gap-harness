@@ -761,7 +761,8 @@ async fn post_compaction_read_progress_stays_in_stable_prefix_for_append_only_ca
     let mut turn = rt
         .begin_user_request("fix the compacted service".into(), &tx, false)
         .unwrap();
-    rt.record_run(ProviderKind::Codex, RunStatus::Running).unwrap();
+    rt.record_run(ProviderKind::Codex, RunStatus::Running)
+        .unwrap();
 
     // Simulate a pre-compaction read that gets compacted away.
     rt.session
@@ -804,9 +805,15 @@ async fn post_compaction_read_progress_stays_in_stable_prefix_for_append_only_ca
         .await
         .unwrap();
     assert_eq!(msgs1.len(), 3);
-    assert!(matches!(&msgs1[0], ChatMessage::User { content, .. } if content == "fix the compacted service"));
-    assert!(matches!(&msgs1[1], ChatMessage::User { content, .. } if content.starts_with("[Compacted Session Summary]\n")));
-    assert!(matches!(&msgs1[2], ChatMessage::Harness { content } if content.starts_with("[Read progress this turn;")));
+    assert!(
+        matches!(&msgs1[0], ChatMessage::User { content, .. } if content == "fix the compacted service")
+    );
+    assert!(
+        matches!(&msgs1[1], ChatMessage::User { content, .. } if content.starts_with("[Compacted Session Summary]\n"))
+    );
+    assert!(
+        matches!(&msgs1[2], ChatMessage::Harness { content } if content.starts_with("[Read progress this turn;"))
+    );
 
     // Next step appends an assistant turn + a new read tool result.
     rt.session
@@ -844,5 +851,8 @@ async fn post_compaction_read_progress_stays_in_stable_prefix_for_append_only_ca
     // Strict append-only invariant: msgs1 must be an exact prefix of msgs2!
     let json1 = serde_json::to_value(&msgs1).unwrap();
     let json2 = serde_json::to_value(&msgs2[..msgs1.len()]).unwrap();
-    assert_eq!(json1, json2, "post-compaction prefix must stay identical across steps");
+    assert_eq!(
+        json1, json2,
+        "post-compaction prefix must stay identical across steps"
+    );
 }

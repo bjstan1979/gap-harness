@@ -1,3 +1,4 @@
+use crate::agent::mcp_hub::ClientServers;
 use anyhow::{Result, bail};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -64,32 +65,37 @@ pub fn refresh_date(env_context: &mut String) {
 }
 
 fn extract_workspace_snapshot_line(env_context: &str) -> Option<&str> {
-    env_context.lines().find(|l| {
-        l.starts_with("Workspace files (") || l.starts_with("Workspace top-level (")
-    })
+    env_context
+        .lines()
+        .find(|l| l.starts_with("Workspace files (") || l.starts_with("Workspace top-level ("))
 }
 
 /// Re-probes `<environment>` and updates it only when a real change occurred
 /// (new/removed host CLI, WSL mount, or date rollover) so prompt caches stay warm.
 /// The Turn-0 workspace file snapshot is frozen for the session once populated so
 /// creating, renaming, or deleting files mid-session never mutates `system_prompt`.
-pub fn refresh_environment(env_context: &mut String, cwd: &Path) {
+pub fn refresh_environment(env_context: &mut String, cwd: &Path, servers: &ClientServers) {
     let fresh = if env_context.is_empty() {
-        probe_environment_context(cwd)
+        probe_environment_context_with_ws(cwd, None, servers)
     } else {
         let frozen_ws = extract_workspace_snapshot_line(env_context).map(str::to_owned);
-        probe_environment_context_with_ws(cwd, Some(frozen_ws.as_deref()))
+        probe_environment_context_with_ws(cwd, Some(frozen_ws.as_deref()), servers)
     };
     if fresh != *env_context {
         *env_context = fresh;
     }
 }
 
+#[cfg(test)]
 pub fn probe_environment_context(cwd: &Path) -> String {
-    probe_environment_context_with_ws(cwd, None)
+    probe_environment_context_with_ws(cwd, None, &ClientServers::default())
 }
 
-fn probe_environment_context_with_ws(cwd: &Path, frozen_ws: Option<Option<&str>>) -> String {
+fn probe_environment_context_with_ws(
+    cwd: &Path,
+    frozen_ws: Option<Option<&str>>,
+    servers: &ClientServers,
+) -> String {
     let home = crate::agent::host_home_dir();
     let mut lines = vec![date_line(), format!("Working directory: {}", cwd.display())];
     if let Some(platform) = detect_platform_hint() {
@@ -100,7 +106,7 @@ fn probe_environment_context_with_ws(cwd: &Path, frozen_ws: Option<Option<&str>>
     }
     #[cfg(target_os = "linux")]
     linux_resources(&mut lines);
-    let mcp_servers = crate::agent::mcp_hub::configured_server_names();
+    let mcp_servers = crate::agent::mcp_hub::configured_server_names(servers);
     if !mcp_servers.is_empty() {
         lines.push(format!(
             "MCP (native persistent hub): servers [{}]; load via `tool_search(query=\"mcp\")` then use `mcp_search` / `mcp_call`",
@@ -635,7 +641,10 @@ mod tests {
         fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
         fs::remove_file(dir.path().join("a.rs")).unwrap();
         let before = env.clone();
-        refresh_environment(&mut env, dir.path());
-        assert_eq!(env, before, "refresh_environment mutated frozen workspace snapshot");
+        refresh_environment(&mut env, dir.path(), &ClientServers::default());
+        assert_eq!(
+            env, before,
+            "refresh_environment mutated frozen workspace snapshot"
+        );
     }
 }

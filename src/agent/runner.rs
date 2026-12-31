@@ -265,6 +265,8 @@ pub struct AgentRuntime {
     pub goal: Option<GapState>,
     pub env_context: String,
     child_prompt: Option<String>,
+    /// Brought along by an ACP client, in addition to connections.json.
+    pub(crate) mcp_servers: Arc<super::mcp_hub::ClientServers>,
     pub user_prefs: Option<String>,
     pub(crate) plugins: super::plugins::Registry,
     plugin_outputs: super::plugins::Outputs,
@@ -487,6 +489,7 @@ impl AgentRuntime {
         prompt.push_str(&format!("\n\nWorking directory: {}", cwd.display()));
         let rt = Self {
             child_prompt: Some(prompt),
+            mcp_servers: Arc::default(),
             goal: None,
             env_context,
             user_prefs: None,
@@ -603,6 +606,7 @@ impl AgentRuntime {
             // Both fresh and resumed turns probe immediately before the first request.
             env_context: String::new(),
             child_prompt: None,
+            mcp_servers: Arc::default(),
             user_prefs: load_user_preferences(),
             plugins: Default::default(),
             plugin_outputs: Default::default(),
@@ -816,7 +820,7 @@ impl AgentRuntime {
         let mut budget = self.reload_turn_budget(self.resume_entry)?;
         let mut turn = if let Some(index) = self.resume_entry.take() {
             if self.subagent_mode == SubagentMode::Root {
-                refresh_environment(&mut self.env_context, &self.cwd);
+                refresh_environment(&mut self.env_context, &self.cwd, &self.mcp_servers);
             }
             let mut turn = Turn::new(user_input);
             turn.earlier = self.earlier_requests(index);
@@ -1970,7 +1974,7 @@ impl AgentRuntime {
             self.gate.begin_request();
         }
         if self.subagent_mode == SubagentMode::Root {
-            refresh_environment(&mut self.env_context, &self.cwd);
+            refresh_environment(&mut self.env_context, &self.cwd, &self.mcp_servers);
         }
         let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
         let mut records = self

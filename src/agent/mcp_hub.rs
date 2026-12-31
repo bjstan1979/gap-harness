@@ -14,6 +14,7 @@
 use crate::agent::tools::ToolOutput;
 use crate::provider::types::ImageAttachment;
 use anyhow::{Context, Result, bail, ensure};
+use futures::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -24,7 +25,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 const MAX_RPC_BYTES: usize = 32 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -65,9 +66,30 @@ pub struct ConnectionEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub timeout_secs: Option<u64>,
+    /// The session of an ACP client that brought this server along. Two editor
+    /// windows may use one name for different servers. Empty for our own files.
+    #[serde(skip)]
+    pub scope: String,
 }
 
 impl ConnectionEntry {
+    fn pool_key(&self) -> String {
+        if self.scope.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}/{}", self.scope, self.name)
+        }
+    }
+
+    /// References are a feature of our own files. A client sends plain values.
+    fn resolve(&self, value: &str) -> Result<String> {
+        if self.scope.is_empty() {
+            resolve_env_refs(value)
+        } else {
+            Ok(value.to_owned())
+        }
+    }
+
     fn call_timeout(&self) -> Duration {
         match self.timeout_secs {
             Some(secs) => Duration::from_secs(secs.clamp(1, MAX_CALL_TIMEOUT_SECS)),
@@ -120,22 +142,23 @@ pub(crate) fn resolve_env_refs(raw: &str) -> Result<String> {
     Ok(out)
 }
 
-pub fn parse_connections_json(raw: &str) -> Result<Vec<ConnectionEntry>> {
+/// Usable entries, plus one line for every entry that had to be left out.
+type ParsedConnections = (Vec<ConnectionEntry>, Vec<String>);
+
+/// A mistake in one entry must not take the other servers down with it.
+fn parse_connections(raw: &str) -> Result<ParsedConnections> {
     let v: Value = serde_json::from_str(raw).context("Invalid connections JSON")?;
     let mut out = Vec::new();
-    if let Some(arr) = v.as_array() {
-        for item in arr {
-            let entry: ConnectionEntry =
-                serde_json::from_value(item.clone()).context("Invalid connection entry")?;
-            out.push(entry);
-        }
-        return Ok(out);
-    }
-    if let Some(arr) = v.get("connections").and_then(Value::as_array) {
-        for item in arr {
-            let entry: ConnectionEntry =
-                serde_json::from_value(item.clone()).context("Invalid connection entry")?;
-            out.push(entry);
+    let mut problems = Vec::new();
+    if let Some(arr) = v
+        .as_array()
+        .or_else(|| v.get("connections").and_then(Value::as_array))
+    {
+        for (i, item) in arr.iter().enumerate() {
+            match serde_json::from_value::<ConnectionEntry>(item.clone()) {
+                Ok(entry) => out.push(entry),
+                Err(_) => problems.push(describe_bad_entry(i, item)),
+            }
         }
     }
     if let Some(servers) = v
@@ -144,18 +167,32 @@ pub fn parse_connections_json(raw: &str) -> Result<Vec<ConnectionEntry>> {
         .and_then(Value::as_object)
     {
         for (name, cfg) in servers {
-            if let Some(entry) = parse_mcp_server_object(name, cfg)? {
-                out.push(entry);
+            match parse_mcp_server_object(name, cfg) {
+                Some(entry) => out.push(entry),
+                None => problems.push(format!("entry '{name}' has neither 'command' nor 'url'")),
             }
         }
     }
-    Ok(out)
+    Ok((out, problems))
 }
 
-fn parse_mcp_server_object(name: &str, cfg: &Value) -> Result<Option<ConnectionEntry>> {
-    let Some(obj) = cfg.as_object() else {
-        return Ok(None);
-    };
+/// Serde would quote the offending value, which may be a credential.
+fn describe_bad_entry(index: usize, item: &Value) -> String {
+    let name = item["name"]
+        .as_str()
+        .map_or_else(|| format!("#{}", index + 1), |name| format!("'{name}'"));
+    match item["transport"]["type"].as_str() {
+        Some(kind) if !matches!(kind, "stdio" | "http") => {
+            format!("entry {name} has unsupported transport '{kind}' (use stdio or http)")
+        }
+        _ => format!(
+            "entry {name} is incomplete or has a field of the wrong type (stdio needs 'command', http needs 'url')"
+        ),
+    }
+}
+
+fn parse_mcp_server_object(name: &str, cfg: &Value) -> Option<ConnectionEntry> {
+    let obj = cfg.as_object()?;
     let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
     let timeout_secs = obj
         .get("timeout_secs")
@@ -178,7 +215,7 @@ fn parse_mcp_server_object(name: &str, cfg: &Value) -> Result<Option<ConnectionE
             })
             .unwrap_or_default();
         let env = parse_string_map(obj.get("env"));
-        return Ok(Some(ConnectionEntry {
+        return Some(ConnectionEntry {
             name: name.to_owned(),
             enabled,
             transport: TransportSpec::Stdio {
@@ -187,7 +224,8 @@ fn parse_mcp_server_object(name: &str, cfg: &Value) -> Result<Option<ConnectionE
                 env,
             },
             timeout_secs,
-        }));
+            scope: String::new(),
+        });
     }
     if let Some(url) = obj
         .get("url")
@@ -198,7 +236,7 @@ fn parse_mcp_server_object(name: &str, cfg: &Value) -> Result<Option<ConnectionE
         .filter(|s| !s.is_empty())
     {
         let headers = parse_string_map(obj.get("headers"));
-        return Ok(Some(ConnectionEntry {
+        return Some(ConnectionEntry {
             name: name.to_owned(),
             enabled,
             transport: TransportSpec::Http {
@@ -206,9 +244,10 @@ fn parse_mcp_server_object(name: &str, cfg: &Value) -> Result<Option<ConnectionE
                 headers,
             },
             timeout_secs,
-        }));
+            scope: String::new(),
+        });
     }
-    Ok(None)
+    None
 }
 
 fn parse_string_map(v: Option<&Value>) -> BTreeMap<String, String> {
@@ -224,37 +263,129 @@ fn parse_string_map(v: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 pub fn load_enabled_connections() -> Vec<ConnectionEntry> {
+    load_connections(&ClientServers::default()).0
+}
+
+/// MCP servers that an ACP client configured for one session.
+#[derive(Debug, Default)]
+pub struct ClientServers {
+    entries: Vec<ConnectionEntry>,
+    problems: Vec<String>,
+}
+
+impl ClientServers {
+    /// `mcpServers` of `session/new`, `session/load` and `session/resume`.
+    pub fn from_acp(session: &str, servers: &Value) -> Self {
+        let mut out = Self::default();
+        for (i, server) in servers.as_array().into_iter().flatten().enumerate() {
+            let name = server["name"].as_str().map(str::trim).unwrap_or_default();
+            // The protocol names no type for stdio.
+            let transport = match server["type"].as_str().unwrap_or("stdio") {
+                "stdio" => server["command"].as_str().map(|command| {
+                    let args = server["args"].as_array().into_iter().flatten();
+                    TransportSpec::Stdio {
+                        command: command.to_owned(),
+                        args: args.filter_map(Value::as_str).map(str::to_owned).collect(),
+                        env: named_values(&server["env"]),
+                    }
+                }),
+                "http" => server["url"].as_str().map(|url| TransportSpec::Http {
+                    url: url.to_owned(),
+                    headers: named_values(&server["headers"]),
+                }),
+                _ => None,
+            };
+            match transport {
+                Some(transport) if !name.is_empty() => out.entries.push(ConnectionEntry {
+                    name: name.to_owned(),
+                    enabled: true,
+                    transport,
+                    timeout_secs: None,
+                    scope: session.to_owned(),
+                }),
+                _ => out.problems.push(format!(
+                    "MCP server #{} ('{name}') from the editor needs a name and a stdio command or an http url",
+                    i + 1
+                )),
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| entry.name.as_str())
+    }
+
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+}
+
+/// `[{"name": ..., "value": ...}]`, the ACP form of a string map.
+fn named_values(list: &Value) -> BTreeMap<String, String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some((
+                item["name"].as_str()?.to_owned(),
+                item["value"].as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// Ends the servers of a closed ACP session.
+pub async fn close_scope(session: &str) {
+    pool()
+        .lock()
+        .await
+        .retain(|_, client| client.entry.scope != session);
+}
+
+/// Enabled connections, and what is wrong with the files they come from.
+/// Servers of the client come last: the editor is closer to the task.
+fn load_connections(client: &ClientServers) -> ParsedConnections {
     let mut by_name: BTreeMap<String, ConnectionEntry> = BTreeMap::new();
-    if let Some(path) = mcporter_fallback_path()
-        && path.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(entries) = parse_connections_json(&raw)
+    let mut problems = Vec::new();
+    // Entries in our own file replace those of the fallback.
+    for path in [mcporter_fallback_path(), connections_path()]
+        .into_iter()
+        .flatten()
+        .filter(|path| path.is_file())
     {
-        for e in entries {
-            if e.enabled {
-                by_name.insert(e.name.clone(), e);
+        let parsed = std::fs::read_to_string(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|raw| parse_connections(&raw));
+        match parsed {
+            Ok((entries, bad)) => {
+                problems.extend(
+                    bad.into_iter()
+                        .map(|text| format!("{}: {text}", path.display())),
+                );
+                for e in entries {
+                    if e.enabled {
+                        by_name.insert(e.name.clone(), e);
+                    } else {
+                        by_name.remove(&e.name);
+                    }
+                }
             }
+            Err(err) => problems.push(format!("{}: {err:#}", path.display())),
         }
     }
-    if let Some(path) = connections_path()
-        && path.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&path)
-        && let Ok(entries) = parse_connections_json(&raw)
-    {
-        for e in entries {
-            if e.enabled {
-                by_name.insert(e.name.clone(), e);
-            } else {
-                by_name.remove(&e.name);
-            }
-        }
+    for entry in &client.entries {
+        by_name.insert(entry.name.clone(), entry.clone());
     }
-    by_name.into_values().collect()
+    problems.extend(client.problems.iter().cloned());
+    (by_name.into_values().collect(), problems)
 }
 
 /// Fast (<1ms) deterministic list of enabled MCP server names for `<environment>`.
-pub fn configured_server_names() -> Vec<String> {
-    load_enabled_connections()
+pub fn configured_server_names(client: &ClientServers) -> Vec<String> {
+    load_connections(client)
+        .0
         .into_iter()
         .map(|e| e.name)
         .collect()
@@ -339,6 +470,16 @@ struct StdioConn {
     stdout: BufReader<ChildStdout>,
 }
 
+impl StdioConn {
+    /// The server closed its output, normally because it exited.
+    fn closed(&mut self) -> bool {
+        self.stdout
+            .fill_buf()
+            .now_or_never()
+            .is_some_and(|read| read.map_or(true, |bytes| bytes.is_empty()))
+    }
+}
+
 struct HttpConn {
     client: reqwest::Client,
     url: String,
@@ -353,6 +494,8 @@ enum ConnInner {
 
 struct McpClient {
     server: String,
+    /// What this connection was made from; an edited entry needs a new one.
+    entry: ConnectionEntry,
     call_timeout: Duration,
     inner: AsyncMutex<ConnInner>,
     next_id: AtomicU64,
@@ -365,6 +508,9 @@ fn pool() -> &'static ClientPool {
     static POOL: OnceLock<ClientPool> = OnceLock::new();
     POOL.get_or_init(|| AsyncMutex::new(HashMap::new()))
 }
+
+/// Text, images and the server's own `isError`.
+type CallResult = (String, Vec<ImageAttachment>, bool);
 
 impl McpClient {
     async fn connect(entry: &ConnectionEntry, cwd: &Path) -> Result<Arc<Self>> {
@@ -382,7 +528,8 @@ impl McpClient {
                     .stderr(Stdio::null())
                     .kill_on_drop(true);
                 for (k, v) in env {
-                    let resolved = resolve_env_refs(v)
+                    let resolved = entry
+                        .resolve(v)
                         .with_context(|| format!("MCP '{}' env '{}'", entry.name, k))?;
                     cmd.env(k, resolved);
                 }
@@ -401,12 +548,14 @@ impl McpClient {
             TransportSpec::Http { url, headers } => {
                 let mut resolved_headers = Vec::with_capacity(headers.len());
                 for (k, v) in headers {
-                    let resolved = resolve_env_refs(v)
+                    let resolved = entry
+                        .resolve(v)
                         .with_context(|| format!("MCP '{}' header '{}'", entry.name, k))?;
                     resolved_headers.push((k.clone(), resolved));
                 }
-                let url =
-                    resolve_env_refs(url).with_context(|| format!("MCP '{}' URL", entry.name))?;
+                let url = entry
+                    .resolve(url)
+                    .with_context(|| format!("MCP '{}' URL", entry.name))?;
                 let client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
@@ -422,6 +571,7 @@ impl McpClient {
 
         let client = Arc::new(Self {
             server: entry.name.clone(),
+            entry: entry.clone(),
             call_timeout: entry.call_timeout(),
             inner: AsyncMutex::new(inner),
             next_id: AtomicU64::new(1),
@@ -497,7 +647,10 @@ impl McpClient {
             ConnInner::Stdio(io) => {
                 let mut line = serde_json::to_string(&payload)?;
                 line.push('\n');
-                ensure!(!io.poisoned, "MCP stdio connection lost synchronization");
+                // Nothing has been written yet, so the caller may start over.
+                if io.poisoned || io.closed() {
+                    return Err(StaleConnection.into());
+                }
                 // Keep the flag set on failure or cancellation while holding the lock.
                 io.poisoned = true;
                 let resp = tokio::time::timeout(timeout, async {
@@ -574,6 +727,10 @@ impl McpClient {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                // The server dropped our session without looking at the request.
+                if status == reqwest::StatusCode::NOT_FOUND && http.session_id.is_some() {
+                    return Err(StaleConnection.into());
+                }
                 if !status.is_success() {
                     bail!("MCP '{}' HTTP {status}", self.server);
                 }
@@ -667,11 +824,7 @@ impl McpClient {
         Ok(tools)
     }
 
-    async fn call_tool(
-        &self,
-        tool: &str,
-        arguments: Value,
-    ) -> Result<(String, Vec<ImageAttachment>, bool)> {
+    async fn call_tool(&self, tool: &str, arguments: &Value) -> Result<CallResult> {
         let result = self
             .rpc(
                 "tools/call",
@@ -698,6 +851,16 @@ impl std::fmt::Display for RpcFailure {
     }
 }
 impl std::error::Error for RpcFailure {}
+
+/// The connection could not carry a request, and the server never saw it.
+#[derive(Debug)]
+struct StaleConnection;
+impl std::fmt::Display for StaleConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MCP connection was interrupted or closed")
+    }
+}
+impl std::error::Error for StaleConnection {}
 
 fn extract_rpc_result(server: &str, method: &str, msg: Value) -> Result<Value> {
     if let Some(err) = msg.get("error") {
@@ -825,26 +988,77 @@ fn extract_mcp_content(result: &Value) -> (String, Vec<ImageAttachment>) {
 async fn evict_client(client: &Arc<McpClient>) {
     let mut clients = pool().lock().await;
     if clients
-        .get(&client.server)
+        .get(&client.entry.pool_key())
         .is_some_and(|old| Arc::ptr_eq(old, client))
     {
-        clients.remove(&client.server);
+        clients.remove(&client.entry.pool_key());
+    }
+}
+
+/// After a cancelled call the server may still be working on it. Dropping the
+/// connection ends a stdio server; the next call starts a fresh one.
+async fn evict_interrupted(entry: &ConnectionEntry) {
+    let key = entry.pool_key();
+    let mut clients = pool().lock().await;
+    let interrupted = clients.get(&key).is_some_and(|client| {
+        client
+            .inner
+            .try_lock()
+            .is_ok_and(|inner| matches!(&*inner, ConnInner::Stdio(io) if io.poisoned))
+    });
+    if interrupted {
+        clients.remove(&key);
     }
 }
 
 async fn get_or_connect(entry: &ConnectionEntry, cwd: &Path) -> Result<Arc<McpClient>> {
     {
         let guard = pool().lock().await;
-        if let Some(existing) = guard.get(&entry.name) {
+        if let Some(existing) = guard.get(&entry.pool_key()).filter(|c| c.entry == *entry) {
             return Ok(Arc::clone(existing));
         }
     }
     let client = McpClient::connect(entry, cwd).await?;
     let mut guard = pool().lock().await;
-    let slot = guard
-        .entry(entry.name.clone())
-        .or_insert_with(|| Arc::clone(&client));
-    Ok(Arc::clone(slot))
+    if let Some(existing) = guard.get(&entry.pool_key()).filter(|c| c.entry == *entry) {
+        return Ok(Arc::clone(existing));
+    }
+    guard.insert(entry.pool_key(), Arc::clone(&client));
+    Ok(client)
+}
+
+/// Repeats a call only when `StaleConnection` proves that it was never sent.
+async fn call_on_live_connection(
+    entry: &ConnectionEntry,
+    cwd: &Path,
+    tool: &str,
+    arguments: &Value,
+) -> Result<(Arc<McpClient>, Result<CallResult>)> {
+    let client = get_or_connect(entry, cwd).await?;
+    let result = client.call_tool(tool, arguments).await;
+    if !matches!(&result, Err(err) if err.is::<StaleConnection>()) {
+        return Ok((client, result));
+    }
+    evict_client(&client).await;
+    let client = get_or_connect(entry, cwd).await?;
+    let result = client.call_tool(tool, arguments).await;
+    Ok((client, result))
+}
+
+async fn list_on_live_connection(entry: &ConnectionEntry, cwd: &Path) -> Result<Vec<McpToolMeta>> {
+    let mut client = get_or_connect(entry, cwd).await?;
+    let mut result = client.list_tools().await;
+    if matches!(&result, Err(err) if err.is::<StaleConnection>()) {
+        evict_client(&client).await;
+        client = get_or_connect(entry, cwd).await?;
+        result = client.list_tools().await;
+    }
+    if let Err(err) = &result
+        && !err.is::<RpcFailure>()
+    {
+        evict_client(&client).await;
+    }
+    result
 }
 
 // Suggest only known alternatives. Never rewrite or retry a possibly mutating call.
@@ -870,6 +1084,14 @@ async fn call_hint(client: &McpClient, server: &str, tool: &str, text: &mut Stri
     }
 }
 
+fn problem_suffix(problems: &[String]) -> String {
+    if problems.is_empty() {
+        String::new()
+    } else {
+        format!(". Configuration problems: {}", problems.join("; "))
+    }
+}
+
 fn check_fields(args: &Value, allowed: &[&str], location: &str) -> Result<()> {
     super::tool_face::check_call_fields(args, allowed, location)?;
     if let Some(value) = args.get("server") {
@@ -883,9 +1105,14 @@ fn check_fields(args: &Value, allowed: &[&str], location: &str) -> Result<()> {
 
 /// Search configured MCP servers' tool catalogs; auto-inlines full `inputSchema`
 /// when `include_schema=true` or when <= 6 tools match.
-pub async fn exec_mcp_search(args: &Value, cwd: &Path) -> Result<String> {
-    let connections = load_enabled_connections();
+pub async fn exec_mcp_search(args: &Value, cwd: &Path, client: &ClientServers) -> Result<String> {
+    let (connections, problems) = load_connections(client);
     if connections.is_empty() {
+        ensure!(
+            problems.is_empty(),
+            "No usable MCP servers. {}",
+            problems.join("; ")
+        );
         let path_hint = connections_path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "~/.gap-harness/connections.json".into());
@@ -915,44 +1142,40 @@ pub async fn exec_mcp_search(args: &Value, cwd: &Path) -> Result<String> {
     if targets.is_empty() {
         let names: Vec<&str> = connections.iter().map(|c| c.name.as_str()).collect();
         bail!(
-            "Unknown MCP server '{}'. Configured: {}",
+            "Unknown MCP server '{}'. Configured: {}{}",
             server_filter.unwrap_or(""),
-            names.join(", ")
+            names.join(", "),
+            problem_suffix(&problems)
         );
     }
 
     let mut matched: Vec<McpToolMeta> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
+    // Someone asking for one server need not hear about the others.
+    let mut errors: Vec<String> = if server_filter.is_none() {
+        problems
+    } else {
+        Vec::new()
+    };
     let mut successful_lists = 0;
-    for entry in targets {
-        match get_or_connect(entry, cwd).await {
-            Ok(client) => match client.list_tools().await {
-                Ok(tools) => {
-                    successful_lists += 1;
-                    for tool in tools {
-                        if terms.is_empty() {
-                            matched.push(tool);
-                        } else {
-                            let hay = format!(
-                                "{} {} {}",
-                                tool.server.to_ascii_lowercase(),
-                                tool.name.to_ascii_lowercase(),
-                                tool.description.to_ascii_lowercase()
-                            );
-                            if terms.iter().all(|t| hay.contains(t)) {
-                                matched.push(tool);
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    if !err.is::<RpcFailure>() {
-                        evict_client(&client).await;
-                    }
-                    errors.push(format!("{}: {err:#}", entry.name));
-                }
-            },
-            Err(err) => errors.push(format!("{}: {err:#}", entry.name)),
+    // Together, so that a server that does not answer delays the others by nothing.
+    let listings = futures::future::join_all(targets.iter().map(|entry| async move {
+        (
+            entry.name.as_str(),
+            list_on_live_connection(entry, cwd).await,
+        )
+    }))
+    .await;
+    for (name, listing) in listings {
+        match listing {
+            Ok(tools) => {
+                successful_lists += 1;
+                matched.extend(tools.into_iter().filter(|tool| {
+                    let hay = format!("{} {} {}", tool.server, tool.name, tool.description)
+                        .to_ascii_lowercase();
+                    terms.iter().all(|t| hay.contains(t))
+                }));
+            }
+            Err(err) => errors.push(format!("{name}: {err:#}")),
         }
     }
 
@@ -1010,18 +1233,25 @@ pub async fn exec_mcp_search(args: &Value, cwd: &Path) -> Result<String> {
 }
 
 /// Invoke 1 or up to 8 MCP tool calls (sequentially in `calls[]` or single `{server, tool, arguments}`).
-pub async fn exec_mcp_call(args: &Value, cwd: &Path, session: &Path) -> Result<ToolOutput> {
-    exec_mcp_call_with_connections(args, cwd, session, &load_enabled_connections()).await
+pub async fn exec_mcp_call(
+    args: &Value,
+    cwd: &Path,
+    session: &Path,
+    client: &ClientServers,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<ToolOutput> {
+    exec_mcp_call_with_connections(args, cwd, session, &load_connections(client), cancel).await
 }
 
 async fn exec_mcp_call_with_connections(
     args: &Value,
     cwd: &Path,
     session: &Path,
-    connections: &[ConnectionEntry],
+    (connections, problems): &ParsedConnections,
+    cancel: &mut watch::Receiver<bool>,
 ) -> Result<ToolOutput> {
     ensure!(
-        !connections.is_empty(),
+        !connections.is_empty() || !problems.is_empty(),
         "No MCP servers configured in connections.json"
     );
     let by_name: HashMap<&str, &ConnectionEntry> =
@@ -1106,14 +1336,16 @@ async fn exec_mcp_call_with_connections(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
+    let mut aborted = false;
     for (idx, (server, tool, call_args)) in batch.into_iter().enumerate() {
         let Some(entry) = by_name.get(server.as_str()).copied() else {
             if !is_batch {
-                bail!("Unknown MCP server '{server}'");
+                bail!("Unknown MCP server '{server}'{}", problem_suffix(problems));
             }
             failed += 1;
             outputs.push(format!(
-                "### {server}.{tool}\nError: Unknown MCP server '{server}'"
+                "### {server}.{tool}\nError: Unknown MCP server '{server}'{}",
+                problem_suffix(problems)
             ));
             if stop_on_error {
                 skipped = total_calls.saturating_sub(idx + 1);
@@ -1126,8 +1358,28 @@ async fn exec_mcp_call_with_connections(
             }
             continue;
         };
-        let client = match get_or_connect(entry, cwd).await {
-            Ok(c) => c,
+        let attempt = tokio::select! {
+            biased;
+            _ = crate::agent::shell::cancelled(cancel) => None,
+            attempt = call_on_live_connection(entry, cwd, &tool, &call_args) => Some(attempt),
+        };
+        let Some(attempt) = attempt else {
+            evict_interrupted(entry).await;
+            const ABORTED: &str = "MCP call aborted; side effects may be partial";
+            if !is_batch {
+                bail!(ABORTED);
+            }
+            // Keep what the earlier calls of the batch already returned.
+            aborted = true;
+            failed += 1;
+            skipped = total_calls.saturating_sub(idx + 1);
+            outputs.push(format!(
+                "### {server}.{tool}\nError: {ABORTED}. {skipped} remaining call(s) not sent"
+            ));
+            break;
+        };
+        let (client, res) = match attempt {
+            Ok(pair) => pair,
             Err(err) => {
                 if !is_batch {
                     return Err(err);
@@ -1146,7 +1398,6 @@ async fn exec_mcp_call_with_connections(
                 continue;
             }
         };
-        let res = client.call_tool(&tool, call_args).await;
         match res {
             Ok((mut text, mut call_images, is_error)) => {
                 let mut dropped_images = 0usize;
@@ -1247,7 +1498,11 @@ async fn exec_mcp_call_with_connections(
         }
     }
     let mut combined = if failed > 0 {
-        let header = if skipped > 0 {
+        let header = if aborted {
+            format!(
+                "Batch MCP summary: {succeeded} succeeded, {failed} aborted or failed, {skipped} not sent"
+            )
+        } else if skipped > 0 {
             format!(
                 "Batch MCP summary: {succeeded} succeeded, {failed} failed, {skipped} skipped (stop_on_error=true)"
             )
@@ -1270,13 +1525,70 @@ async fn exec_mcp_call_with_connections(
         process: None,
         content: combined,
         images,
-        is_error: failed > 0 && (succeeded == 0 || stop_on_error),
+        is_error: failed > 0 && (succeeded == 0 || stop_on_error || aborted),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_valid(raw: &str) -> Result<Vec<ConnectionEntry>> {
+        let (entries, problems) = parse_connections(raw)?;
+        ensure!(problems.is_empty(), "{problems:?}");
+        Ok(entries)
+    }
+
+    #[test]
+    fn servers_of_an_acp_client_are_scoped_and_taken_literally() {
+        let servers = ClientServers::from_acp(
+            "s1",
+            &json!([
+                {"name": "fs", "command": "/bin/fs", "args": ["--root", "/w"],
+                 "env": [{"name": "TOKEN", "value": "${ENV:NOT_SET_ANYWHERE}"}]},
+                {"type": "http", "name": "api", "url": "http://x/mcp",
+                 "headers": [{"name": "Authorization", "value": "Bearer secret"}]},
+                {"type": "sse", "name": "old", "url": "http://x/sse"},
+                {"command": "/bin/unnamed", "args": [], "env": []}
+            ]),
+        );
+        assert_eq!(servers.names().collect::<Vec<_>>(), ["fs", "api"]);
+        assert_eq!(servers.problems().len(), 2);
+        assert_eq!(servers.entries[0].pool_key(), "s1/fs");
+        let TransportSpec::Stdio { env, args, .. } = &servers.entries[0].transport else {
+            panic!("expected stdio");
+        };
+        assert_eq!(args.len(), 2);
+        assert_eq!(
+            servers.entries[0].resolve(&env["TOKEN"]).unwrap(),
+            "${ENV:NOT_SET_ANYWHERE}"
+        );
+        assert_eq!(
+            ClientServers::from_acp("s", &Value::Null).names().count(),
+            0
+        );
+    }
+
+    #[test]
+    fn bad_entries_are_reported_without_their_values() {
+        let (entries, problems) = parse_connections(
+            r#"[{"name":"ok","transport":{"type":"http","url":"http://x"}},
+                {"name":"old","transport":{"type":"sse","url":"http://x"}},
+                {"name":"typo","transport":{"type":"http","url":"http://x","headers":"Bearer hunter2"}},
+                {"transport":{"type":"stdio","command":"x"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems[0].contains("'old'") && problems[0].contains("sse"));
+        assert!(problems[1].contains("'typo'") && !problems[1].contains("hunter2"));
+        assert!(problems[2].contains("#4"));
+
+        let (entries, problems) =
+            parse_connections(r#"{"mcpServers":{"a":{"command":"x"},"b":{"cmd":"x"}}}"#).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(problems[0].contains("'b'"), "{problems:?}");
+    }
 
     #[test]
     fn suggests_only_catalogued_short_names_without_shadowing_dotted_tools() {
@@ -1311,7 +1623,7 @@ mod tests {
                 "transport": { "type": "http", "url": "https://example.com/mcp" }
             }
         ]"#;
-        let parsed = parse_connections_json(phimint_shape).unwrap();
+        let parsed = parse_valid(phimint_shape).unwrap();
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].name, "qmd");
         assert!(parsed[0].enabled);
@@ -1323,7 +1635,7 @@ mod tests {
                 "api": { "url": "https://api.example.com/mcp", "headers": { "Authorization": "Bearer ${ENV:API_KEY}" } }
             }
         }"#;
-        let parsed2 = parse_connections_json(standard_shape).unwrap();
+        let parsed2 = parse_valid(standard_shape).unwrap();
         assert_eq!(parsed2.len(), 2);
         assert!(parsed2.iter().any(|c| c.name == "docs"));
         assert!(parsed2.iter().any(|c| c.name == "api"));
@@ -1362,10 +1674,8 @@ mod tests {
             }
         ]"#;
         let missing = http_cfg.replace("tvly-test-123", "${ENV:GAP_NONEXISTENT_TEST_VAR_XYZ}");
-        assert!(
-            extract_tavily_key_from_entries(&parse_connections_json(&missing).unwrap()).is_none()
-        );
-        let entries = parse_connections_json(http_cfg).unwrap();
+        assert!(extract_tavily_key_from_entries(&parse_valid(&missing).unwrap()).is_none());
+        let entries = parse_valid(http_cfg).unwrap();
         assert_eq!(
             extract_tavily_key_from_entries(&entries).as_deref(),
             Some("tvly-test-123")
@@ -1383,7 +1693,7 @@ mod tests {
                 }
             }
         ]"#;
-        let entries2 = parse_connections_json(stdio_cfg).unwrap();
+        let entries2 = parse_valid(stdio_cfg).unwrap();
         assert_eq!(
             extract_tavily_key_from_entries(&entries2).as_deref(),
             Some("tvly-stdio-456")
@@ -1432,7 +1742,7 @@ mod tests {
                 "transport": { "type": "http", "url": "http://127.0.0.1:9999/mcp" }
             }
         ]"#;
-        let entries = parse_connections_json(raw).unwrap();
+        let entries = parse_valid(raw).unwrap();
         assert_eq!(entries[0].call_timeout(), Duration::from_secs(420));
         assert_eq!(entries[1].call_timeout(), Duration::from_secs(1));
         assert_eq!(
@@ -1446,7 +1756,7 @@ mod tests {
                 "defaulted": { "command": "node", "args": [] }
             }
         }"#;
-        let map_entries = parse_connections_json(map_raw).unwrap();
+        let map_entries = parse_valid(map_raw).unwrap();
         let qmd = map_entries.iter().find(|e| e.name == "qmd").unwrap();
         let def = map_entries.iter().find(|e| e.name == "defaulted").unwrap();
         assert_eq!(qmd.call_timeout(), Duration::from_secs(420));
@@ -1551,6 +1861,7 @@ mod tests {
                 headers: BTreeMap::new(),
             },
             timeout_secs: Some(1),
+            scope: String::new(),
         }];
         let dir = tempfile::tempdir().unwrap();
         let session = dir.path().join("session.jsonl");
@@ -1560,7 +1871,8 @@ mod tests {
             &json!({ "server": server_name, "tool": "fail_arg", "arguments": {} }),
             dir.path(),
             &session,
-            &connections,
+            &(connections.clone(), Vec::new()),
+            &mut watch::channel(false).1,
         )
         .await
         .unwrap();
@@ -1578,7 +1890,8 @@ mod tests {
             &json!({ "server": server_name, "tool": "ok_call", "arguments": {} }),
             dir.path(),
             &session,
-            &connections,
+            &(connections.clone(), Vec::new()),
+            &mut watch::channel(false).1,
         )
         .await
         .unwrap();
@@ -1591,7 +1904,8 @@ mod tests {
             &json!({ "server": server_name, "tool": "slow_call", "arguments": {} }),
             dir.path(),
             &session,
-            &connections,
+            &(connections.clone(), Vec::new()),
+            &mut watch::channel(false).1,
         )
         .await;
         assert!(timed_out.is_err());

@@ -4,6 +4,10 @@ on:
   push:
     tags: ["v*"]
 
+# Only the publish job may write.
+permissions:
+  contents: read
+
 jobs:
   check:
     uses: ./.github/workflows/ci.yml

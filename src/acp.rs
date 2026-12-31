@@ -1,4 +1,5 @@
 use crate::agent::image::{detect_supported_image_mime, process_image};
+use crate::agent::mcp_hub::ClientServers;
 use crate::agent::runner::{AgentEvent, AgentRuntime, UserMessage, classify_user_message};
 use crate::agent::session::{RunStatus, SessionStore};
 use crate::agent::shell::cancelled;
@@ -272,16 +273,16 @@ pub async fn run_acp_server(
     };
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
+    let (gone_tx, mut gone_rx) = watch::channel(false);
     let writer_task = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some(line) = out_rx.recv().await {
-            if stdout.write_all(line.as_bytes()).await.is_err() {
+        while let Some(mut line) = out_rx.recv().await {
+            line.push('\n');
+            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                // Nobody reads the answers any more.
+                gone_tx.send_replace(true);
                 break;
             }
-            if stdout.write_all(b"\n").await.is_err() {
-                break;
-            }
-            let _ = stdout.flush().await;
         }
     });
 
@@ -289,14 +290,21 @@ pub async fn run_acp_server(
     let saved_model = ModelDefault::load().ok().flatten();
     let mut active_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let stdin = tokio::io::stdin();
-    let mut lines = BufReader::new(stdin).lines();
+    // Bytes, not strings: a line that is not UTF-8 deserves an error reply and
+    // must not end the server with every session in it.
+    let mut lines = BufReader::new(stdin).split(b'\n');
 
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
+    loop {
+        let line = tokio::select! {
+            line = lines.next_segment() => line?,
+            _ = cancelled(&mut gone_rx) => None,
+        };
+        let Some(line) = line else { break };
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(trimmed) {
+        let msg: Value = match serde_json::from_slice(trimmed) {
             Ok(v) => v,
             Err(e) => {
                 send_error(&out_tx, Value::Null, -32700, format!("Parse error: {e}"));
@@ -353,8 +361,9 @@ pub async fn run_acp_server(
                     }
                 };
                 match AgentRuntime::new(cwd, model.clone(), initial_goal.clone()) {
-                    Ok(rt) => {
+                    Ok(mut rt) => {
                         let sid = rt.session.session_id.clone();
+                        rt.mcp_servers = client_servers(&sid, &params);
                         let settings = Settings::new(session_provider, model, saved_model.as_ref());
                         let settings = with_effort(settings);
                         let options = settings.options();
@@ -392,7 +401,8 @@ pub async fn run_acp_server(
                 match load_runtime(&sessions, cwd, sid, &default_model, initial_goal.clone()).await
                 {
                     Ok(runtime) => {
-                        let rt = runtime.lock().await;
+                        let mut rt = runtime.lock().await;
+                        rt.mcp_servers = client_servers(&rt.session.session_id, &params);
                         let settings = resumed_settings(
                             &rt,
                             &provider,
@@ -724,6 +734,7 @@ pub async fn run_acp_server(
                             let _ = ctx.send(true);
                         }
                     }
+                    crate::agent::mcp_hub::close_scope(sid).await;
                 }
                 if let Some(req_id) = id {
                     send_result(&out_tx, req_id, json!({}));
@@ -742,12 +753,49 @@ pub async fn run_acp_server(
         }
     }
 
-    for handle in active_tasks {
-        let _ = handle.await;
+    // Scripts may pipe requests in, close the input and read on, so running
+    // turns finish. Without a reader there is no one left to stop them.
+    {
+        let mut running = std::pin::pin!(futures::future::join_all(active_tasks));
+        let abandoned = tokio::select! {
+            _ = &mut running => false,
+            _ = cancelled(&mut gone_rx) => true,
+            _ = stdout_closed() => true,
+        };
+        if abandoned {
+            for session in sessions.lock().await.values() {
+                if let Some(cancel) = &session.cancel_tx {
+                    let _ = cancel.send(true);
+                }
+            }
+            running.await;
+        }
     }
     drop(out_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+/// Resolves once the reading end of our stdout is closed. A silent command
+/// would otherwise hide that until something is written.
+async fn stdout_closed() {
+    #[cfg(unix)]
+    loop {
+        let mut fd = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd and no waiting.
+        let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+        if ready > 0 && fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    // Elsewhere the next failing write reports it.
+    #[cfg(not(unix))]
+    std::future::pending::<()>().await;
 }
 
 /// Resolve an optional `session/new` model parameter, accepting either a
@@ -801,6 +849,15 @@ fn resumed_settings(
     Settings::new(Arc::clone(provider), default_model.to_owned(), saved)
 }
 
+/// The servers the editor wants in this session. They connect on first use.
+fn client_servers(sid: &str, params: &Value) -> Arc<ClientServers> {
+    let servers = ClientServers::from_acp(sid, &params["mcpServers"]);
+    for problem in servers.problems() {
+        crate::headless::note(problem);
+    }
+    Arc::new(servers)
+}
+
 fn build_initialize_result(params: &Value) -> Value {
     let client_ver = params
         .get("protocolVersion")
@@ -815,6 +872,10 @@ fn build_initialize_result(params: &Value) -> Value {
                 "image": true,
                 "audio": false,
                 "embeddedContext": true
+            },
+            "mcpCapabilities": {
+                "http": true,
+                "sse": false
             },
             "sessionCapabilities": {
                 "close": {},
@@ -1016,8 +1077,10 @@ fn extract_prompt_text(params: &Value) -> String {
 fn acp_tool_kind(name: &str) -> &'static str {
     match name {
         "read" | "history_ref" => "read",
-        "write" | "edit" => "edit",
-        "bash" => "execute",
+        "glob" | "grep" | "repo_map" | "web_search" => "search",
+        "web_fetch" => "fetch",
+        "edit" | "undo" => "edit",
+        "bash" | "bg_task" | "script_call" => "execute",
         "update_plan" => "think",
         _ => "other",
     }

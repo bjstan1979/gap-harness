@@ -5,6 +5,7 @@ pub mod codebuddy;
 pub mod codex;
 pub mod custom;
 mod network;
+mod sse;
 pub(crate) mod timing;
 pub mod types;
 

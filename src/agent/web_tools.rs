@@ -600,19 +600,62 @@ pub(crate) fn decode_web_bytes(raw_bytes: &[u8], content_type: &str) -> (String,
     }
 }
 
-fn find_tag_close(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut quote: Option<u8> = None;
-    for (idx, &b) in bytes.iter().enumerate().skip(1) {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(idx),
-            None => {}
+/// Whether `<` at `i` can begin markup. Otherwise it is text, as in `a < b`.
+fn starts_markup(bytes: &[u8], i: usize) -> bool {
+    bytes
+        .get(i + 1)
+        .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
+}
+
+/// Finds the end of tags in linear time over a whole page.
+///
+/// A search that fails has read up to the end of the page. Two searches that
+/// are outside quotes at the same byte continue alike, so remembering where the
+/// failed ones were lets the next ones stop there. Without that, 512 KiB of
+/// `<a` keep a thread busy for about a minute.
+#[derive(Default)]
+struct TagScanner {
+    hopeless: Vec<bool>,
+}
+
+impl TagScanner {
+    fn close(&mut self, bytes: &[u8], start: usize) -> Option<usize> {
+        let found = self.scan(bytes, start, false);
+        if found.is_none() {
+            self.hopeless.resize(bytes.len(), false);
+            self.scan(bytes, start, true);
         }
+        found
     }
-    None
+
+    fn scan(&mut self, bytes: &[u8], start: usize, mark: bool) -> Option<usize> {
+        let mut quote = None;
+        // A quote only delimits a value: `<a title=x don't>` ends at its `>`.
+        let mut after_equals = false;
+        for (idx, &b) in bytes.iter().enumerate().skip(start + 1) {
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if self.hopeless.get(idx) == Some(&true) {
+                return None;
+            }
+            if mark {
+                self.hopeless[idx] = true;
+            }
+            match b {
+                b'>' => return Some(idx),
+                b'"' | b'\'' if after_equals => {
+                    quote = Some(b);
+                    after_equals = false;
+                }
+                _ => after_equals = b == b'=' || (after_equals && b.is_ascii_whitespace()),
+            }
+        }
+        None
+    }
 }
 
 fn extract_href_attr(tag_body: &str) -> Option<String> {
@@ -719,6 +762,22 @@ fn looks_like_html(text: &str) -> bool {
     lower.contains("<!doctype html") || lower.contains("<html") || lower.contains("<body")
 }
 
+/// Appends the target after the link text it belongs to.
+fn close_anchor(segments: &mut [(bool, String)], (href, seg_idx, start): (String, usize, usize)) {
+    let same_segment = seg_idx + 1 == segments.len();
+    let Some((_, cur)) = segments.last_mut() else {
+        return;
+    };
+    let shown = if same_segment {
+        cur.get(start..).unwrap_or_default().trim()
+    } else {
+        cur.as_str()
+    };
+    if !same_segment || (!shown.is_empty() && !shown.contains(&href)) {
+        cur.push_str(&format!(" ({href})"));
+    }
+}
+
 /// Lightweight HTML-to-plain-text extractor:
 /// drops `<script>`, `<style>`, `<noscript>`, `<svg>` blocks, preserves `<pre>`
 /// indentation, separates table cells, keeps `<a href>` links and `<img alt>`,
@@ -730,7 +789,9 @@ pub(crate) fn html_to_plain_text(html: &str) -> String {
     let len = bytes.len();
     let mut i = 0;
     let mut skip_end: Option<&'static str> = None;
-    let mut active_hrefs: Vec<(String, usize, usize)> = Vec::new();
+    // Anchors do not nest: a new one ends the one before it.
+    let mut open_anchor: Option<(String, usize, usize)> = None;
+    let mut tags = TagScanner::default();
     let mut pre_depth: usize = 0;
     let mut truncated_unclosed = false;
 
@@ -760,7 +821,7 @@ pub(crate) fn html_to_plain_text(html: &str) -> String {
             continue;
         }
 
-        if bytes[i] == b'<' {
+        if starts_markup(bytes, i) && bytes[i] == b'<' {
             let rest = &html[i..];
             if rest.starts_with("<!--") {
                 if let Some(end) = rest.find("-->") {
@@ -771,8 +832,8 @@ pub(crate) fn html_to_plain_text(html: &str) -> String {
                     break;
                 }
             }
-            if let Some(close) = find_tag_close(rest) {
-                let tag_body = rest[1..close].trim();
+            if let Some(end) = tags.close(bytes, i) {
+                let tag_body = html[i + 1..end].trim();
                 let tag_name: String = tag_body
                     .trim_start_matches('/')
                     .chars()
@@ -794,12 +855,14 @@ pub(crate) fn html_to_plain_text(html: &str) -> String {
                         }
                         pre_depth += 1;
                         push_seg(&mut segments, true);
-                    } else if tag_name == "a"
-                        && let Some(href) = extract_href_attr(tag_body)
-                    {
-                        let seg_idx = segments.len().saturating_sub(1);
-                        let start_len = segments[seg_idx].1.len();
-                        active_hrefs.push((href, seg_idx, start_len));
+                    } else if tag_name == "a" {
+                        if let Some(anchor) = open_anchor.take() {
+                            close_anchor(&mut segments, anchor);
+                        }
+                        open_anchor = extract_href_attr(tag_body).map(|href| {
+                            let seg_idx = segments.len().saturating_sub(1);
+                            (href, seg_idx, segments[seg_idx].1.len())
+                        });
                     } else if tag_name == "img"
                         && let Some(alt) = extract_attr(tag_body, "alt")
                     {
@@ -809,11 +872,9 @@ pub(crate) fn html_to_plain_text(html: &str) -> String {
                     } else if matches!(tag_name.as_str(), "td" | "th")
                         && let Some((_, cur)) = segments.last_mut()
                     {
-                        let trimmed_end = cur.trim_end_matches([' ', '\t']);
-                        if !trimmed_end.is_empty()
-                            && !trimmed_end.ends_with('\n')
-                            && !trimmed_end.ends_with('|')
-                        {
+                        // Dropped rather than skipped, so no later cell scans them again.
+                        cur.truncate(cur.trim_end_matches([' ', '\t']).len());
+                        if !cur.is_empty() && !cur.ends_with(['\n', '|']) {
                             cur.push_str(" | ");
                         }
                     }
@@ -824,17 +885,9 @@ pub(crate) fn html_to_plain_text(html: &str) -> String {
                     }
                     push_seg(&mut segments, pre_depth > 0);
                 } else if tag_name == "a"
-                    && let Some((href, seg_idx, start_len)) = active_hrefs.pop()
+                    && let Some(anchor) = open_anchor.take()
                 {
-                    if seg_idx + 1 == segments.len() {
-                        let cur = &mut segments[seg_idx].1;
-                        let anchor_text = cur[start_len..].trim();
-                        if !anchor_text.is_empty() && !anchor_text.contains(&href) {
-                            cur.push_str(&format!(" ({href})"));
-                        }
-                    } else if let Some((_, cur)) = segments.last_mut() {
-                        cur.push_str(&format!(" ({href})"));
-                    }
+                    close_anchor(&mut segments, anchor);
                 }
                 if matches!(
                     tag_name.as_str(),
@@ -857,7 +910,7 @@ pub(crate) fn html_to_plain_text(html: &str) -> String {
                 {
                     cur.push('\n');
                 }
-                i += close + 1;
+                i = end + 1;
                 continue;
             }
         }
@@ -914,7 +967,13 @@ fn decode_basic_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        let Some(semi) = after.find(';').filter(|&n| n > 0 && n <= 12) else {
+        // Only look as far as an entity can reach: a page may be all ampersands.
+        let Some(semi) = after
+            .bytes()
+            .take(13)
+            .position(|b| b == b';')
+            .filter(|&n| n > 0)
+        else {
             out.push('&');
             rest = after;
             continue;
@@ -1082,5 +1141,61 @@ mod tests {
             text.contains("[HTML truncated: unclosed tag or comment]"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn bare_angle_brackets_and_apostrophes_do_not_swallow_text() {
+        let text = html_to_plain_text(
+            "<p>if a < b and c > d then stop</p><p title=x don't>it's <b>here</b></p><p>end</p>",
+        );
+        assert_eq!(text, "if a < b and c > d then stop\n\nit's here\n\nend");
+        // Quoted values still hide their brackets.
+        assert_eq!(
+            html_to_plain_text("<a title = 'a > b' href=\"/x\">go</a>"),
+            "go (/x)"
+        );
+    }
+
+    #[test]
+    fn an_unclosed_link_does_not_take_over_the_next_one() {
+        let text = html_to_plain_text("<a href='/1'>one <a href='/2'>two</a> <a name=t>top</a>");
+        assert_eq!(text, "one (/1)two (/2) top");
+    }
+
+    /// Hostile pages must not occupy the thread that also handles Esc.
+    #[test]
+    fn hostile_pages_are_converted_in_linear_time() {
+        let shapes = [
+            "<a",
+            "<<",
+            "</",
+            "<a '",
+            "<a =\"",
+            "<a =\">\"",
+            "<a ='\"<b =\"'",
+            "&",
+            "&amp",
+            " <td>",
+            "<script",
+            "<a href=x>y",
+        ];
+        for shape in shapes {
+            let page = shape.repeat(MAX_RAW_FETCH_BYTES / shape.len());
+            let started = std::time::Instant::now();
+            html_to_plain_text(&page);
+            // Well under a second when linear, minutes when quadratic (unoptimized).
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "{shape:?} took {:?}",
+                started.elapsed()
+            );
+        }
+        let cells = format!("{}{}", " ".repeat(200_000), "<td>".repeat(60_000));
+        let closes = format!("{}{}", "<a href=x>y".repeat(20_000), "</a>".repeat(60_000));
+        for page in [cells, closes] {
+            let started = std::time::Instant::now();
+            html_to_plain_text(&page);
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
     }
 }

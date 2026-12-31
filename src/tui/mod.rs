@@ -2,6 +2,7 @@
 //! `input` and `mouse` turn events into state changes or a `KeyAction`,
 //! `commands` runs slash commands and `render` draws.
 pub mod app;
+mod backend;
 mod commands;
 mod events;
 mod files;
@@ -34,11 +35,11 @@ use crate::provider::auth_store::AuthStore;
 use crate::provider::types::{ModelInfo, ProviderKind};
 use anyhow::Result;
 use app::{AgentUiState, AppState, ListKind, ModelPickerTarget, Overlay, UiBlock};
+use backend::EmojiSafe;
 use commands::hydrate_blocks_from_session;
 use crossterm::event::{Event, EventStream};
 use futures::StreamExt;
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -171,7 +172,7 @@ pub async fn run_tui(
 ) -> Result<()> {
     let guard = terminal::Guard::new()?;
     let frame_writer = FrameWriter::new(io::stdout());
-    let mut screen = Terminal::new(CrosstermBackend::new(frame_writer.clone()))?;
+    let mut screen = Terminal::new(EmojiSafe::new(frame_writer.clone()))?;
 
     let (mut rt_instance, resumed) = AgentRuntime::start(
         cwd,
@@ -389,7 +390,10 @@ pub async fn run_tui(
                 last_title.clear();
                 events = EventStream::new();
             }
-            screen.clear()?;
+            // Not `clear()`: it asks the terminal for the cursor position, and the
+            // event reader takes the answer, which ends the session in an error.
+            let area = screen.size()?.into();
+            screen.resize(area)?;
             dirty = true;
             flow = Flow::Continue;
         }
@@ -1688,7 +1692,7 @@ fn sync_update_supported() -> bool {
 }
 
 fn draw_frame<W: io::Write>(
-    screen: &mut Terminal<CrosstermBackend<FrameWriter<W>>>,
+    screen: &mut Terminal<EmojiSafe<FrameWriter<W>>>,
     writer: &FrameWriter<W>,
     app: &mut AppState,
 ) -> io::Result<()> {
@@ -1696,14 +1700,14 @@ fn draw_frame<W: io::Write>(
 }
 
 fn draw_frame_with_sync<W: io::Write>(
-    screen: &mut Terminal<CrosstermBackend<FrameWriter<W>>>,
+    screen: &mut Terminal<EmojiSafe<FrameWriter<W>>>,
     writer: &FrameWriter<W>,
     app: &mut AppState,
     sync: bool,
 ) -> io::Result<()> {
     use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 
-    // Ratatui 0.29 shows the cursor at the last changed cell before moving it.
+    // Ratatui shows the cursor at the last changed cell before moving it.
     // Hide it through the diff and, when synchronized output is available,
     // flush the entire frame in one write so Windows ConHost alt-screen cannot
     // expose the cursor mid-update.

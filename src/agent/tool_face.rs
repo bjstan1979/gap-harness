@@ -206,10 +206,7 @@ impl ToolFaceState {
 
     /// Reconstruct mounted deferred tools from persisted session history so
     /// `--session` resumes keep the exact same wire `tools` array on request 1.
-    pub fn replay(
-        entries: &[crate::agent::session::SessionEntry],
-        all_specs: &[ToolSpec],
-    ) -> Self {
+    pub fn replay(entries: &[crate::agent::session::SessionEntry], all_specs: &[ToolSpec]) -> Self {
         use crate::agent::session::SessionPayload;
         use crate::provider::types::ChatMessage;
 

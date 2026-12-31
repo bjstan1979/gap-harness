@@ -12,8 +12,10 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::watch;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 300;
@@ -130,12 +132,22 @@ fn load_registry(path: &Path) -> Result<ToolsRegistryFile> {
     serde_json::from_str(&raw).with_context(|| format!("Invalid JSON in {}", path.display()))
 }
 
-fn save_registry(path: &Path, reg: &ToolsRegistryFile) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::to_string_pretty(reg)?;
-    std::fs::write(path, body).with_context(|| format!("Failed to write {}", path.display()))
+/// Read, change and replace the registry as one step. Other sessions and
+/// sub-agents share the file: without the lock the last writer would drop what
+/// the others registered, and a crash midway would leave a truncated file.
+fn update_registry<T>(
+    path: &Path,
+    change: impl FnOnce(&mut ToolsRegistryFile) -> Result<T>,
+) -> Result<T> {
+    // A rename would replace a symlink (dotfiles) instead of what it names.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let _lock = super::edit::lock_file(&target)?;
+    let mut reg = load_registry(&target)?;
+    let value = change(&mut reg)?;
+    let body = serde_json::to_vec_pretty(&reg)?;
+    super::edit::atomic_write_checked(&target, &body, || Ok(()))
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(value)
 }
 
 pub fn registered_script_names() -> Vec<String> {
@@ -190,16 +202,16 @@ pub fn exec_tool_register(args: &Value) -> Result<String> {
                 .unwrap_or("");
             let normalized = name.strip_prefix("script.").unwrap_or(name);
             validate_tool_name(normalized)?;
-            let mut reg = load_registry(&path)?;
-            if reg.tools.remove(normalized).is_some() {
-                save_registry(&path, &reg)?;
-                Ok(format!(
-                    "Removed script.{normalized} from {}",
-                    path.display()
-                ))
-            } else {
-                bail!("Script tool 'script.{normalized}' is not registered");
-            }
+            update_registry(&path, |reg| {
+                reg.tools
+                    .remove(normalized)
+                    .map(drop)
+                    .with_context(|| format!("Script tool 'script.{normalized}' is not registered"))
+            })?;
+            Ok(format!(
+                "Removed script.{normalized} from {}",
+                path.display()
+            ))
         }
         "register" => {
             let raw_name = args
@@ -272,9 +284,10 @@ pub fn exec_tool_register(args: &Value) -> Result<String> {
                 parameters,
             };
             let hint = entry.argument_hint();
-            let mut reg = load_registry(&path)?;
-            reg.tools.insert(name.to_owned(), entry);
-            save_registry(&path, &reg)?;
+            update_registry(&path, |reg| {
+                reg.tools.insert(name.to_owned(), entry);
+                Ok(())
+            })?;
             Ok(format!(
                 "Registered `script.{name}` in {}. Invoke via `script_call` with name='{name}'.{hint}",
                 path.display()
@@ -284,39 +297,84 @@ pub fn exec_tool_register(args: &Value) -> Result<String> {
     }
 }
 
+/// How long the pipes may stay open once the script itself has exited.
+const PIPE_GRACE: Duration = Duration::from_secs(3);
+
+/// What a script printed: the beginning, and the end of whatever exceeds it.
+/// It lives outside the reader, so stopping a script does not lose it.
+#[derive(Default)]
+struct Captured {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    beyond_head: usize,
+}
+
+impl Captured {
+    fn push(&mut self, block: &[u8]) {
+        let room = super::shell::output::LIMIT as usize - self.head.len();
+        let (head, rest) = block.split_at(block.len().min(room));
+        self.head.extend_from_slice(head);
+        self.beyond_head += rest.len();
+        self.tail.extend(rest);
+        let excess = self.tail.len().saturating_sub(OUTPUT_TAIL_BYTES);
+        self.tail.drain(..excess);
+    }
+
+    fn text(&self) -> String {
+        let mut bytes = self.head.clone();
+        let omitted = self.beyond_head - self.tail.len();
+        if omitted > 0 {
+            bytes.extend_from_slice(
+                format!("\n[{omitted} script output bytes omitted]\n").as_bytes(),
+            );
+        }
+        bytes.extend(&self.tail);
+        super::shell::decode_shell_bytes(&bytes)
+    }
+}
+
+/// Keeps reading a verbose script past the limit, so that a full pipe cannot
+/// block its exit.
 async fn read_script_stream(
     mut stream: impl tokio::io::AsyncRead + Unpin,
-) -> std::io::Result<Vec<u8>> {
+    seen: &Mutex<Captured>,
+) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
-    let mut bytes = Vec::new();
-    (&mut stream)
-        .take(super::shell::output::LIMIT)
-        .read_to_end(&mut bytes)
-        .await?;
-    // Keep draining a verbose child so a full pipe cannot block exit.
-    let mut tail = std::collections::VecDeque::<u8>::new();
     let mut block = [0; 8192];
-    let mut extra = 0;
     loop {
         let n = stream.read(&mut block).await?;
         if n == 0 {
-            break;
+            return Ok(());
         }
-        extra += n;
-        tail.extend(&block[..n]);
-        tail.drain(..tail.len().saturating_sub(OUTPUT_TAIL_BYTES));
+        seen.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(&block[..n]);
     }
-    if extra > tail.len() {
-        bytes.extend_from_slice(
-            format!("\n[{} script output bytes omitted]\n", extra - tail.len()).as_bytes(),
-        );
+}
+
+async fn bound_script_output(session: &Path, text: &mut String) {
+    super::shell::bound_tool_output(session, "script", MAX_OUTPUT_BYTES, OUTPUT_TAIL_BYTES, text)
+        .await;
+}
+
+fn combine_output(stdout: &Mutex<Captured>, stderr: &Mutex<Captured>) -> String {
+    let text = |seen: &Mutex<Captured>| seen.lock().unwrap_or_else(|e| e.into_inner()).text();
+    let (stdout, stderr) = (text(stdout), text(stderr));
+    match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (true, true) => "(no output)".into(),
+        (false, false) => format!("{stdout}\n--- stderr ---\n{stderr}"),
     }
-    bytes.extend(tail);
-    Ok(bytes)
 }
 
 /// Execute a registered script tool directly via argv (no shell startup).
-pub async fn exec_script_call(args: &Value, cwd: &Path, session: &Path) -> Result<String> {
+pub async fn exec_script_call(
+    args: &Value,
+    cwd: &Path,
+    session: &Path,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<String> {
     let path = tools_json_path().context("Cannot determine tools.json path")?;
     super::tool_face::check_call_fields(
         args,
@@ -409,15 +467,46 @@ pub async fn exec_script_call(args: &Value, cwd: &Path, session: &Path) -> Resul
     let pid = child.id();
     let stdout = child.stdout.take().context("Missing script stdout")?;
     let stderr = child.stderr.take().context("Missing script stderr")?;
-    let result = tokio::time::timeout(timeout, async {
-        tokio::try_join!(
-            child.wait(),
-            read_script_stream(stdout),
-            read_script_stream(stderr)
-        )
-    })
-    .await;
-    if result.is_err() {
+    let started = tokio::time::Instant::now();
+    let (out, err) = (Mutex::default(), Mutex::default());
+    // Resolves to the exit status and whether both pipes were read to the end.
+    let finished = async {
+        let mut pipes = std::pin::pin!(futures::future::try_join(
+            read_script_stream(stdout, &out),
+            read_script_stream(stderr, &err),
+        ));
+        let mut complete = false;
+        let status = loop {
+            tokio::select! {
+                status = child.wait() => break status?,
+                read = &mut pipes, if !complete => {
+                    read?;
+                    complete = true;
+                }
+            }
+        };
+        // A daemon started by the script may hold them open for good.
+        // Stay inside the deadline: the script did finish in time.
+        let grace = timeout
+            .saturating_sub(started.elapsed() + Duration::from_millis(100))
+            .min(PIPE_GRACE);
+        if !complete && let Ok(read) = tokio::time::timeout(grace, pipes).await {
+            read?;
+            complete = true;
+        }
+        std::io::Result::Ok((status, complete))
+    };
+    let result = tokio::select! {
+        biased;
+        _ = super::shell::cancelled(cancel) => Err(format!(
+            "aborted after {:.1}s; side effects may be partial",
+            started.elapsed().as_secs_f32()
+        )),
+        result = tokio::time::timeout(timeout, finished) => {
+            result.map_err(|_| format!("timed out after {effective_timeout_secs}s"))
+        }
+    };
+    if let Err(reason) = &result {
         #[cfg(unix)]
         if let Some(pid) = pid {
             super::shell::end_group(pid, &marker, tokio::time::Instant::now()).await;
@@ -429,27 +518,20 @@ pub async fn exec_script_call(args: &Value, cwd: &Path, session: &Path) -> Resul
         })
         .await;
         let _ = child.kill().await;
-        bail!("script.{name} timed out after {effective_timeout_secs}s");
+        let mut text = combine_output(&out, &err);
+        bound_script_output(session, &mut text).await;
+        bail!("script.{name} {reason}\nOutput so far:\n{text}");
     }
     #[cfg(windows)]
     super::win32_job::release_active(&marker);
-    let (status, stdout, stderr) = result.unwrap()?;
-    let stdout = super::shell::decode_shell_bytes(&stdout);
-    let stderr = super::shell::decode_shell_bytes(&stderr);
-    let mut combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
-        (false, true) => stdout,
-        (true, false) => stderr,
-        (true, true) => "(no output)".into(),
-        (false, false) => format!("{stdout}\n--- stderr ---\n{stderr}"),
-    };
-    crate::agent::shell::bound_tool_output(
-        session,
-        "script",
-        MAX_OUTPUT_BYTES,
-        OUTPUT_TAIL_BYTES,
-        &mut combined,
-    )
-    .await;
+    let (status, complete) = result.expect("handled above")?;
+    let mut combined = combine_output(&out, &err);
+    if !complete {
+        combined.push_str(
+            "\n[the script exited, but a process it started keeps its output open; later output is not captured]",
+        );
+    }
+    bound_script_output(session, &mut combined).await;
     if !status.success() {
         let status_desc = format_exit_status(status);
         bail!("script.{name} {status_desc}\n{combined}");
@@ -528,5 +610,52 @@ mod tests {
         );
         assert_eq!(substitute_params("${count}", &map).unwrap(), "3");
         assert!(substitute_params("${missing}", &map).is_err());
+    }
+
+    #[test]
+    fn concurrent_registrations_keep_every_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tools.json");
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let path = &path;
+                scope.spawn(move || {
+                    update_registry(path, |reg| {
+                        reg.tools.insert(
+                            format!("t{i}"),
+                            ScriptToolEntry {
+                                name: format!("t{i}"),
+                                description: "x".into(),
+                                run: vec!["/bin/true".into()],
+                                timeout_secs: 1,
+                                env: BTreeMap::new(),
+                                parameters: BTreeMap::new(),
+                            },
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(load_registry(&path).unwrap().tools.len(), 16);
+        // A refused change leaves the file as it was, and nothing next to it.
+        let before = std::fs::read(&path).unwrap();
+        assert!(update_registry(&path, |_| -> Result<()> { bail!("no") }).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_behind_a_symlink_stays_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles.json");
+        let link = dir.path().join("tools.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        update_registry(&link, |_| Ok(())).unwrap();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert!(std::fs::read_to_string(&real).unwrap().contains("tools"));
     }
 }

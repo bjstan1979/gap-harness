@@ -5,7 +5,6 @@ use crate::provider::types::{
 };
 use crate::provider::{interrupted, is_transient_code, rejected};
 use anyhow::Result;
-use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -295,7 +294,7 @@ pub(super) async fn parse_openai_sse_stream(
     tx: mpsc::UnboundedSender<StreamEvent>,
     source: &str,
 ) -> Result<()> {
-    let mut stream = resp.bytes_stream().eventsource();
+    let mut stream = crate::provider::sse::events(resp.bytes_stream().boxed());
     let mut pending_tools: Vec<PendingToolCall> = Vec::new();
     let mut last_slot = 0;
     let mut stop_reason = String::new();

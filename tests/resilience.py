@@ -15,6 +15,7 @@ from resilience_cases import (  # noqa: F401 - registers test cases on import
     truthful_reports,
     subagents,
     append_only,
+    cancel_and_connections,
 )
 from resilience_cases.harness import CASES, Lab
 

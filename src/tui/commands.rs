@@ -1413,7 +1413,7 @@ impl Frontend {
                 )
             })
             .collect();
-        let mcp_servers = crate::agent::mcp_hub::configured_server_names();
+        let mcp_servers = crate::agent::mcp_hub::configured_server_names(&Default::default());
         let script_tools = crate::agent::script_tools::registered_script_names();
         let local_skills = crate::agent::skill_tools::discovered_skill_names(&self.app.cwd);
         let lines = crate::agent::tool_face::render_tools_panel(
