@@ -696,6 +696,7 @@ impl AgentRuntime {
             parent_fast_model: self.fast_model.clone(),
             parent_context_window: self.context_window,
             parent_reasoning_effort: self.reasoning_effort.clone(),
+            parent_session_id: self.session.session_id.clone(),
             parent_session_path: self.session.path.clone(),
             parent_env_context: self.env_context.clone(),
             depth: self.subagent_depth,

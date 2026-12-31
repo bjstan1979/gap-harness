@@ -238,6 +238,7 @@ mod tests {
         Probe::new(
             &ChatRequest {
                 session_id: "s".into(),
+                prompt_cache_key: None,
                 model: "m".into(),
                 system_prompt: String::new(),
                 messages: vec![],

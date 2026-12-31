@@ -198,7 +198,7 @@ pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
         "input": input,
         "include": ["reasoning.encrypted_content"],
     });
-    if let Some(cache_key) = clamp_prompt_cache_key(&req.session_id) {
+    if let Some(cache_key) = clamp_prompt_cache_key(req.effective_prompt_cache_key()) {
         body["prompt_cache_key"] = json!(cache_key);
     }
     if let Some(max_tokens) = req.max_tokens {
@@ -771,6 +771,23 @@ mod tests {
         assert_eq!(clamp_prompt_cache_key(""), None);
         let long = "a".repeat(80);
         assert_eq!(clamp_prompt_cache_key(&long).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn prompt_cache_key_override_takes_precedence_over_session_id() {
+        let req = ChatRequest {
+            session_id: "worker-1-abcd".into(),
+            prompt_cache_key: Some("parent-sess-worker".into()),
+            model: "gpt-6.2-sol".into(),
+            system_prompt: "sys".into(),
+            messages: vec![ChatMessage::user("hi")],
+            tools: Vec::new(),
+            tool_choice: crate::provider::types::ToolChoice::Auto,
+            max_tokens: None,
+            reasoning_effort: None,
+        };
+        let body = build_codex_responses_body(&req);
+        assert_eq!(body["prompt_cache_key"], "parent-sess-worker");
     }
 
     #[test]

@@ -110,7 +110,7 @@ pub const TOOL_CATALOG: &[ToolCatalogEntry] = &[
     },
     ToolCatalogEntry {
         name: "subagent",
-        tier: ToolTier::Deferred,
+        tier: ToolTier::Resident,
         capability: "run 1..12 concurrent subagents (default read-only explore; mode=worker for edits)",
     },
     ToolCatalogEntry {
@@ -202,6 +202,36 @@ impl ToolFaceState {
 
     pub fn mounted(&self) -> &BTreeSet<String> {
         &self.mounted
+    }
+
+    /// Reconstruct mounted deferred tools from persisted session history so
+    /// `--session` resumes keep the exact same wire `tools` array on request 1.
+    pub fn replay(
+        entries: &[crate::agent::session::SessionEntry],
+        all_specs: &[ToolSpec],
+    ) -> Self {
+        use crate::agent::session::SessionPayload;
+        use crate::provider::types::ChatMessage;
+
+        let mut face = Self::default();
+        for entry in entries {
+            let SessionPayload::Message {
+                message: ChatMessage::Assistant { tool_calls, .. },
+            } = &entry.payload
+            else {
+                continue;
+            };
+            for tc in tool_calls {
+                if tc.name == "tool_search" {
+                    if let Ok(args) = serde_json::from_str::<Value>(&tc.arguments) {
+                        let _ = face.execute_search(&args, all_specs);
+                    }
+                } else {
+                    face.mount(&tc.name);
+                }
+            }
+        }
+        face
     }
 
     /// Static roster appended to the Root system prompt. Kept deterministic across turns
@@ -789,8 +819,8 @@ mod tests {
         let text = lines.join("\n");
         assert!(text.contains("tool face"), "{text}");
         assert!(text.contains("20 tools"), "{text}");
-        assert!(text.contains("10 live"), "{text}");
-        assert!(text.contains("10 dormant"), "{text}");
+        assert!(text.contains("11 live"), "{text}");
+        assert!(text.contains("9 dormant"), "{text}");
         assert!(text.contains("│ bash"), "{text}");
         assert!(text.contains("│ skill"), "{text}");
         assert!(text.contains("12s ago"), "{text}");
@@ -800,5 +830,42 @@ mod tests {
             text.contains("Local skills (2): agent-browser, anysearch"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn replay_restores_mounted_tools_from_session_history() {
+        use crate::agent::session::{SessionEntry, SessionPayload};
+        use crate::provider::types::{ChatMessage, ToolCall};
+
+        let entries = vec![SessionEntry {
+            id: "e1".into(),
+            timestamp: "2026-12-31T00:00:00Z".into(),
+            payload: SessionPayload::Message {
+                message: ChatMessage::Assistant {
+                    content: String::new(),
+                    thinking: String::new(),
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "c1".into(),
+                            name: "tool_search".into(),
+                            arguments: r#"{"names":["web_search"]}"#.into(),
+                        },
+                        ToolCall {
+                            id: "c2".into(),
+                            name: "update_plan".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                    responses: None,
+                },
+            },
+        }];
+
+        let face = ToolFaceState::replay(&entries, builtin_tool_specs());
+        assert!(face.is_on_wire("subagent"));
+        assert!(face.is_on_wire("web_search"));
+        assert!(face.is_on_wire("web_fetch"));
+        assert!(face.is_on_wire("update_plan"));
+        assert!(!face.is_on_wire("undo"));
     }
 }

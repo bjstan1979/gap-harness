@@ -248,6 +248,7 @@ pub struct AgentRuntime {
     cache_trace: Option<Box<Tracker>>,
     pub(crate) tool_face: super::tool_face::ToolFaceState,
     pub(crate) actor_name: String,
+    pub(crate) prompt_cache_key: Option<String>,
     /// Set before cancelling to mean "the process must stop", not "the user
     /// changed their mind". Such a run stays recoverable.
     pub shutdown: Arc<AtomicBool>,
@@ -446,11 +447,14 @@ impl AgentRuntime {
             SubagentMode::Root => anyhow::bail!("Root cannot be a subagent"),
         };
         // Freeze the initial workspace description before the child can edit it.
-        let mut prompt = format!("{instructions}\n\nWorking directory: {}", cwd.display());
+        // Place the workspace file snapshot before `Working directory:` so isolated
+        // worktree workers share the full static prefix up to their unique path.
+        let mut prompt = instructions.to_owned();
         if let Some(ws) = crate::gap::prompt::list_workspace_snapshot(&cwd) {
-            prompt.push('\n');
+            prompt.push_str("\n\n");
             prompt.push_str(&ws);
         }
+        prompt.push_str(&format!("\n\nWorking directory: {}", cwd.display()));
         let rt = Self {
             child_prompt: Some(prompt),
             goal: None,
@@ -482,6 +486,7 @@ impl AgentRuntime {
             telemetry,
             tool_face: super::tool_face::ToolFaceState::default(),
             actor_name: "subagent".into(),
+            prompt_cache_key: None,
             shutdown: Arc::default(),
             alarm_cancels: UserCancels::default(),
             goal_updates: GoalUpdates::default(),
@@ -561,6 +566,8 @@ impl AgentRuntime {
         }
         let channels = ChannelHub::new();
         let telemetry = channels.telemetry().clone();
+        let tool_face =
+            super::tool_face::ToolFaceState::replay(&session.entries, builtin_tool_specs());
         Ok(Self {
             goal: goal_override.or_else(|| session.latest_gap_state()),
             // Both fresh and resumed turns probe immediately before the first request.
@@ -591,8 +598,9 @@ impl AgentRuntime {
             channels,
             context_broker: ContextBroker::new(),
             telemetry,
-            tool_face: super::tool_face::ToolFaceState::default(),
+            tool_face,
             actor_name: "root".into(),
+            prompt_cache_key: None,
             shutdown: Arc::default(),
             alarm_cancels: UserCancels::default(),
             goal_updates: GoalUpdates::default(),
@@ -927,6 +935,7 @@ impl AgentRuntime {
 
             let req = ChatRequest {
                 session_id: self.session.session_id.clone(),
+                prompt_cache_key: self.prompt_cache_key.clone(),
                 model: self.model.clone(),
                 system_prompt,
                 messages,

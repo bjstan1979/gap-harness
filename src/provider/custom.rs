@@ -414,8 +414,9 @@ impl Route<'_> {
         req.model = self.id.to_owned();
 
         let mut body = build_openai_completions_body(&req, replay);
-        if self.pick(|s| s.prompt_cache_key).unwrap_or(true) && !req.session_id.trim().is_empty() {
-            body["prompt_cache_key"] = json!(req.session_id);
+        let cache_key = req.effective_prompt_cache_key().trim();
+        if self.pick(|s| s.prompt_cache_key).unwrap_or(true) && !cache_key.is_empty() {
+            body["prompt_cache_key"] = json!(cache_key);
         }
         if let Some(n) = max_tokens {
             let field = self.pick(|s| s.max_tokens_field.clone());

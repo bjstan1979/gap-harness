@@ -1156,6 +1156,7 @@ mod tests {
 
         let req = ChatRequest {
             session_id: "s1".into(),
+            prompt_cache_key: None,
             model: "auto".into(),
             system_prompt: "sys".into(),
             messages: vec![
@@ -1200,6 +1201,7 @@ mod tests {
         // Multiple tool results with images get explicit tool_call_id labels.
         let multi = ChatRequest {
             session_id: "s1".into(),
+            prompt_cache_key: None,
             model: "auto".into(),
             system_prompt: String::new(),
             messages: vec![

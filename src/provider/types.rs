@@ -197,6 +197,11 @@ impl ToolChoice {
 #[derive(Debug, Clone)]
 pub struct ChatRequest {
     pub session_id: String,
+    /// Optional cache-affinity routing key (`prompt_cache_key` on wire).
+    /// Defaults to `session_id` when `None`. Subagents share a per-parent,
+    /// per-mode key so parallel workers reuse the same static prefix KV-cache
+    /// while keeping independent WebSocket sockets keyed by `session_id`.
+    pub prompt_cache_key: Option<String>,
     pub model: String,
     pub system_prompt: String,
     pub messages: Vec<ChatMessage>,
@@ -204,6 +209,15 @@ pub struct ChatRequest {
     pub tool_choice: ToolChoice,
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<String>,
+}
+
+impl ChatRequest {
+    pub fn effective_prompt_cache_key(&self) -> &str {
+        self.prompt_cache_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.session_id)
+    }
 }
 
 #[derive(Debug, Clone)]

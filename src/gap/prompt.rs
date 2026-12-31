@@ -63,16 +63,33 @@ pub fn refresh_date(env_context: &mut String) {
     }
 }
 
+fn extract_workspace_snapshot_line(env_context: &str) -> Option<&str> {
+    env_context.lines().find(|l| {
+        l.starts_with("Workspace files (") || l.starts_with("Workspace top-level (")
+    })
+}
+
 /// Re-probes `<environment>` and updates it only when a real change occurred
 /// (new/removed host CLI, WSL mount, or date rollover) so prompt caches stay warm.
+/// The Turn-0 workspace file snapshot is frozen for the session once populated so
+/// creating, renaming, or deleting files mid-session never mutates `system_prompt`.
 pub fn refresh_environment(env_context: &mut String, cwd: &Path) {
-    let fresh = probe_environment_context(cwd);
+    let fresh = if env_context.is_empty() {
+        probe_environment_context(cwd)
+    } else {
+        let frozen_ws = extract_workspace_snapshot_line(env_context).map(str::to_owned);
+        probe_environment_context_with_ws(cwd, Some(frozen_ws.as_deref()))
+    };
     if fresh != *env_context {
         *env_context = fresh;
     }
 }
 
 pub fn probe_environment_context(cwd: &Path) -> String {
+    probe_environment_context_with_ws(cwd, None)
+}
+
+fn probe_environment_context_with_ws(cwd: &Path, frozen_ws: Option<Option<&str>>) -> String {
     let home = crate::agent::host_home_dir();
     let mut lines = vec![date_line(), format!("Working directory: {}", cwd.display())];
     if let Some(platform) = detect_platform_hint() {
@@ -163,7 +180,11 @@ pub fn probe_environment_context(cwd: &Path) -> String {
         }
     }
 
-    if let Some(ws_snapshot) = list_workspace_snapshot(cwd) {
+    let ws_snapshot = match frozen_ws {
+        Some(existing) => existing.map(str::to_owned),
+        None => list_workspace_snapshot(cwd),
+    };
+    if let Some(ws_snapshot) = ws_snapshot {
         lines.push(ws_snapshot);
     }
 
@@ -601,5 +622,20 @@ mod tests {
             ),
             "{large}"
         );
+    }
+
+    #[test]
+    fn refresh_environment_freezes_workspace_snapshot_across_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        let mut env = probe_environment_context(dir.path());
+        assert!(env.contains("Workspace files (1): a.rs"), "{env}");
+
+        // Creating and deleting files mid-session must not mutate `<environment>`.
+        fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
+        fs::remove_file(dir.path().join("a.rs")).unwrap();
+        let before = env.clone();
+        refresh_environment(&mut env, dir.path());
+        assert_eq!(env, before, "refresh_environment mutated frozen workspace snapshot");
     }
 }

@@ -63,6 +63,7 @@ pub struct ParentSubagentCtx {
     pub parent_fast_model: Option<String>,
     pub parent_context_window: usize,
     pub parent_reasoning_effort: Option<String>,
+    pub parent_session_id: String,
     pub parent_session_path: PathBuf,
     pub parent_env_context: String,
     pub depth: u8,
@@ -1250,6 +1251,12 @@ async fn run_one_subagent(
             };
         }
     };
+    let mode_tag = match spec.mode {
+        SubagentMode::Explore => "explore",
+        SubagentMode::Worker => "worker",
+        SubagentMode::Root => "root",
+    };
+    child.prompt_cache_key = Some(format!("{}-{mode_tag}", parent.parent_session_id));
     child.constraints = parent.constraints.clone();
     child.context_window = if model == parent.parent_model {
         parent.parent_context_window
@@ -2597,6 +2604,7 @@ mod tests {
             parent_fast_model: Some("gpt-5.3-codex-spark".into()),
             parent_context_window: 200_000,
             parent_reasoning_effort: Some("medium".into()),
+            parent_session_id: "test-session".into(),
             parent_session_path: PathBuf::from("/tmp/session.jsonl"),
             parent_env_context: String::new(),
             depth: 0,

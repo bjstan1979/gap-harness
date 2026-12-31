@@ -650,6 +650,7 @@ mod tests {
     fn reasoning_replay_present_matches_pi_for_deepseek_and_general_models() {
         let mk = |model: &str, thinking: &str| ChatRequest {
             session_id: "s1".into(),
+            prompt_cache_key: None,
             model: model.into(),
             system_prompt: String::new(),
             messages: vec![ChatMessage::Assistant {
@@ -714,6 +715,7 @@ mod tests {
     fn reasoning_replay_present_only_replays_active_user_turn() {
         let req = ChatRequest {
             session_id: "s1".into(),
+            prompt_cache_key: None,
             model: "deepseek-v4.1-flash".into(),
             system_prompt: String::new(),
             messages: vec![

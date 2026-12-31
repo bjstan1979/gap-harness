@@ -293,7 +293,11 @@ def run_single_trial(
 
         inherited = os.environ
         if fixed_effort:
-            inherited = {k: v for k, v in inherited.items() if not k.startswith(("GAP_", "PI_GAP_"))}
+            inherited = {
+                k: v
+                for k, v in inherited.items()
+                if k == "GAP_CACHE_TRACE" or not k.startswith(("GAP_", "PI_GAP_"))
+            }
         env = {
             **inherited,
             "HOME": str(fake_home),

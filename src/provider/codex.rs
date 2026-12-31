@@ -1162,7 +1162,7 @@ mod tests {
     #[test]
     fn codex_tools_keep_optional_fields_optional() {
         let req = ChatRequest {
-            session_id: "test".into(), model: "gpt-6.2-sol".into(),
+            session_id: "test".into(), prompt_cache_key: None, model: "gpt-6.2-sol".into(),
             system_prompt: String::new(), messages: vec![],
             tools: ["read", "bash", "edit", "other"].into_iter().map(|name| crate::provider::types::ToolSpec {
                 name:name.into(), description:String::new(),
@@ -1182,6 +1182,7 @@ mod tests {
     fn codex_responses_body_omits_reasoning_when_effort_is_off() {
         let req = ChatRequest {
             session_id: "s1".into(),
+            prompt_cache_key: None,
             model: "gpt-6.2-sol".into(),
             system_prompt: "sys".into(),
             messages: vec![ChatMessage::user("hi")],
@@ -1200,6 +1201,7 @@ mod tests {
 
         let req = ChatRequest {
             session_id: "s1".into(),
+            prompt_cache_key: None,
             model: "gpt-6.2-sol".into(),
             system_prompt: "sys".into(),
             messages: vec![ChatMessage::Tool {

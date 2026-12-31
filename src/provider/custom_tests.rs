@@ -8,6 +8,7 @@ fn config(providers: Value) -> Result<Config> {
 fn request(model: &str, effort: Option<&str>) -> ChatRequest {
     ChatRequest {
         session_id: "s".into(),
+        prompt_cache_key: None,
         model: model.into(),
         system_prompt: String::new(),
         messages: vec![ChatMessage::user("hi")],

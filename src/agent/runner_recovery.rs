@@ -213,6 +213,7 @@ impl AgentRuntime {
         } = build_budgeted_transcript(to_summarize, previous_id, budget)?;
         let req = ChatRequest {
             session_id: format!("{}-compact", self.session.session_id),
+            prompt_cache_key: None,
             model: model.to_owned(),
             system_prompt: COMPACT_SYSTEM_PROMPT.into(),
             messages: vec![ChatMessage::user(format!("{header}{transcript}"))],
