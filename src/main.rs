@@ -1,5 +1,6 @@
 mod acp;
 mod agent;
+mod config;
 mod gap;
 mod headless;
 mod model_default;

@@ -50,13 +50,13 @@ pub struct ExecutionPlan {
 }
 
 pub fn max_concurrent_units() -> usize {
-    if let Ok(raw) = std::env::var("GAP_MAX_CONCURRENT_SUBAGENTS")
-        && let Ok(n) = raw.trim().parse::<usize>()
-        && n > 0
-    {
-        return n.clamp(1, 8);
-    }
-    DEFAULT_MAX_CONCURRENT_UNITS
+    crate::config::positive(
+        std::env::var("GAP_MAX_CONCURRENT_SUBAGENTS")
+            .ok()
+            .as_deref(),
+    )
+    .unwrap_or(DEFAULT_MAX_CONCURRENT_UNITS)
+    .min(8)
 }
 
 /// Parse an optional `verify` field (accepts either a shell command string or

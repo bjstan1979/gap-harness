@@ -90,13 +90,7 @@ pub struct McpToolMeta {
 }
 
 pub fn connections_path() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("GAP_CONNECTIONS_PATH") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    crate::agent::home_dir().map(|h| h.join(".gap-harness").join("connections.json"))
+    crate::config::ConfigFile::CONNECTIONS.path()
 }
 
 fn mcporter_fallback_path() -> Option<PathBuf> {

@@ -165,15 +165,9 @@ fn check_spec(spec: &ModelSpec) -> Result<()> {
 }
 
 pub fn config_path() -> Result<PathBuf> {
-    if let Ok(path) = std::env::var("GAP_PROVIDERS_PATH")
-        && !path.trim().is_empty()
-    {
-        return Ok(PathBuf::from(path.trim()));
-    }
-    Ok(crate::agent::home_dir()
-        .context("Home directory unavailable")?
-        .join(".gap-harness")
-        .join("providers.json"))
+    crate::config::ConfigFile::PROVIDERS
+        .path()
+        .context("Home directory unavailable")
 }
 
 impl Config {

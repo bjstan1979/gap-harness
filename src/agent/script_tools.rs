@@ -90,13 +90,7 @@ fn default_schema_version() -> u32 {
 }
 
 pub fn tools_json_path() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("GAP_TOOLS_JSON_PATH") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    crate::agent::home_dir().map(|h| h.join(".gap-harness").join("tools.json"))
+    crate::config::ConfigFile::TOOLS.path()
 }
 
 fn validate_tool_name(name: &str) -> Result<()> {

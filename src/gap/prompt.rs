@@ -430,13 +430,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 pub fn user_preferences_path() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("GAP_USER_PROFILE_PATH") {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    crate::agent::home_dir().map(|h| h.join(".gap-harness").join("user.md"))
+    crate::config::ConfigFile::PROFILE.path()
 }
 
 pub fn load_user_preferences() -> Option<String> {
