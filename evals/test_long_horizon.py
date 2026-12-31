@@ -716,7 +716,21 @@ assert "--session" in sys.argv
 p = Path("turns.log")
 with p.open("a", encoding="utf-8") as fh:
     fh.write(sys.argv[-1] + "\\n")
-print(json.dumps({"type": "done", "status": "completed", "telemetry": {"total_requests": 1}}))
+turn_no = len(p.read_text(encoding="utf-8").splitlines())
+print(json.dumps({
+    "type": "done",
+    "status": "completed",
+    "telemetry": {
+        "wall_s": 1.5,
+        "total_requests": 1,
+        "parent_requests": 1,
+        "total_input_tokens": 100 * turn_no,
+        "total_cached_tokens": 40 * turn_no,
+        "total_output_tokens": 10 * turn_no,
+        "peak_concurrent_streams": turn_no,
+        "request_spans": [{"actor": "root", "input_tokens": 100 * turn_no}],
+    },
+}))
 """,
                 encoding="utf-8",
             )
@@ -738,6 +752,13 @@ print(json.dumps({"type": "done", "status": "completed", "telemetry": {"total_re
             )
             self.assertTrue(row["passed"], row["verify_msg"])
             self.assertEqual(row["milestones"]["passed"], 1)
+            self.assertEqual(row["requests"], 2)
+            self.assertEqual(row["input_tokens"], 300)
+            self.assertEqual(row["cached_tokens"], 120)
+            self.assertEqual(row["output_tokens"], 30)
+            self.assertEqual(len(row["telemetry"]["request_spans"]), 2)
+            self.assertEqual(row["telemetry"]["peak_concurrent_streams"], 2)
+            self.assertEqual(row["telemetry"]["wall_s"], 3.0)
 
         with patch("evals.long_horizon.run_single_trial") as run:
             with self.assertRaises(SystemExit), patch("sys.stderr"):

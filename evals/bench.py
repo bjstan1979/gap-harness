@@ -86,6 +86,57 @@ def check_all_tasks(tasks: list[EvalTask]) -> int:
     return 1 if bad else 0
 
 
+_TELEMETRY_SUM_KEYS = (
+    "total_requests",
+    "parent_requests",
+    "parent_tool_requests",
+    "parent_solo_requests",
+    "parent_tool_calls",
+    "shell_nonzero_exits",
+    "subagent_requests",
+    "total_input_tokens",
+    "total_cached_tokens",
+    "total_output_tokens",
+)
+_TELEMETRY_LIST_KEYS = ("request_spans", "pressure_events", "cache_trace")
+
+
+def _merge_telemetry(acc: dict[str, Any], cur: dict[str, Any]) -> dict[str, Any]:
+    if not cur:
+        return acc
+    if not acc:
+        merged = dict(cur)
+        for k in _TELEMETRY_LIST_KEYS:
+            if isinstance(cur.get(k), list):
+                merged[k] = list(cur[k])
+        return merged
+    merged = dict(acc)
+    for k in _TELEMETRY_SUM_KEYS:
+        if k in cur or k in acc:
+            merged[k] = int(acc.get(k) or 0) + int(cur.get(k) or 0)
+    if "wall_s" in cur or "wall_s" in acc:
+        merged["wall_s"] = round(float(acc.get("wall_s") or 0.0) + float(cur.get("wall_s") or 0.0), 2)
+    if "peak_concurrent_streams" in cur or "peak_concurrent_streams" in acc:
+        merged["peak_concurrent_streams"] = max(
+            int(acc.get("peak_concurrent_streams") or 0),
+            int(cur.get("peak_concurrent_streams") or 0),
+        )
+    for k in _TELEMETRY_LIST_KEYS:
+        if isinstance(acc.get(k), list) or isinstance(cur.get(k), list):
+            merged[k] = list(acc.get(k) or []) + list(cur.get(k) or [])
+    if "longest_span" in cur:
+        prev_longest = acc.get("longest_span") or {}
+        cur_longest = cur.get("longest_span") or {}
+        if float(cur_longest.get("duration_s") or 0.0) >= float(prev_longest.get("duration_s") or 0.0):
+            merged["longest_span"] = cur_longest
+    if merged.get("wall_s") and "total_output_tokens" in merged:
+        merged["aggregate_tps"] = round(merged["total_output_tokens"] / merged["wall_s"], 1)
+    for k, v in cur.items():
+        if k not in merged:
+            merged[k] = v
+    return merged
+
+
 def parse_ndjson_events(stdout: str) -> dict[str, Any]:
     tool_calls: Counter[str] = Counter()
     tool_errors: Counter[str] = Counter()
@@ -163,7 +214,7 @@ def parse_ndjson_events(stdout: str) -> dict[str, Any]:
         elif et == "error":
             errors.append(str(ev.get("message") or ""))
         elif et == "done":
-            telemetry = ev.get("telemetry") or {}
+            telemetry = _merge_telemetry(telemetry, ev.get("telemetry") or {})
             done_status = str(ev.get("status") or "unknown")
             final_text = str(ev.get("text") or "")
 
