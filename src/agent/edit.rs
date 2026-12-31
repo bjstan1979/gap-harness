@@ -1048,23 +1048,25 @@ fn trim_unchanged_span(orig_lines: &[String], span: &mut ResolvedSpan) {
     span.replacement_lines.drain(..prefix);
 }
 
-fn plan_edits_from_bytes(
-    path: &Path,
-    raw_bytes: &[u8],
-    base: &str,
-    edits: &[EditOp],
-    dry_run: bool,
-    view: Option<&FileView>,
-    edition: Option<&str>,
-) -> Result<EditPlan> {
-    let base = base.to_owned();
-    let fresh = view.filter(|v| v.hash == base);
+struct EditDocument<'a> {
+    without_bom: &'a str,
+    normalized: String,
+    orig_lines: Vec<String>,
+    endings: Vec<&'static str>,
+    default_eol: &'static str,
+    crlf: usize,
+    eol_count: usize,
+    has_bom: bool,
+    trailing_newline: bool,
+}
+
+fn decode_document<'a>(path: &Path, raw_bytes: &'a [u8]) -> Result<EditDocument<'a>> {
     let raw_str = std::str::from_utf8(raw_bytes)
         .map_err(|_| anyhow!("Refusing to edit non-UTF-8 file: {}", path.display()))?;
 
     let has_bom = raw_str.starts_with('\u{feff}');
     let without_bom = raw_str.strip_prefix('\u{feff}').unwrap_or(raw_str);
-    let mut trailing_newline = without_bom.ends_with('\n');
+    let trailing_newline = without_bom.ends_with('\n');
     // Endings are tracked per line: a mixed file must not be rewritten wholesale
     // by an edit whose diff only shows one line.
     let endings: Vec<&str> = without_bom
@@ -1095,10 +1097,50 @@ fn plan_edits_from_bytes(
             .collect()
     };
 
+    Ok(EditDocument {
+        without_bom,
+        normalized,
+        orig_lines,
+        endings,
+        default_eol,
+        crlf,
+        eol_count,
+        has_bom,
+        trailing_newline,
+    })
+}
+
+struct ResolvedEdits {
+    spans: Vec<ResolvedSpan>,
+    notices: Vec<String>,
+    real_edits: usize,
+    total_spans: usize,
+    trailing_newline: bool,
+}
+
+fn resolve_targets(
+    doc: &EditDocument<'_>,
+    path: &Path,
+    edits: &[EditOp],
+    view: Option<&FileView>,
+    fresh: Option<&FileView>,
+    dry_run: bool,
+) -> Result<ResolvedEdits> {
+    let EditDocument {
+        without_bom,
+        ref normalized,
+        ref orig_lines,
+        ref endings,
+        crlf,
+        eol_count,
+        has_bom,
+        mut trailing_newline,
+        ..
+    } = *doc;
     let mut notices = Vec::new();
     let mut spans: Vec<ResolvedSpan> = Vec::new();
     let mut fragments = FragmentBatch {
-        source: &normalized,
+        source: normalized,
         mixed_eol: crlf > 0 && crlf < eol_count,
         hits: Vec::new(),
         count: 0,
@@ -1181,7 +1223,7 @@ fn plan_edits_from_bytes(
                 // A surviving fragment can belong to a different block after an external edit.
                 let key = old_text.replace("\r\n", "\n");
                 let block = key.strip_suffix('\n').unwrap_or(&key);
-                let unique_full_line = select_literal(&normalized, &key, None)
+                let unique_full_line = select_literal(normalized, &key, None)
                     .ok()
                     .flatten()
                     .filter(|&(at, _)| {
@@ -1192,7 +1234,7 @@ fn plan_edits_from_bytes(
                     });
                 let safe = near_line.is_none()
                     && !op.replace_all
-                    && (block == normalized.strip_suffix('\n').unwrap_or(&normalized)
+                    && (block == normalized.strip_suffix('\n').unwrap_or(normalized)
                         || block
                             .lines()
                             .filter(|l| !l.trim().is_empty())
@@ -1250,7 +1292,7 @@ fn plan_edits_from_bytes(
             }
             let (mut resolved, notice) = resolve_text_edit(
                 idx + 1,
-                &orig_lines,
+                orig_lines,
                 old_text,
                 new_text,
                 near_line,
@@ -1269,7 +1311,7 @@ fn plan_edits_from_bytes(
                 notices.push(format!("[Edit #{}: {note}]\n", idx + 1));
             }
             for span in &mut resolved {
-                trim_unchanged_span(&orig_lines, span);
+                trim_unchanged_span(orig_lines, span);
             }
             spans.extend(resolved);
         } else if op.start_line == Some(0)
@@ -1299,7 +1341,7 @@ fn plan_edits_from_bytes(
             if !fresh.is_some_and(|v| v.covers(start_1, end_1)) {
                 if let Some(view) = fresh {
                     if !dry_run
-                        && let Some(gap) = gap::ReadGap::new(view, &orig_lines, start_1, end_1)
+                        && let Some(gap) = gap::ReadGap::new(view, orig_lines, start_1, end_1)
                     {
                         return Err(gap.into());
                     }
@@ -1461,12 +1503,78 @@ fn plan_edits_from_bytes(
     let before_merge = spans.len();
     fragments.merge(&mut spans, &mut trailing_newline)?;
     for span in &mut spans[before_merge..] {
-        trim_unchanged_span(&orig_lines, span);
+        trim_unchanged_span(orig_lines, span);
     }
     spans.retain(|s| !s.no_op);
     if appended {
         trailing_newline = append_ending;
     }
+    Ok(ResolvedEdits {
+        spans,
+        notices,
+        real_edits,
+        total_spans,
+        trailing_newline,
+    })
+}
+
+fn encode_document(
+    new_lines: &[String],
+    new_endings: &[&str],
+    has_bom: bool,
+    trailing_newline: bool,
+    default_eol: &str,
+) -> Result<String> {
+    let mut out = String::new();
+    if has_bom {
+        out.push('\u{feff}');
+    }
+    for (i, (line, ending)) in new_lines.iter().zip(new_endings).enumerate() {
+        out.push_str(line);
+        if i + 1 < new_lines.len() || trailing_newline {
+            out.push_str(if ending.is_empty() {
+                default_eol
+            } else {
+                ending
+            });
+        }
+    }
+
+    anyhow::ensure!(
+        out.len() as u64 <= MAX_EDIT_BYTES,
+        "Result exceeds edit size limit"
+    );
+    Ok(out)
+}
+
+fn plan_edits_from_bytes(
+    path: &Path,
+    raw_bytes: &[u8],
+    base: &str,
+    edits: &[EditOp],
+    dry_run: bool,
+    view: Option<&FileView>,
+    edition: Option<&str>,
+) -> Result<EditPlan> {
+    let base = base.to_owned();
+    let fresh = view.filter(|v| v.hash == base);
+    let doc = decode_document(path, raw_bytes)?;
+    let ResolvedEdits {
+        mut spans,
+        mut notices,
+        real_edits,
+        total_spans,
+        trailing_newline,
+    } = resolve_targets(&doc, path, edits, view, fresh, dry_run)?;
+    let EditDocument {
+        orig_lines,
+        endings,
+        default_eol,
+        crlf,
+        eol_count,
+        has_bom,
+        ..
+    } = doc;
     if real_edits == 0 {
         return Ok(EditPlan::Unchanged { base });
     }
@@ -1615,25 +1723,13 @@ fn plan_edits_from_bytes(
     new_lines.extend_from_slice(&orig_lines[cursor..]);
     new_endings.extend_from_slice(&endings[cursor..]);
 
-    let mut out = String::new();
-    if has_bom {
-        out.push('\u{feff}');
-    }
-    for (i, (line, ending)) in new_lines.iter().zip(&new_endings).enumerate() {
-        out.push_str(line);
-        if i + 1 < new_lines.len() || trailing_newline {
-            out.push_str(if ending.is_empty() {
-                default_eol
-            } else {
-                ending
-            });
-        }
-    }
-
-    anyhow::ensure!(
-        out.len() as u64 <= MAX_EDIT_BYTES,
-        "Result exceeds edit size limit"
-    );
+    let out = encode_document(
+        &new_lines,
+        &new_endings,
+        has_bom,
+        trailing_newline,
+        default_eol,
+    )?;
     if out.as_bytes() == raw_bytes {
         return Ok(EditPlan::Unchanged { base });
     }
@@ -2473,6 +2569,33 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_roundtrip_preserves_bom_mixed_endings_and_empty_lines() {
+        let path = Path::new("fixture");
+        for text in [
+            "",
+            "\u{feff}",
+            "\n",
+            "\u{feff}a\r\n\nb",
+            "a\r\n\r\n",
+            "a\nb\r\n",
+        ] {
+            let doc = decode_document(path, text.as_bytes()).unwrap();
+            assert_eq!(
+                encode_document(
+                    &doc.orig_lines,
+                    &doc.endings,
+                    doc.has_bom,
+                    doc.trailing_newline,
+                    doc.default_eol
+                )
+                .unwrap(),
+                text
+            );
+        }
+        assert!(decode_document(path, &[0xff]).is_err());
+    }
 
     #[test]
     fn resumed_coverage_requires_a_clean_read_of_the_same_path_and_version() {
