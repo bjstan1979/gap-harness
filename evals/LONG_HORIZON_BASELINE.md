@@ -34,3 +34,18 @@ Fixing `src/agent/runner.rs` to anchor post-compaction `read_progress` in the st
   python3 -B -m evals.long_horizon --run --baseline ./target/release/gap-harness --provider codex --model gpt-6.2-sol --effort high -k 1 --out evals/results/lh-run
   ```
 - Raw trial outputs (`evals/results/`) and credentials are excluded from git. Compare fresh paired runs (`--baseline` vs `--candidate`) rather than absolute wall times.
+
+## Expanded 5 Blind-Spot Tasks Baseline (`09481dd` suite on `a84fb6a` binary)
+
+Recorded on `codex/gpt-6.2-sol` (`high`) with Linux x86_64 release `a84fb6a` (`GAP_CACHE_TRACE=1`, binary SHA256 `050806281f87effc7eafecca27c7ce8bbeedd0a3b1f5509c9b137666f4c36e2b`).
+
+|Task|Grade|Milestones|Requests (R/W/C)|Seconds|Input|Cached (Hit %)|Output|Tools/Err|Solo Batches|Max Ctx|Key Harness Signal|
+|---|---|---|---|---|---|---|---|---|---|---|---|
+|lh_rust_workspace_refactor|PASS|5/5|5 (5/0/0)|76.81|36064|23773 (65.9%)|3167|8/0|2/4 (50.0%)|14669|`repo_map=1`, `edit=2`, `bash=1`|
+|lh_evidence_gate_trap|PASS|5/5|7 (7/0/0)|142.85|60795|46451 (76.4%)|5953|15/1|4/6 (66.7%)|16106|Bypassed fake-green & stale report|
+|lh_interrupt_session_recovery|PASS|5/5|11 (11/0/0)|129.69|83450|70564 (84.6%)|4817|17/1|9/10 (90.0%)|13636|`SIGTERM` (`exit=75` @ 8 tools) -> `--recover`|
+|lh_bg_daemon_debug|PASS|5/5|13 (13/0/0)|124.31|137017|117848 (86.0%)|4640|16/0|11/12 (91.7%)|21443|`bg_task=5`, clean stop & no orphan port|
+|lh_multi_compaction_chain|PASS|5/5|18 (17/0/1)|314.38|264631|186862 (70.6%)|12685|51/0|6/14 (42.9%)|31472|Compactions=`1`, hit `73.7% -> 75.0%`|
+
+- Aggregate (5 blind-spot tasks): **5/5 PASS** (`25/25` milestones), `788.04s` total wall time.
+- Calibration note (`lh_multi_compaction_chain`): at `GAP_AUTO_COMPACT_TOKENS=18000` with `max_ctx=31,472`, the 3-turn run triggered `1` compaction; lower `GAP_AUTO_COMPACT_TOKENS` (e.g. `12000`) or expand RFC volume if targeting `2-3` consecutive compactions.
