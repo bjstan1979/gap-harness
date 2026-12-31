@@ -13,6 +13,18 @@ from evals.tasks.epistemic import _setup_pipe_masking, _verify_pipe_masking
 
 
 class EngineeringTests(unittest.TestCase):
+    def test_pressure_pair_changes_only_threshold(self):
+        from evals.engineering import pressure_variant
+        task = next(t for t in SUITE if t.name == "hard_compaction_survival")
+        default = pressure_variant(task, "default")
+        self.assertEqual(default.extra_env, {})
+        self.assertEqual(pressure_variant(task, "stress").extra_env,
+                         {"GAP_AUTO_COMPACT_TOKENS": "22000"})
+        self.assertEqual(default.prompt, task.prompt)
+        self.assertIs(default.verify, task.verify)
+        self.assertEqual([v for _, v, _ in schedule([task], ["stress", "default"], 2)],
+                         ["stress", "default", "default", "stress"])
+
     def test_request_accounting(self):
         events = [
             {"type": "usage", "inputTokens": 4, "outputTokens": 1},

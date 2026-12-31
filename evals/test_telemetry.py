@@ -100,10 +100,6 @@ class TelemetryTests(unittest.TestCase):
             self.assertEqual(agg["gap_trace"]["avg_review_output_tokens"], 400.0)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PressureTests(unittest.TestCase):
     def test_only_exact_ranges_crossing_a_boundary(self):
         from evals.telemetry import pressure_counts
@@ -111,5 +107,9 @@ class PressureTests(unittest.TestCase):
         events = [read, dict(kind="compact"), dict(read, file=1),
                   dict(read, start=2), read, read]
         self.assertEqual(pressure_counts(events), dict(
-            ranged_reads=5, checkpoints=1, repeated_ranges=2,
+            ranged_reads=5, checkpoints=1, repeated_lines=23, repeated_ranges=2,
             repeats_across_checkpoints=1))
+
+
+if __name__ == "__main__":
+    unittest.main()

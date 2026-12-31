@@ -40,3 +40,44 @@ Four additional serial trials on **A only**, same `hard_compaction_survival` pro
 |22,000|2|Pass|50.86|12 + 2|9 / 0|283588 / 187573|1307|
 
 The failed trial exhausted the root request budget without editing, despite zero tool errors. The one matched success used fewer total input tokens under pressure, but more uncached input (96,015 vs 55,511). Neither default run triggered compaction. The task grades the final policy and does not independently verify full log coverage; counts alone do not prove which ranges were reread. This is a stress signal, not evidence of a default-window defect. Next capture file ranges and compaction boundaries before changing retention policy.
+
+## 2.1.0 follow-up with root journal ranges
+
+Six successful trials of the same fixture on codex/gpt-6.2-sol, high effort,
+debug builds. The first four trials used separate two-trial runs per setting.
+The last two used the paired runner after the edit and dispatch refactors.
+Requests include compaction. Each trial returned seven ranged reads and one
+edit with no tool errors. Overlap was computed offline from the saved events.
+
+|Runtime|Threshold|Trial|Requests|Checkpoints|history_ref|Repeated lines|Uncached input|Seconds|
+|---|---|---|---|---|---|---|---|---|
+|8f21db0|22000|1|11|1|1|0|272045|41.33|
+|8f21db0|22000|2|11|1|1|0|273983|36.80|
+|8f21db0|default|1|9|0|0|0|55966|21.59|
+|8f21db0|default|2|9|0|0|0|55975|24.56|
+|223c1ae|22000|1|10|1|0|0|230708|34.48|
+|223c1ae|default|1|9|0|0|0|55934|22.77|
+
+Keep the current retention policy. Forced compression coincided with higher
+uncached input in these runs. No trial reached a second checkpoint, so this
+sample cannot establish how well the summary survives repeated compression.
+A low trigger alone does not rearm a checkpoint in this runtime. The existing
+pressure policy also requires window pressure, enough fresh work and a
+reclaimable prefix.
+
+The runner counts successful root text reads with a parseable range header.
+Exact repeats compare both inclusive endpoints. Across-checkpoint repeats
+compare the current checkpoint count with the previous identical range.
+Repeated lines count every occurrence beyond the first, including partial
+overlaps. Path aliases, file changes, truncated lines and history lookups
+limit interpretation. The final policy grader does not prove log coverage.
+
+Run the paired comparison with a fresh output directory. Two trials alternate
+stress/default and default/stress on the same binary. The check is offline.
+The run makes real model requests.
+
+```sh
+cargo build --locked
+python3 -m evals.engineering --check --pressure-pair
+python3 -m evals.engineering --run --pressure-pair -k 2 --baseline target/debug/gap-harness --out evals/results/pressure-pair
+```

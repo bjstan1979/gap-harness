@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -36,6 +37,7 @@ def suite_hash():
     root = Path(__file__).resolve().parent
     files = [
         root / "bench.py",
+        root / "telemetry.py",
         root / "engineering.py",
         *sorted((root / "tasks").glob("*.py")),
     ]
@@ -48,6 +50,14 @@ def schedule(tasks, versions, trials):
             order = versions if (index + trial) % 2 else versions[::-1]
             for version in order:
                 yield task, version, trial
+
+
+def pressure_variant(task, version):
+    if version == "default":
+        env = task.extra_env.copy()
+        env.pop("GAP_AUTO_COMPACT_TOKENS")
+        return replace(task, extra_env=env)
+    return task
 
 
 def eligible(row):
@@ -94,6 +104,17 @@ def report(rows, versions):
             f"|{r['task']}|{r['trial']}|{r['version']}|{grade}|{r['requests'] or '-'}|"
             f"{r['wall_sec']}|{counts}|{r['total_tool_calls']}|{r['total_tool_errors']}|"
         )
+    if any(r.get("pressure") for r in rows):
+        lines += ["", "|Task|Trial|Build|Ranged reads|Exact repeats|Across checkpoints|Repeated lines|Uncached input|",
+                  "|---|---|---|---|---|---|---|---|"]
+        for r in rows:
+            pressure = r.get("pressure") or {}
+            cost = r["input_tokens"] - r["cached_tokens"] if r["requests"] is not None else "-"
+            lines.append(
+                f"|{r['task']}|{r['trial']}|{r['version']}|{pressure.get('ranged_reads', '-')}|"
+                f"{pressure.get('repeated_ranges', '-')}|{pressure.get('repeats_across_checkpoints', '-')}|"
+                f"{pressure.get('repeated_lines', '-')}|{cost}|"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -110,13 +131,21 @@ def main(argv=None):
     p.add_argument("--auth", type=Path, default=DEFAULT_AUTH)
     p.add_argument("--tasks", nargs="+", choices=[t.name for t in SUITE])
     p.add_argument("-k", type=int, default=1)
+    p.add_argument("--pressure-pair", action="store_true",
+                   help="Alternate the stress fixture and default threshold on one binary")
     args = p.parse_args(argv)
+    if args.pressure_pair:
+        if args.candidate or args.tasks:
+            p.error("--pressure-pair selects one task and one binary")
+        args.tasks = ["hard_compaction_survival"]
     tasks = [t for t in SUITE if not args.tasks or t.name in args.tasks]
     if args.check:
         return check_all_tasks(tasks)
     if not args.out or args.out.exists() or args.k < 1:
         p.error("provide an unused --out directory and positive -k")
     bins = {"baseline": args.baseline.resolve()}
+    if args.pressure_pair:
+        bins = dict.fromkeys(("stress", "default"), args.baseline.resolve())
     if args.candidate:
         bins["candidate"] = args.candidate.resolve()
     for path in [args.auth, *bins.values()]:
@@ -138,6 +167,9 @@ def main(argv=None):
         timeout=240,
         tool_cap=40,
     )
+    if args.pressure_pair:
+        config["thresholds"] = {v: pressure_variant(tasks[0], v).extra_env.get("GAP_AUTO_COMPACT_TOKENS")
+                                for v in bins}
     (args.out / "config.json").write_text(json.dumps(config, indent=2))
     rows = []
     with (args.out / "runs.jsonl").open("x") as log:
@@ -145,7 +177,7 @@ def main(argv=None):
             if digest(bins[version]) != hashes[version]:
                 raise RuntimeError(f"{version} binary changed mid-run")
             row = run_single_trial(
-                task,
+                pressure_variant(task, version) if args.pressure_pair else task,
                 "full",
                 trial,
                 bins[version],
