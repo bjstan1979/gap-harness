@@ -713,6 +713,14 @@ impl McpClient {
                     .await
                     .map_err(reqwest::Error::without_url)
                     .with_context(|| format!("MCP '{}' HTTP request failed", self.server))?;
+                // Only a request carrying a session ID can signal expiry.
+                let status = resp.status();
+                if status == reqwest::StatusCode::NOT_FOUND && http.session_id.is_some() {
+                    return Err(StaleConnection.into());
+                }
+                if !status.is_success() {
+                    bail!("MCP '{}' HTTP {status}", self.server);
+                }
                 if let Some(sid) = resp
                     .headers()
                     .get("mcp-session-id")
@@ -720,20 +728,12 @@ impl McpClient {
                 {
                     http.session_id = Some(sid.to_owned());
                 }
-                let status = resp.status();
                 let content_type = resp
                     .headers()
                     .get(reqwest::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                // The server dropped our session without looking at the request.
-                if status == reqwest::StatusCode::NOT_FOUND && http.session_id.is_some() {
-                    return Err(StaleConnection.into());
-                }
-                if !status.is_success() {
-                    bail!("MCP '{}' HTTP {status}", self.server);
-                }
                 let mut bytes = Vec::new();
                 let sse = content_type.contains("text/event-stream");
                 let mut event_start = 0;

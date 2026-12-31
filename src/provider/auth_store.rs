@@ -258,7 +258,7 @@ fn load_provider_accounts(map: &Map<String, Value>, provider: &str) -> ProviderA
     });
     if let Some(entry) = top_entry {
         if pa.profiles.is_empty() {
-            let name = entry.default_profile_name();
+            let name = unique_profile_name(&pa, &entry);
             pa.active = name.clone();
             pa.profiles.insert(name, entry);
         } else if !pa.active.is_empty() && pa.profiles.contains_key(&pa.active) {
@@ -280,7 +280,7 @@ fn load_provider_accounts(map: &Map<String, Value>, provider: &str) -> ProviderA
                 pa.active = name.clone();
                 pa.profiles.insert(name, entry);
             } else {
-                let name = unique_profile_name(&pa.profiles, &entry);
+                let name = unique_profile_name(&pa, &entry);
                 pa.active = name.clone();
                 pa.profiles.insert(name, entry);
             }
@@ -289,14 +289,16 @@ fn load_provider_accounts(map: &Map<String, Value>, provider: &str) -> ProviderA
     pa
 }
 
-fn unique_profile_name(existing: &BTreeMap<String, OAuthEntry>, entry: &OAuthEntry) -> String {
+fn unique_profile_name(existing: &ProviderAccounts, entry: &OAuthEntry) -> String {
+    let taken =
+        |name: &str| existing.profiles.contains_key(name) || existing.damaged.contains_key(name);
     let base = entry.default_profile_name();
-    if !existing.contains_key(&base) {
+    if !taken(&base) {
         return base;
     }
     if let Some(plan) = entry.plan_type() {
         let with_plan = format!("{base} ({plan})");
-        if !existing.contains_key(&with_plan) {
+        if !taken(&with_plan) {
             return with_plan;
         }
     }
@@ -310,13 +312,13 @@ fn unique_profile_name(existing: &BTreeMap<String, OAuthEntry>, entry: &OAuthEnt
             .rev()
             .collect();
         let with_id = format!("{base}#{suffix}");
-        if !existing.contains_key(&with_id) {
+        if !taken(&with_id) {
             return with_id;
         }
     }
     for n in 2..=999 {
         let candidate = format!("{base}-{n}");
-        if !existing.contains_key(&candidate) {
+        if !taken(&candidate) {
             return candidate;
         }
     }
@@ -343,7 +345,11 @@ fn store_provider_accounts(
         }
     }
     if let Some(old) = unusable {
-        map.insert(format!("{ACCOUNTS_KEY}_damaged"), old);
+        let mut backup = format!("{ACCOUNTS_KEY}_damaged");
+        while map.contains_key(&backup) {
+            backup.push('_');
+        }
+        map.insert(backup, old);
     }
     Ok(())
 }
@@ -444,15 +450,18 @@ impl AuthStore {
         let mut pa = load_provider_accounts(&map, canonical);
 
         let name = if let Some(raw) = explicit_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if raw == DAMAGED_SECTION && pa.damaged.contains_key(raw) {
+                bail!("Choose another account name; '{raw}' contains recovered data");
+            }
             raw.to_owned()
         } else if let Some(id) = entry.identity_key() {
             pa.profiles
                 .iter()
                 .find(|(_, existing)| existing.identity_key().as_ref() == Some(&id))
                 .map(|(k, _)| k.clone())
-                .unwrap_or_else(|| unique_profile_name(&pa.profiles, entry))
+                .unwrap_or_else(|| unique_profile_name(&pa, entry))
         } else {
-            unique_profile_name(&pa.profiles, entry)
+            unique_profile_name(&pa, entry)
         };
 
         pa.profiles.insert(name.clone(), entry.clone());
@@ -552,7 +561,9 @@ impl AuthStore {
         let canonical = canonical_provider_key(provider);
         let mut pa = load_provider_accounts(&map, canonical);
         let resolved_old = pa.resolve_name(old_trimmed, canonical)?;
-        if resolved_old != new_trimmed && pa.profiles.contains_key(new_trimmed) {
+        if resolved_old != new_trimmed
+            && (pa.profiles.contains_key(new_trimmed) || pa.damaged.contains_key(new_trimmed))
+        {
             bail!("Account '{new_trimmed}' already exists for {canonical}");
         }
         let entry = pa
@@ -1243,6 +1254,12 @@ mod tests {
             |store: &AuthStore| store.read_raw().unwrap()[ACCOUNTS_KEY]["codebuddy"].clone();
         assert_eq!(section(&store)["profiles"]["two"], broken);
         assert_eq!(section(&store)["note"], 7);
+        assert!(
+            store
+                .rename_account("codebuddy", "uno", "two")
+                .await
+                .is_err()
+        );
         let refused = store.switch_account("codebuddy", "two").await.unwrap_err();
         assert!(refused.to_string().contains("damaged"), "{refused}");
 
@@ -1257,6 +1274,14 @@ mod tests {
         assert_eq!(section(&store)["profiles"]["two"]["access"], "c");
         store.remove_account("codebuddy", "two").await.unwrap();
         assert!(section(&store).is_null());
+
+        let default = fresh.default_profile_name();
+        write(
+            serde_json::json!({"_accounts": {"codebuddy": {"profiles": {(default.clone()): broken}}}}),
+        );
+        let generated = store.save_account("codebuddy", None, &fresh).await.unwrap();
+        assert_ne!(generated, default);
+        assert_eq!(section(&store)["profiles"][&default], broken);
 
         for accounts in [
             serde_json::json!({"codebuddy": ["old"]}),
