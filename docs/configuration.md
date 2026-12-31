@@ -124,3 +124,16 @@ WantedBy=default.target
 ```
 
 Windows 下，从资源管理器右键“以管理员身份运行”且没有命令行参数时，如果系统已分配独立的旧控制台，程序会直接调用当前用户的 `wt.exe` 应用执行别名，在 Windows Terminal 新窗口打开同一工作目录。新进程确认终端和管理员权限后，原进程退出。别名不可用、路径含分号或 5 秒内未收到确认时，程序留在原控制台。已在终端中运行、带参数或重定向输入输出时不会切换窗口。设 `GAP_WINDOWS_TERMINAL=0` 可禁用此行为。终端窗口的选择不改变命令执行所用的 Shell。
+
+### 子代理模型的选择顺序
+
+每个任务显式指定的 `model` 优先。否则按角色从左到右选择首个非空值，忽略首尾空白。
+
+| 角色 | 运行时设置 | 环境变量（按优先级） | 回退 |
+| --- | --- | --- | --- |
+| Worker | `/worker-model` | `GAP_WORKER_MODEL` | 全局子代理设置 |
+| Explore | `/fast-model` | `GAP_FAST_MODEL`、`GAP_EXPLORE_MODEL` | 全局子代理设置 |
+| 全局子代理设置 | `/subagent-model` | `GAP_SUBAGENT_MODEL` | 当前父模型 |
+
+Worker 专属设置中的 `parent`（不区分大小写）直接使用父模型，跳过全局设置。
+通过 `/subagent-model status` 查看各角色的默认值及来源。自定义提供商会为未限定的模型名补上父模型的端点。

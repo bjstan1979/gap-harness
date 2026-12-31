@@ -453,45 +453,107 @@ fn parse_batch(args: &Value) -> Result<ParsedBatch> {
     })
 }
 
-pub fn resolve_fast_model(runtime_fast: Option<&str>) -> Option<String> {
-    if let Some(m) = runtime_fast.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(m.to_owned());
+#[derive(Clone, Copy)]
+pub(super) struct ModelOverrides<'a> {
+    pub global: Option<&'a str>,
+    pub worker: Option<&'a str>,
+    pub fast: Option<&'a str>,
+}
+
+impl ModelOverrides<'_> {
+    pub(super) fn resolve(self, role: SubagentMode, parent: &str) -> (String, &'static str) {
+        self.resolve_with(role, parent, |key| std::env::var(key).ok())
     }
-    for key in ["GAP_FAST_MODEL", "GAP_EXPLORE_MODEL"] {
-        if let Ok(v) = std::env::var(key) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
+
+    fn resolve_with(
+        self,
+        role: SubagentMode,
+        parent: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> (String, &'static str) {
+        fn clean(v: Option<&str>) -> Option<String> {
+            v.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }
+        let setting = |key| clean(env(key).as_deref());
+        match role {
+            SubagentMode::Worker => {
+                if let Some(m) = clean(self.worker) {
+                    return if m.eq_ignore_ascii_case("parent") {
+                        (parent.into(), "parent (/worker-model)")
+                    } else {
+                        (m, "custom (/worker-model)")
+                    };
+                }
+                if let Some(m) = setting("GAP_WORKER_MODEL") {
+                    return if m.eq_ignore_ascii_case("parent") {
+                        (parent.into(), "env (GAP_WORKER_MODEL=parent)")
+                    } else {
+                        (m, "env (GAP_WORKER_MODEL)")
+                    };
+                }
             }
+            SubagentMode::Explore => {
+                if let Some(m) = clean(self.fast) {
+                    return (m, "custom (/fast-model)");
+                }
+                if let Some(m) = setting("GAP_FAST_MODEL") {
+                    return (m, "env (GAP_FAST_MODEL)");
+                }
+                if let Some(m) = setting("GAP_EXPLORE_MODEL") {
+                    return (m, "env (GAP_EXPLORE_MODEL)");
+                }
+            }
+            SubagentMode::Root => {}
         }
+        if let Some(m) = clean(self.global) {
+            return (
+                m,
+                if role == SubagentMode::Root {
+                    "custom (/subagent-model)"
+                } else {
+                    "global (/subagent-model)"
+                },
+            );
+        }
+        if let Some(m) = setting("GAP_SUBAGENT_MODEL") {
+            return (m, "env (GAP_SUBAGENT_MODEL)");
+        }
+        (parent.into(), "active model")
     }
-    None
 }
 
-pub fn resolve_worker_model(runtime_worker: Option<&str>) -> Option<String> {
-    if let Some(m) = runtime_worker.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(m.to_owned());
-    }
-    if let Ok(v) = std::env::var("GAP_WORKER_MODEL") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-    None
-}
-
-pub fn resolve_subagent_model(runtime_subagent: Option<&str>) -> Option<String> {
-    if let Some(m) = runtime_subagent.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(m.to_owned());
-    }
-    if let Ok(v) = std::env::var("GAP_SUBAGENT_MODEL") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
-    }
-    None
+#[test]
+fn role_overrides_precede_global_and_report_the_selected_source() {
+    let settings = ModelOverrides {
+        global: Some(" global "),
+        worker: Some(" Parent "),
+        fast: Some(" "),
+    };
+    let env = |key: &str| match key {
+        "GAP_FAST_MODEL" => Some(" ".into()),
+        "GAP_EXPLORE_MODEL" => Some(" legacy ".into()),
+        _ => Some("other".into()),
+    };
+    assert_eq!(
+        settings.resolve_with(SubagentMode::Worker, "main", env),
+        ("main".into(), "parent (/worker-model)")
+    );
+    assert_eq!(
+        settings.resolve_with(SubagentMode::Explore, "main", env),
+        ("legacy".into(), "env (GAP_EXPLORE_MODEL)")
+    );
+    assert_eq!(
+        settings.resolve_with(SubagentMode::Explore, "main", |_| None),
+        ("global".into(), "global (/subagent-model)")
+    );
+    assert_eq!(
+        settings
+            .resolve_with(SubagentMode::Explore, "main", |_| Some("fast".into()))
+            .0,
+        "fast"
+    );
 }
 
 fn qualify_for_parent(chosen: String, parent: &ParentSubagentCtx) -> String {
@@ -511,23 +573,12 @@ fn pick_model(spec: &SubagentSpec, parent: &ParentSubagentCtx) -> String {
             return qualify_for_parent(trimmed.to_owned(), parent);
         }
     }
-    if spec.mode == SubagentMode::Worker
-        && let Some(wm) = resolve_worker_model(parent.parent_worker_model.as_deref())
-    {
-        if wm.eq_ignore_ascii_case("parent") {
-            return parent.parent_model.clone();
-        }
-        return qualify_for_parent(wm, parent);
-    }
-    if spec.mode == SubagentMode::Explore
-        && let Some(fast) = resolve_fast_model(parent.parent_fast_model.as_deref())
-    {
-        return qualify_for_parent(fast, parent);
-    }
-    if let Some(sub) = resolve_subagent_model(parent.parent_subagent_model.as_deref()) {
-        return qualify_for_parent(sub, parent);
-    }
-    parent.parent_model.clone()
+    let overrides = ModelOverrides {
+        global: parent.parent_subagent_model.as_deref(),
+        worker: parent.parent_worker_model.as_deref(),
+        fast: parent.parent_fast_model.as_deref(),
+    };
+    qualify_for_parent(overrides.resolve(spec.mode, &parent.parent_model).0, parent)
 }
 
 /// Resolve explicit task > environment > parent without an adaptive effort tier.
