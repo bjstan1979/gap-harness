@@ -1,11 +1,10 @@
 //! Server-sent events of a model response.
-use eventsource_stream::{EventStream, Eventsource};
+use eventsource_stream2::{EventStream, Eventsource};
 use futures::{Stream, StreamExt};
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
-/// `eventsource-stream` 0.2.3 panics on the byte order mark that the format
-/// allows at the start of a stream (RUSTSEC-2026-0733, no fixed release).
+/// Coalesce a split UTF-8 BOM before the SSE parser sees the first chunk.
 pub(super) fn events<B, E>(
     stream: impl Stream<Item = Result<B, E>> + Unpin,
 ) -> EventStream<impl Stream<Item = Result<Vec<u8>, E>> + Unpin>
