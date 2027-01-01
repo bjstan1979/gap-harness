@@ -149,9 +149,17 @@ impl Stream {
                 done["error"] = json!("Supervisor timeout");
             }
         }
-        for (key, n) in COUNTERS.into_iter().zip(turn.usage) {
-            done["usage"][key] = json!(n);
-        }
+        let parent_usage = crate::provider::types::Usage {
+            input_tokens: turn.usage[1],
+            output_tokens: turn.usage[2],
+            cached_tokens: turn.usage[3],
+            cached_tokens_reported: false,
+        };
+        done["usage"] = crate::headless::build_done_usage(
+            &parent_usage,
+            turn.usage[0],
+            turn.telemetry.as_ref(),
+        );
         if let Some(mut t) = turn.telemetry {
             if turn.restarts > 0 {
                 let wall = self.started.elapsed().as_secs_f64();
@@ -191,7 +199,12 @@ fn merge(total: &mut Option<Value>, next: Value) {
         "parent_tool_requests",
         "parent_solo_requests",
         "parent_tool_calls",
+        "shell_nonzero_exits",
         "subagent_requests",
+        "subagent_successful_requests",
+        "subagent_input_tokens",
+        "subagent_cached_tokens",
+        "subagent_output_tokens",
         "total_input_tokens",
         "total_cached_tokens",
         "total_output_tokens",

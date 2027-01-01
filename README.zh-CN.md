@@ -210,7 +210,7 @@ git worktree remove ../wt-a && git worktree remove ../wt-b
 
 - **单轮结果**：`--json --result-only` 配合 `-p` 或 `--recover` 使用，不能与 `--stay` 同用。正常结束时 stdout 只有一条 `done`，包含 `sessionId`、`status`、答复 `text` 和累计 `usage`。启动或恢复失败时返回非零退出码和带 `error` 的失败结果，参数用法错误返回 2。父进程应同时检查退出码和结果。
 - **工具内调用**：Shell 工具会设置 `GAP_HARNESS_EXE` 指向当前程序。Bash 可用 `"$GAP_HARNESS_EXE"`，PowerShell 用 `& $env:GAP_HARNESS_EXE`，CMD 用 `"%GAP_HARNESS_EXE%"`。
-- **用量**：`usage` 包含 `requests`、`inputTokens`、`outputTokens`、`cachedTokens`，统计该进程本轮的全部请求和自动压缩（不含失败请求和子进程）。逐请求的 JSON `usage` 事件还包含 `cachedTokensReported`，为 `false` 时表示服务端未回报缓存量。
+- **用量**：`done.usage` 包含 `requests`、`inputTokens`、`outputTokens`、`cachedTokens`，统计本轮主代理、自动压缩与进程内子代理的总用量（不含失败请求和外部独立子进程）；当本轮调用了子代理时，还会附带 `parent` 与 `subagents` 拆分字段。逐请求的 JSON `usage` 事件还包含 `cachedTokensReported`，为 `false` 时表示服务端未回报缓存量。
 - **取消**：中止父 Agent 或命令超时，会逐层停止子 Agent 及其前台命令，每深一层等待时间减半。被停止的子会话可用 `-C <目录> --session <id> --recover` 续跑。需要随本轮取消的后台子 Agent 可配合下文的 `lifecycle: "linked"`。
 - **耗时**：前台 `bash` 默认 120 秒（依赖安装默认 600 秒、下载/克隆默认 1200 秒），单条最长 1200 秒；更长的子任务请放进 `bg_task`。
 

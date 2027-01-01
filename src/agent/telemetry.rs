@@ -16,6 +16,8 @@ pub struct RequestSpan {
     pub ws_delta: Option<bool>,
     pub reasoning_tokens: Option<u64>,
     pub actor: String,
+    is_subagent: bool,
+    succeeded: bool,
     pub model: String,
     pub effort: Option<String>,
     pub started_ms: u64,
@@ -34,6 +36,8 @@ impl RequestSpan {
     fn summary(&self) -> Value {
         let mut row = json!({
             "actor": self.actor,
+            "is_subagent": self.is_subagent,
+            "succeeded": self.succeeded,
             "model": self.model,
             "effort": self.effort,
             "started_ms": self.started_ms,
@@ -162,7 +166,13 @@ impl TelemetryHub {
             .push(row);
     }
 
-    pub fn begin_span(&self, actor: String, model: String, effort: Option<String>) -> SpanGuard {
+    pub fn begin_span(
+        &self,
+        is_subagent: bool,
+        actor: String,
+        model: String,
+        effort: Option<String>,
+    ) -> SpanGuard {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.in_flight = g.in_flight.saturating_add(1);
         if g.in_flight > g.peak_concurrent {
@@ -172,6 +182,7 @@ impl TelemetryHub {
         SpanGuard {
             hub: self.clone(),
             turn_gen: g.turn_gen,
+            is_subagent,
             actor,
             model,
             effort,
@@ -197,18 +208,23 @@ impl TelemetryHub {
         }
         let wall_s = g.origin.elapsed().as_secs_f64();
         let total_requests = g.spans.len() as u64;
-        let parent_requests = g.spans.iter().filter(|s| s.actor == "root").count() as u64;
+        let parent_requests = g.spans.iter().filter(|s| !s.is_subagent).count() as u64;
         let subagent_requests = total_requests.saturating_sub(parent_requests);
         let parent_batches = g
             .spans
             .iter()
-            .filter(|s| s.actor == "root" && s.tool_calls > 0);
+            .filter(|s| !s.is_subagent && s.tool_calls > 0);
         let parent_tool_requests = parent_batches.clone().count();
         let parent_solo_requests = parent_batches.clone().filter(|s| s.tool_calls == 1).count();
         let parent_tool_calls: usize = parent_batches.map(|s| s.tool_calls).sum();
         let total_input: u64 = g.spans.iter().map(|s| s.input_tokens).sum();
         let total_cached: u64 = g.spans.iter().map(|s| s.cached_tokens).sum();
         let total_output: u64 = g.spans.iter().map(|s| s.output_tokens).sum();
+        // Keep failed spans for diagnostics, but exclude them from done.usage.
+        let successful = g.spans.iter().filter(|s| s.is_subagent && s.succeeded);
+        let subagent_input: u64 = successful.clone().map(|s| s.input_tokens).sum();
+        let subagent_cached: u64 = successful.clone().map(|s| s.cached_tokens).sum();
+        let subagent_output: u64 = successful.clone().map(|s| s.output_tokens).sum();
         let total_retries: u64 = g
             .spans
             .iter()
@@ -255,6 +271,10 @@ impl TelemetryHub {
             "parent_tool_calls": parent_tool_calls,
             "shell_nonzero_exits": g.shell_nonzero_exits,
             "subagent_requests": subagent_requests,
+            "subagent_successful_requests": successful.count(),
+            "subagent_input_tokens": subagent_input,
+            "subagent_cached_tokens": subagent_cached,
+            "subagent_output_tokens": subagent_output,
             "total_input_tokens": total_input,
             "total_cached_tokens": total_cached,
             "total_output_tokens": total_output,
@@ -281,6 +301,7 @@ impl TelemetryHub {
 pub struct SpanGuard {
     hub: TelemetryHub,
     turn_gen: u64,
+    is_subagent: bool,
     actor: String,
     model: String,
     effort: Option<String>,
@@ -334,6 +355,7 @@ impl SpanGuard {
         cached_tokens: u64,
         output_tokens: u64,
         tool_calls: usize,
+        succeeded: bool,
     ) {
         self.finished = true;
         let mut g = self.hub.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -351,6 +373,8 @@ impl SpanGuard {
             ws_delta: self.ws_delta,
             reasoning_tokens: self.reasoning_tokens,
             actor: self.actor.clone(),
+            is_subagent: self.is_subagent,
+            succeeded,
             model: self.model.clone(),
             effort: self.effort.clone(),
             started_ms: self.started_ms,
@@ -392,7 +416,7 @@ mod tests {
     fn failed_events_and_backoff_are_excluded_from_success_latency() {
         let hub = TelemetryHub::new();
         for success in [true, false] {
-            let mut span = hub.begin_span("root".into(), "mock".into(), None);
+            let mut span = hub.begin_span(false, "root".into(), "mock".into(), None);
             span.attempts.push(Attempt {
                 duration_ms: 5030,
                 first_event_ms: Some(110),
@@ -410,7 +434,7 @@ mod tests {
                     connections: vec![],
                 });
             }
-            span.finish(0, 0, 0, 0);
+            span.finish(0, 0, 0, 0, success);
         }
         let rows = &hub.summary_json().unwrap()["request_spans"];
         let n = &rows[0]["network"];
@@ -427,7 +451,7 @@ mod tests {
     fn request_spans_preserve_zero_and_clear_stale_retry_metadata() {
         let hub = TelemetryHub::new();
         for retry in [false, true] {
-            let mut s = hub.begin_span("root".into(), "test".into(), None);
+            let mut s = hub.begin_span(false, "root".into(), "test".into(), None);
             s.transport = Some("ws");
             s.ws_delta = Some(true);
             s.codex_timing = Some(json!({"sent_ms":1}));
@@ -437,7 +461,7 @@ mod tests {
                 s.record_retry("retry");
                 s.transport = Some("sse");
             }
-            s.finish(10, 0, 2, 1);
+            s.finish(10, 0, 2, 1, true);
         }
         let summary = hub.summary_json().unwrap();
         let rows = &summary["request_spans"];
@@ -457,8 +481,8 @@ mod tests {
     fn parent_batch_counts_exclude_worker_and_final_answer() {
         let hub = TelemetryHub::new();
         for (actor, calls) in [("root", 1), ("root", 3), ("worker", 1), ("root", 0)] {
-            hub.begin_span(actor.into(), "test".into(), None)
-                .finish(0, 0, 0, calls);
+            hub.begin_span(actor == "worker", actor.into(), "test".into(), None)
+                .finish(0, 0, 0, calls, true);
         }
         let summary = hub.summary_json().unwrap();
         assert_eq!(summary["parent_tool_requests"], 2);
@@ -469,17 +493,30 @@ mod tests {
     #[test]
     fn telemetry_tracks_concurrency_and_aggregates_spans() {
         let hub = TelemetryHub::new();
-        let mut s1 = hub.begin_span("root".into(), "gpt-6.2-sol".into(), Some("medium".into()));
-        let mut s2 = hub.begin_span("worker-a".into(), "gpt-6.2-sol".into(), Some("low".into()));
+        let mut s1 = hub.begin_span(
+            false,
+            "root".into(),
+            "gpt-6.2-sol".into(),
+            Some("medium".into()),
+        );
+        let mut s2 = hub.begin_span(
+            true,
+            "worker-a".into(),
+            "gpt-6.2-sol".into(),
+            Some("low".into()),
+        );
         s1.mark_first_event();
         s2.mark_first_event();
-        s1.finish(1000, 500, 200, 1);
-        s2.finish(800, 400, 300, 2);
+        s1.finish(1000, 500, 200, 1, true);
+        s2.finish(800, 400, 300, 2, true);
 
         let summary = hub.summary_json().unwrap();
         assert_eq!(summary["total_requests"], 2);
         assert_eq!(summary["parent_requests"], 1);
         assert_eq!(summary["subagent_requests"], 1);
+        assert_eq!(summary["subagent_input_tokens"], 800);
+        assert_eq!(summary["subagent_cached_tokens"], 400);
+        assert_eq!(summary["subagent_output_tokens"], 300);
         assert_eq!(summary["total_output_tokens"], 500);
         assert_eq!(summary["peak_concurrent_streams"], 2);
     }
@@ -487,19 +524,19 @@ mod tests {
     #[test]
     fn reset_turn_ignores_stale_span_guards_from_prior_turn() {
         let hub = TelemetryHub::new();
-        let stale_finish = hub.begin_span("root".into(), "gpt-6.2-sol".into(), None);
-        let stale_drop = hub.begin_span("worker-a".into(), "gpt-6.2-sol".into(), None);
+        let stale_finish = hub.begin_span(false, "root".into(), "gpt-6.2-sol".into(), None);
+        let stale_drop = hub.begin_span(true, "worker-a".into(), "gpt-6.2-sol".into(), None);
 
         hub.reset_turn();
-        let active = hub.begin_span("root".into(), "gpt-6.2-sol".into(), None);
+        let active = hub.begin_span(false, "root".into(), "gpt-6.2-sol".into(), None);
 
         // Prior-turn guards finishing or dropping must not pollute the new turn.
-        stale_finish.finish(999, 0, 999, 5);
+        stale_finish.finish(999, 0, 999, 5, true);
         drop(stale_drop);
 
-        let concurrent = hub.begin_span("worker-b".into(), "gpt-6.2-sol".into(), None);
-        active.finish(100, 50, 40, 1);
-        concurrent.finish(80, 20, 30, 0);
+        let concurrent = hub.begin_span(true, "worker-b".into(), "gpt-6.2-sol".into(), None);
+        active.finish(100, 50, 40, 1, true);
+        concurrent.finish(80, 20, 30, 0, true);
 
         let summary = hub.summary_json().unwrap();
         assert_eq!(summary["total_requests"], 2);
@@ -510,11 +547,16 @@ mod tests {
     #[test]
     fn telemetry_records_retries_and_last_retry_note() {
         let hub = TelemetryHub::new();
-        let mut s = hub.begin_span("root".into(), "gpt-6.2-sol".into(), Some("high".into()));
+        let mut s = hub.begin_span(
+            false,
+            "root".into(),
+            "gpt-6.2-sol".into(),
+            Some("high".into()),
+        );
         s.mark_first_event();
         s.record_retry("Stream interrupted (Empty model response); retry 1/1 in 500 ms");
         assert_eq!(s.ttft_ms(), None);
-        s.finish(1000, 900, 24, 0);
+        s.finish(1000, 900, 24, 0, true);
 
         let summary = hub.summary_json().unwrap();
         assert_eq!(summary["retries"], 1);
@@ -529,8 +571,12 @@ mod tests {
     fn telemetry_preserves_retries_from_aborted_in_flight_spans() {
         let hub = TelemetryHub::new();
         {
-            let mut aborted =
-                hub.begin_span("root".into(), "gpt-6.2-sol".into(), Some("high".into()));
+            let mut aborted = hub.begin_span(
+                false,
+                "root".into(),
+                "gpt-6.2-sol".into(),
+                Some("high".into()),
+            );
             aborted.record_retry("Stream interrupted (server_error); retry 1/6 in 995 ms");
             aborted.record_retry("Stream interrupted (server_error); retry 2/6 in 1800 ms");
             // Dropped without calling finish() (simulates user cancel mid-retry).

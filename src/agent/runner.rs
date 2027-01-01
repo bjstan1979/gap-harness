@@ -1747,6 +1747,7 @@ impl AgentRuntime {
         const MAX_EARLY_TASKS: usize = 16;
 
         let mut span = self.telemetry.begin_span(
+            self.subagent_mode != SubagentMode::Root,
             self.actor_name.clone(),
             req.model.clone(),
             req.reasoning_effort.clone(),
@@ -1918,6 +1919,7 @@ impl AgentRuntime {
                             step_usage.cached_tokens,
                             step_usage.output_tokens,
                             out.tool_calls.len(),
+                            matches!(end, StepEnd::Finished),
                         );
                         let tail = filter.finish(&self.plugins);
                         if !tail.is_empty() {

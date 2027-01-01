@@ -504,6 +504,46 @@ pub fn startup_failure(session_id: Option<&str>, err: &anyhow::Error) {
     );
 }
 
+pub(crate) fn build_done_usage(
+    parent: &Usage,
+    parent_requests: u64,
+    telemetry: Option<&Value>,
+) -> Value {
+    let sub_requests = telemetry
+        .and_then(|t| t["subagent_successful_requests"].as_u64())
+        .unwrap_or(0);
+    let sub_input = telemetry
+        .and_then(|t| t["subagent_input_tokens"].as_u64())
+        .unwrap_or(0);
+    let sub_output = telemetry
+        .and_then(|t| t["subagent_output_tokens"].as_u64())
+        .unwrap_or(0);
+    let sub_cached = telemetry
+        .and_then(|t| t["subagent_cached_tokens"].as_u64())
+        .unwrap_or(0);
+    let mut usage = json!({
+        "requests": parent_requests.saturating_add(sub_requests),
+        "inputTokens": parent.input_tokens.saturating_add(sub_input),
+        "outputTokens": parent.output_tokens.saturating_add(sub_output),
+        "cachedTokens": parent.cached_tokens.saturating_add(sub_cached),
+    });
+    if telemetry.is_some_and(|t| t["subagent_requests"].as_u64().unwrap_or(0) > 0) {
+        usage["parent"] = json!({
+            "requests": parent_requests,
+            "inputTokens": parent.input_tokens,
+            "outputTokens": parent.output_tokens,
+            "cachedTokens": parent.cached_tokens,
+        });
+        usage["subagents"] = json!({
+            "requests": sub_requests,
+            "inputTokens": sub_input,
+            "outputTokens": sub_output,
+            "cachedTokens": sub_cached,
+        });
+    }
+    usage
+}
+
 fn print_done(
     session_id: Option<&str>,
     status: RunStatus,
@@ -514,18 +554,14 @@ fn print_done(
     telemetry: Option<Value>,
 ) {
     let answered = matches!(status, RunStatus::Completed | RunStatus::BudgetExhausted);
+    let usage = build_done_usage(total, requests, telemetry.as_ref());
     let mut done = json!({
         "type": "done",
         "aborted": status != RunStatus::Completed,
         "status": status,
         "sessionId": session_id,
         "text": if answered { answer } else { "" },
-        "usage": {
-            "requests": requests,
-            "inputTokens": total.input_tokens,
-            "outputTokens": total.output_tokens,
-            "cachedTokens": total.cached_tokens
-        }
+        "usage": usage,
     });
     if let Some(t) = telemetry {
         done["telemetry"] = t;
@@ -540,6 +576,43 @@ fn print_done(
 mod tests {
     use super::*;
     use std::future::{pending, ready};
+
+    #[test]
+    fn done_usage_aggregates_subagents_and_splits_breakdown() {
+        let parent = Usage {
+            input_tokens: 1000,
+            output_tokens: 200,
+            cached_tokens: 800,
+            cached_tokens_reported: true,
+        };
+        // Without subagents: exact 4-key object (backward compatible).
+        let single = build_done_usage(&parent, 3, Some(&json!({"subagent_requests": 0})));
+        assert_eq!(
+            single,
+            json!({
+                "requests": 3,
+                "inputTokens": 1000,
+                "outputTokens": 200,
+                "cachedTokens": 800,
+            })
+        );
+        // With subagents: top-level is total (parent + subagents) with parent/subagents split.
+        let telemetry = json!({
+            "subagent_requests": 6,
+            "subagent_successful_requests": 5,
+            "subagent_input_tokens": 2500,
+            "subagent_output_tokens": 600,
+            "subagent_cached_tokens": 2000,
+        });
+        let combined = build_done_usage(&parent, 3, Some(&telemetry));
+        assert_eq!(combined["requests"], 8);
+        assert_eq!(combined["inputTokens"], 3500);
+        assert_eq!(combined["outputTokens"], 800);
+        assert_eq!(combined["cachedTokens"], 2800);
+        assert_eq!(combined["parent"]["inputTokens"], 1000);
+        assert_eq!(combined["subagents"]["inputTokens"], 2500);
+        assert_eq!(combined["subagents"]["requests"], 5);
+    }
 
     #[tokio::test]
     async fn failed_ctrl_c_registration_leaves_other_stop_branches_live() {

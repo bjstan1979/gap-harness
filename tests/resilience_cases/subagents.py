@@ -68,6 +68,25 @@ def done_reports_what_the_whole_run_used(lab):
 
 
 @case
+def subagent_usage_uses_role_and_excludes_failed_requests(lab):
+    parent = dict(requests=2, inputTokens=220, outputTokens=11, cachedTokens=100)
+    child = dict(requests=1, inputTokens=50, outputTokens=3, cachedTokens=20)
+    for supervised in (False, True):
+        for failed in (False, True):
+            name = "worker" if failed else "root"
+            task = call("subagent", tasks=[dict(name=name, mode="explore", prompt="look")])
+            reply = (400, "bad request") if failed else [text("child"), spent(50, 3, 20)]
+            proc = lab.run([[task, spent(100, 5, 40)], reply, [text("done"), spent(120, 6, 60)]],
+                           supervise=supervised, extra=["--json"] if supervised else [],
+                           sid=f"usage-{int(supervised)}-{name}")
+            result = json.loads(proc.stdout.splitlines()[-1])
+            assert result["telemetry"]["subagent_requests"] == 1, result
+            expected = {k: 0 for k in child} if failed else child
+            totals = {k: parent[k] + expected[k] for k in parent}
+            assert result["usage"] == dict(totals, parent=parent, subagents=expected), result["usage"]
+
+
+@case
 def result_only_emits_a_single_done_event(lab):
     """--json --result-only keeps stdout to one line, errors visible for callers."""
     proc = lab.run([[bash("true"), spent(100, 5)], [text("DONE"), spent(120, 6)]],
