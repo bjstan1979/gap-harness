@@ -1,9 +1,13 @@
-//! User-defined endpoints speaking the OpenAI Chat Completions protocol.
+//! User-defined endpoints speaking OpenAI Chat Completions or Anthropic Messages.
 //!
 //! `~/.gap-harness/providers.json` names the endpoints; a model is addressed as
 //! `<endpoint>/<model>`. The file is read again for every request, so an edit
 //! takes effect without a restart.
 use crate::model_default::{THINKING_LEVELS, clamp_to};
+use crate::provider::anthropic_wire::{
+    DEFAULT_ANTHROPIC_MAX_TOKENS, DEFAULT_ANTHROPIC_VERSION, build_anthropic_messages_body,
+    parse_anthropic_sse_stream,
+};
 use crate::provider::chat_wire::{build_openai_completions_body, parse_openai_sse_stream};
 use crate::provider::types::{ChatMessage, ChatRequest, ModelInfo, ProviderKind, StreamEvent};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -32,10 +36,22 @@ struct RawConfig {
     providers: BTreeMap<String, RawEndpoint>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Protocol {
+    #[default]
+    #[serde(alias = "openai-completions", alias = "chat")]
+    OpenAi,
+    #[serde(alias = "anthropic-messages")]
+    Anthropic,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEndpoint {
     base_url: String,
+    #[serde(default)]
+    protocol: Protocol,
     api_key: Option<String>,
     api_key_env: Option<String>,
     #[serde(default)]
@@ -48,6 +64,7 @@ struct RawEndpoint {
 #[derive(Debug, Clone)]
 struct Endpoint {
     base_url: String,
+    protocol: Protocol,
     api_key: Option<String>,
     api_key_env: Option<String>,
     headers: BTreeMap<String, String>,
@@ -134,6 +151,18 @@ fn effort_fields(level: &str) -> Fields {
         return Fields::new();
     }
     Fields::from_iter([("reasoning_effort".into(), json!(level))])
+}
+
+fn anthropic_effort_fields(level: &str) -> Fields {
+    let thinking = match level {
+        "off" => json!({ "type": "disabled" }),
+        "minimal" | "low" => json!({ "type": "enabled", "budget_tokens": 2048 }),
+        "medium" => json!({ "type": "enabled", "budget_tokens": 8192 }),
+        "high" => json!({ "type": "enabled", "budget_tokens": 16384 }),
+        "xhigh" | "max" => json!({ "type": "enabled", "budget_tokens": 32768 }),
+        _ => return Fields::new(),
+    };
+    Fields::from_iter([("thinking".into(), thinking)])
 }
 
 fn check_fields(fields: &Fields) -> Result<()> {
@@ -256,10 +285,14 @@ impl Endpoint {
             "this name belongs to a built-in provider"
         );
         let base_url = raw.base_url.trim().trim_end_matches('/');
-        let base_url = base_url
-            .strip_suffix("/chat/completions")
-            .unwrap_or(base_url)
-            .to_owned();
+        let base_url = match raw.protocol {
+            Protocol::OpenAi => base_url.strip_suffix("/chat/completions").unwrap_or(base_url),
+            Protocol::Anthropic => base_url
+                .strip_suffix("/v1/messages")
+                .or_else(|| base_url.strip_suffix("/messages"))
+                .unwrap_or(base_url),
+        }
+        .to_owned();
         ensure!(
             base_url.starts_with("http://") || base_url.starts_with("https://"),
             "base_url must start with http:// or https://"
@@ -284,6 +317,7 @@ impl Endpoint {
             .transpose()?;
         let endpoint = Self {
             base_url,
+            protocol: raw.protocol,
             api_key: raw.api_key,
             api_key_env: raw.api_key_env,
             headers: raw.headers,
@@ -292,6 +326,32 @@ impl Endpoint {
         };
         endpoint.extra_headers()?;
         Ok(endpoint)
+    }
+
+    fn chat_url(&self) -> String {
+        match self.protocol {
+            Protocol::OpenAi => format!("{}/chat/completions", self.base_url),
+            Protocol::Anthropic => {
+                if self.base_url.ends_with("/v1") {
+                    format!("{}/messages", self.base_url)
+                } else {
+                    format!("{}/v1/messages", self.base_url)
+                }
+            }
+        }
+    }
+
+    fn models_url(&self) -> String {
+        match self.protocol {
+            Protocol::OpenAi => format!("{}/models", self.base_url),
+            Protocol::Anthropic => {
+                if self.base_url.ends_with("/v1") {
+                    format!("{}/models", self.base_url)
+                } else {
+                    format!("{}/v1/models", self.base_url)
+                }
+            }
+        }
     }
 
     fn extra_headers(&self) -> Result<HeaderMap> {
@@ -319,11 +379,27 @@ impl Endpoint {
             None => self.api_key.clone(),
         };
         let mut headers = HeaderMap::new();
-        if let Some(key) = key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-            let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
-                .map_err(|_| anyhow!("{name}: the API key contains invalid characters"))?;
-            value.set_sensitive(true);
-            headers.insert(AUTHORIZATION, value);
+        match self.protocol {
+            Protocol::OpenAi => {
+                if let Some(key) = key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                    let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+                        .map_err(|_| anyhow!("{name}: the API key contains invalid characters"))?;
+                    value.set_sensitive(true);
+                    headers.insert(AUTHORIZATION, value);
+                }
+            }
+            Protocol::Anthropic => {
+                headers.insert(
+                    HeaderName::from_static("anthropic-version"),
+                    HeaderValue::from_static(DEFAULT_ANTHROPIC_VERSION),
+                );
+                if let Some(key) = key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                    let mut value = HeaderValue::from_str(key)
+                        .map_err(|_| anyhow!("{name}: the API key contains invalid characters"))?;
+                    value.set_sensitive(true);
+                    headers.insert(HeaderName::from_static("x-api-key"), value);
+                }
+            }
         }
         headers.extend(self.extra_headers()?);
         Ok(headers)
@@ -383,10 +459,14 @@ impl Route<'_> {
         self.pick(|s| s.efforts.clone())
             .map(|e| e.0)
             .unwrap_or_else(|| {
+                let mapper = match self.endpoint.protocol {
+                    Protocol::OpenAi => effort_fields,
+                    Protocol::Anthropic => anthropic_effort_fields,
+                };
                 THINKING_LEVELS
                     .iter()
                     .copied()
-                    .map(|l| (l.to_owned(), effort_fields(l)))
+                    .map(|l| (l.to_owned(), mapper(l)))
                     .collect()
             })
     }
@@ -413,15 +493,24 @@ impl Route<'_> {
         let effort = req.reasoning_effort.take();
         req.model = self.id.to_owned();
 
-        let mut body = build_openai_completions_body(&req, replay);
-        let cache_key = req.effective_prompt_cache_key().trim();
-        if self.pick(|s| s.prompt_cache_key).unwrap_or(true) && !cache_key.is_empty() {
-            body["prompt_cache_key"] = json!(cache_key);
-        }
-        if let Some(n) = max_tokens {
-            let field = self.pick(|s| s.max_tokens_field.clone());
-            body[field.as_deref().unwrap_or("max_tokens")] = json!(n);
-        }
+        let mut body = match self.endpoint.protocol {
+            Protocol::OpenAi => {
+                let mut body = build_openai_completions_body(&req, replay);
+                let cache_key = req.effective_prompt_cache_key().trim();
+                if self.pick(|s| s.prompt_cache_key).unwrap_or(true) && !cache_key.is_empty() {
+                    body["prompt_cache_key"] = json!(cache_key);
+                }
+                if let Some(n) = max_tokens {
+                    let field = self.pick(|s| s.max_tokens_field.clone());
+                    body[field.as_deref().unwrap_or("max_tokens")] = json!(n);
+                }
+                body
+            }
+            Protocol::Anthropic => {
+                let effective_max = max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+                build_anthropic_messages_body(&req, effective_max, replay)
+            }
+        };
         for spec in [&self.endpoint.defaults, &self.spec] {
             if let Some(fields) = &spec.extra_body {
                 merge_patch(&mut body, fields);
@@ -435,6 +524,24 @@ impl Route<'_> {
             let level = clamp_to(&self.levels(), effort);
             if let Some((_, fields)) = self.efforts().iter().find(|(l, _)| *l == level) {
                 merge_patch(&mut body, fields);
+            }
+        }
+        if self.endpoint.protocol == Protocol::Anthropic
+            && let Some(budget) = body
+                .get("thinking")
+                .and_then(|t| t.get("budget_tokens"))
+                .and_then(Value::as_u64)
+            && let Some(cur_max) = body.get("max_tokens").and_then(Value::as_u64)
+            && cur_max <= budget
+        {
+            let needed = budget.saturating_add(4096);
+            let target = match limit {
+                Some(cap) => needed.min(cap as u64),
+                None => needed,
+            };
+            body["max_tokens"] = json!(target);
+            if target <= budget && target > 1024 {
+                body["thinking"]["budget_tokens"] = json!(target - 1024);
             }
         }
         body
@@ -560,7 +667,7 @@ impl CustomProvider {
         let hint = "list the models in providers.json instead";
         let resp = self
             .http
-            .get(format!("{}/models", endpoint.base_url))
+            .get(endpoint.models_url())
             .headers(endpoint.request_headers(name)?)
             .timeout(Duration::from_secs(8))
             .send()
@@ -605,7 +712,7 @@ impl CustomProvider {
         if let Some(probe) = probe {
             probe.observe(&body);
         }
-        let url = format!("{}/chat/completions", route.endpoint.base_url);
+        let url = route.endpoint.chat_url();
         let resp = self
             .http
             .post(&url)
@@ -636,7 +743,10 @@ impl CustomProvider {
                 route.name
             );
         }
-        parse_openai_sse_stream(resp, tx, route.name).await
+        match route.endpoint.protocol {
+            Protocol::OpenAi => parse_openai_sse_stream(resp, tx, route.name).await,
+            Protocol::Anthropic => parse_anthropic_sse_stream(resp, tx, route.name).await,
+        }
     }
 }
 

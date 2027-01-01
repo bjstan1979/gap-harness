@@ -1,3 +1,4 @@
+mod anthropic_wire;
 pub mod auth_store;
 pub(crate) mod cache_trace;
 mod chat_wire;

@@ -1,6 +1,6 @@
-# 自定义 OpenAI 兼容端点
+# 自定义 OpenAI / Anthropic 兼容端点
 
-`custom` 提供商可以接入任何实现 OpenAI Chat Completions 协议（`POST /chat/completions`，SSE 流式，支持工具调用）的服务，包括云端 API、聚合网关和本地推理服务。可以同时配置多个端点。
+`custom` 提供商可以接入实现 OpenAI Chat Completions 协议（`POST /chat/completions`，默认）或 Anthropic Messages 协议（`POST /v1/messages`，设置 `"protocol": "anthropic"`）的服务，包括云端 API、聚合网关和本地推理服务。可以同时配置多个端点。
 
 ## 快速开始
 
@@ -45,7 +45,8 @@ gap-harness -P custom -m myapi/some-model -p "检查当前目录并运行测试"
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `base_url` | 是 | 程序在其后直接拼接 `/chat/completions`。多数服务需要以 `/v1` 结尾。误填完整的 `.../chat/completions` 也能识别 |
+| `base_url` | 是 | OpenAI 协议直接拼接 `/chat/completions`；Anthropic 协议按是否以 `/v1` 结尾拼接 `/messages` 或 `/v1/messages`（误填完整路径也能识别） |
+| `protocol` | 否 | 协议类型：`openai`（默认，兼容 `openai-completions`）或 `anthropic`（兼容 `anthropic-messages`，默认使用 `x-api-key` 与 `anthropic-version: 2023-06-01` 请求头） |
 | `api_key_env` | 否 | 存放密钥的环境变量名，推荐使用 |
 | `api_key` | 否 | 直接写密钥，与 `api_key_env` 二选一。使用时请执行 `chmod 600 ~/.gap-harness/providers.json` |
 | `headers` | 否 | 附加请求头。可覆盖 `Authorization`，用于不使用 Bearer 的服务 |
@@ -178,7 +179,7 @@ vLLM 需要在启动时开启工具调用解析，否则模型无法使用工具
 
 ## 已知限制
 
-- 只支持 Chat Completions，不支持 Responses API 和 Anthropic Messages 协议。
+- 支持 OpenAI Chat Completions 和 Anthropic Messages 协议，不支持自定义端点的 OpenAI Responses API。
 - 不支持需要在工具调用中回传额外签名的服务，例如要求 `thought_signature` 的 Gemini 兼容接口。
 - `/compact-model` 只列当前提供商的模型。切换提供商时，单独指定的压缩模型会清除。
 - 旧版本程序无法读取使用过 `custom` 的会话，也会忽略保存为 `custom` 的默认模型。

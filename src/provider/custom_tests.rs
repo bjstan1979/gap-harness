@@ -322,3 +322,62 @@ fn prompt_cache_key_defaults_to_session_id_and_can_opt_out() {
     let off_body = c.route("e/opt_out").unwrap().body(req2);
     assert!(off_body.get("prompt_cache_key").is_none());
 }
+
+#[test]
+fn anthropic_protocol_sets_urls_headers_max_tokens_and_thinking() {
+    let c = config(json!({
+        "ds": {
+            "protocol": "anthropic",
+            "base_url": "https://api.deepseek.com/anthropic/",
+            "api_key": "sk-ant-test",
+            "models": [
+                { "id": "deepseek-flash", "context_window": 1000000 }
+            ]
+        },
+        "claude": {
+            "protocol": "anthropic-messages",
+            "base_url": "https://api.anthropic.com/v1/messages",
+            "api_key": "sk-ant-2",
+            "headers": { "anthropic-version": "2024-01-01" },
+            "models": ["claude-sonnet"]
+        }
+    }))
+    .unwrap();
+
+    assert_eq!(
+        c.endpoints["ds"].chat_url(),
+        "https://api.deepseek.com/anthropic/v1/messages"
+    );
+    assert_eq!(
+        c.endpoints["ds"].models_url(),
+        "https://api.deepseek.com/anthropic/v1/models"
+    );
+    assert_eq!(
+        c.endpoints["claude"].chat_url(),
+        "https://api.anthropic.com/v1/messages"
+    );
+
+    let ds_headers = c.endpoints["ds"].request_headers("ds").unwrap();
+    assert_eq!(ds_headers["x-api-key"], "sk-ant-test");
+    assert_eq!(ds_headers["anthropic-version"], "2023-06-01");
+    assert!(ds_headers.get("authorization").is_none());
+
+    let claude_headers = c.endpoints["claude"].request_headers("claude").unwrap();
+    assert_eq!(claude_headers["anthropic-version"], "2024-01-01");
+
+    let mut req = request("ds/deepseek-flash", None);
+    req.system_prompt = "sys".into();
+    let default_body = c.route("ds/deepseek-flash").unwrap().body(req);
+    assert_eq!(default_body["model"], "deepseek-flash");
+    assert_eq!(default_body["max_tokens"], 8192);
+    assert_eq!(default_body["system"], "sys");
+    assert!(default_body.get("prompt_cache_key").is_none());
+    assert!(default_body.get("thinking").is_none());
+
+    let high_body = body(&c, "ds/deepseek-flash", Some("high"));
+    assert_eq!(
+        high_body["thinking"],
+        json!({ "type": "enabled", "budget_tokens": 16384 })
+    );
+    assert!(high_body["max_tokens"].as_u64().unwrap() > 16384);
+}
