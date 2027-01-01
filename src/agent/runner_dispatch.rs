@@ -35,6 +35,20 @@ pub(super) fn timed<T>(
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BatchOutcome {
+    Continue,
+    Aborted,
+    Terminated,
+}
+
+impl BatchOutcome {
+    #[cfg(test)]
+    fn is_aborted(self) -> bool {
+        self == Self::Aborted
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ToolAdmission {
     Allow,
@@ -958,7 +972,8 @@ impl AgentRuntime {
             if decision == ToolAdmission::Allow {
                 budget.calls = budget.calls.saturating_add(1);
                 charged_any = true;
-                self.tool_face.mount(&item.tc.name);
+                let ptools = self.plugins.plugin_tools();
+                self.tool_face.mount_with_plugins(&item.tc.name, &ptools);
                 claimed.push(early);
             } else {
                 if let Some(e) = early {
@@ -988,7 +1003,6 @@ impl AgentRuntime {
     /// Runs sideband control calls (`update_plan`) inline and data/exec calls in
     /// uninterrupted parallel waves while persisting results in exact model order;
     /// claims any speculative early-dispatched tasks from `stream_step`.
-    /// Returns whether the batch was aborted.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_tool_batch(
         &mut self,
@@ -999,7 +1013,7 @@ impl AgentRuntime {
         cancel_rx: &mut watch::Receiver<bool>,
         mut early_tasks: HashMap<String, EarlyTask>,
         mut steered: impl FnMut() -> bool,
-    ) -> Result<bool> {
+    ) -> Result<BatchOutcome> {
         // Scheduling wait measures time from batch entry to admission (including any
         // preceding waves), not time spent inside the tool or waiting for ordered writes.
         let queued_at = Instant::now();
@@ -1007,8 +1021,19 @@ impl AgentRuntime {
         let can_yield_check =
             self.subagent_mode == SubagentMode::Root && self.is_tool_allowed(Tool::BgTask.name());
         let (control_calls, mut data) = plan_batch(tool_calls, &self.session.entries);
+        if self.subagent_mode == SubagentMode::Root && !self.plugins.is_disabled() {
+            for item in &mut data {
+                if item.parsed.is_ok()
+                    && self.plugins.is_plugin_tool(&item.tc.name)
+                    && !self.plugins.is_plugin_tool_sequential(&item.tc.name)
+                {
+                    item.kind = WaveKind::Exec;
+                }
+            }
+        }
         let mut slots: Vec<Option<ChatMessage>> = vec![None; total];
         let mut next_persist = 0usize;
+        let mut all_terminated = total > 0;
 
         // On abort, preserve completed controls behind gaps. Recovery closes only missing calls.
         let flush_on_abort =
@@ -1038,16 +1063,17 @@ impl AgentRuntime {
             if *cancel_rx.borrow() {
                 abort_early_tasks(early_tasks);
                 flush_on_abort(self, &mut slots, next_persist)?;
-                return Ok(true);
+                return Ok(BatchOutcome::Aborted);
             }
             if steered() {
                 let msg = skipped_tool_message(&item, event_tx, queued_at);
                 slots[item.orig_idx] = Some(msg);
+                all_terminated = false;
                 self.flush_ordered_slots(&mut slots, &mut next_persist, event_tx)?;
                 continue;
             }
             let orig_idx = item.orig_idx;
-            let msg = self
+            let (msg, terminated) = self
                 .run_exclusive_item(
                     provider,
                     item,
@@ -1057,12 +1083,13 @@ impl AgentRuntime {
                     queued_at,
                 )
                 .await?;
+            all_terminated &= terminated;
             slots[orig_idx] = Some(msg);
             self.flush_ordered_slots(&mut slots, &mut next_persist, event_tx)?;
         }
 
         // 2. Execute data & barrier waves.
-        while let Some((wave_kind, wave)) = next_wave(&mut data, &self.cwd) {
+        while let Some((wave_kind, mut wave)) = next_wave(&mut data, &self.cwd) {
             // Exec and exclusive waves can have unknown side effects. In a mixed
             // wave any early result claimed here is independent of every write in
             // the wave, and the stream stops launching early reads at mutations.
@@ -1072,7 +1099,7 @@ impl AgentRuntime {
             if *cancel_rx.borrow() {
                 abort_early_tasks(early_tasks);
                 flush_on_abort(self, &mut slots, next_persist)?;
-                return Ok(true);
+                return Ok(BatchOutcome::Aborted);
             }
             if steered() {
                 for item in wave {
@@ -1081,6 +1108,7 @@ impl AgentRuntime {
                     }
                     let orig_idx = item.orig_idx;
                     slots[orig_idx] = Some(skipped_tool_message(&item, event_tx, queued_at));
+                    all_terminated = false;
                 }
                 self.flush_ordered_slots(&mut slots, &mut next_persist, event_tx)?;
                 continue;
@@ -1091,7 +1119,7 @@ impl AgentRuntime {
                     if *cancel_rx.borrow() {
                         abort_early_tasks(early_tasks);
                         flush_on_abort(self, &mut slots, next_persist)?;
-                        return Ok(true);
+                        return Ok(BatchOutcome::Aborted);
                     }
                     if steered() {
                         if let Some(early) = early_tasks.remove(&item.tc.id) {
@@ -1099,11 +1127,12 @@ impl AgentRuntime {
                         }
                         let orig_idx = item.orig_idx;
                         slots[orig_idx] = Some(skipped_tool_message(&item, event_tx, queued_at));
+                        all_terminated = false;
                         self.flush_ordered_slots(&mut slots, &mut next_persist, event_tx)?;
                         continue;
                     }
                     let orig_idx = item.orig_idx;
-                    let msg = self
+                    let (msg, terminated) = self
                         .run_exclusive_item(
                             provider,
                             item,
@@ -1113,6 +1142,7 @@ impl AgentRuntime {
                             queued_at,
                         )
                         .await?;
+                    all_terminated &= terminated;
                     slots[orig_idx] = Some(msg);
                     self.flush_ordered_slots(&mut slots, &mut next_persist, event_tx)?;
                 }
@@ -1120,8 +1150,11 @@ impl AgentRuntime {
             }
 
             // Concurrent wave: emit starts, charge budget once for the wave,
-            // claim any matching early-dispatched tasks or run concurrently, then record in order.
-            let AdmittedWave { decisions, claimed } = self.admit_wave(
+            // run sequential plugin `tool.before_call` gates, then run concurrently.
+            let AdmittedWave {
+                mut decisions,
+                mut claimed,
+            } = self.admit_wave(
                 wave_kind,
                 &wave,
                 budget,
@@ -1129,6 +1162,50 @@ impl AgentRuntime {
                 event_tx,
                 queued_at,
             )?;
+
+            let mut wave_terminated = vec![false; wave.len()];
+            if self.subagent_mode == SubagentMode::Root && !self.plugins.is_disabled() {
+                for idx in 0..wave.len() {
+                    if decisions[idx] != Some(ToolAdmission::Allow) {
+                        continue;
+                    }
+                    if !self.plugins.has_before_call_hook(&wave[idx].tc.name) {
+                        continue;
+                    }
+                    let Ok(orig_args) = wave[idx].parsed.clone() else {
+                        continue;
+                    };
+                    match self
+                        .plugins
+                        .on_tool_before_call(
+                            &wave[idx].tc.id,
+                            &wave[idx].tc.name,
+                            orig_args.clone(),
+                            cancel_rx.clone(),
+                        )
+                        .await
+                    {
+                        crate::agent::plugins::ToolBeforeCallOutcome::Allow { input } => {
+                            if input != orig_args {
+                                if let Some(early) = claimed[idx].take() {
+                                    early.handle.abort();
+                                }
+                                wave[idx].parsed = Ok(input);
+                            }
+                        }
+                        crate::agent::plugins::ToolBeforeCallOutcome::Block {
+                            reason,
+                            terminate,
+                        } => {
+                            if let Some(early) = claimed[idx].take() {
+                                early.handle.abort();
+                            }
+                            decisions[idx] = Some(ToolAdmission::Block { reason });
+                            wave_terminated[idx] = terminate;
+                        }
+                    }
+                }
+            }
 
             let mut check_wave = false;
             // Snapshot evidence baseline at most once before any check-like bash calls in this wave.
@@ -1167,6 +1244,8 @@ impl AgentRuntime {
                         .then_some(&self.context_broker),
                     mcp_servers: &self.mcp_servers,
                 };
+                let plugins_arc = Arc::clone(&self.plugins);
+                let is_root = self.subagent_mode == SubagentMode::Root;
                 let mut pending: FuturesUnordered<_> = wave
                     .iter()
                     .zip(&decisions)
@@ -1175,6 +1254,8 @@ impl AgentRuntime {
                     .map(|(idx, ((item, decision), maybe_early))| {
                         let cancel = cancel_rx.clone();
                         let env_ref = &env;
+                        let plugins_ref = Arc::clone(&plugins_arc);
+                        let mut terminated = wave_terminated[idx];
                         async move {
                             let mut out = match (&item.parsed, decision, maybe_early) {
                                 (Err(msg), _, _) => ToolOutput {
@@ -1221,7 +1302,42 @@ impl AgentRuntime {
                                 }
                                 (Ok(args), Some(ToolAdmission::Allow), None) => {
                                     let started = Instant::now();
-                                    let out = if can_yield_check
+                                    let out = if is_root && plugins_ref.is_plugin_tool(&item.tc.name)
+                                    {
+                                        let ev_progress = event_tx.clone();
+                                        let call_id_prog = item.tc.id.clone();
+                                        match plugins_ref
+                                            .execute_tool(
+                                                &item.tc.id,
+                                                &item.tc.name,
+                                                args,
+                                                cancel,
+                                                move |tail| {
+                                                    let _ = ev_progress.send(
+                                                        AgentEvent::ToolProgress {
+                                                            id: call_id_prog.clone(),
+                                                            tail: truncate_middle(&tail, 2000),
+                                                        },
+                                                    );
+                                                },
+                                            )
+                                            .await
+                                        {
+                                            Some(res) => {
+                                                terminated = res.terminate;
+                                                res.output
+                                            }
+                                            None => ToolOutput {
+                                                process: None,
+                                                content: format!(
+                                                    "Error: plugin tool '{}' unavailable",
+                                                    item.tc.name
+                                                ),
+                                                images: Vec::new(),
+                                                is_error: true,
+                                            },
+                                        }
+                                    } else if can_yield_check
                                         && item.orig_idx + 1 == total
                                         && item.tc.name == Tool::Bash.name()
                                         && jobs::can_yield_check(args)
@@ -1267,17 +1383,32 @@ impl AgentRuntime {
                                 .await;
                             }
                             redact_tool_output(&item.tc.name, item.parsed.as_ref().ok(), &mut out);
-                            (idx, out)
+                            if is_root
+                                && decision.as_ref() == Some(&ToolAdmission::Allow)
+                                && let Ok(ref args) = item.parsed
+                                && plugins_ref.has_after_result_hook(&item.tc.name)
+                            {
+                                plugins_ref
+                                    .on_tool_after_result(
+                                        &item.tc.id,
+                                        &item.tc.name,
+                                        args,
+                                        &mut out,
+                                    )
+                                    .await;
+                            }
+                            (idx, out, terminated)
                         }
                     })
                     .collect();
-                let mut outputs: Vec<Option<ToolOutput>> = (0..wave.len()).map(|_| None).collect();
-                while let Some((idx, out)) = pending.next().await {
+                let mut outputs: Vec<Option<(ToolOutput, bool)>> =
+                    (0..wave.len()).map(|_| None).collect();
+                while let Some((idx, out, terminated)) = pending.next().await {
                     // Completion is a live notification of the bounded body output.
                     // Ordered finalization below owns evidence processing on the
                     // model/journal result; never send a second completion event.
                     emit_tool_end(event_tx, &self.telemetry, &wave[idx].tc, &out);
-                    outputs[idx] = Some(out);
+                    outputs[idx] = Some((out, terminated));
                 }
                 outputs
             };
@@ -1291,7 +1422,8 @@ impl AgentRuntime {
                 });
             }
             for (item, out) in wave.into_iter().zip(outputs) {
-                let mut out = out.expect("all wave futures completed");
+                let (mut out, terminated) = out.expect("all wave futures completed");
+                all_terminated &= terminated;
                 if let Ok(ref args) = item.parsed {
                     time_finalization(event_tx, &item.tc.id, &mut self.session, |persist| {
                         finalize_tool_result(
@@ -1323,7 +1455,13 @@ impl AgentRuntime {
 
         abort_early_tasks(early_tasks);
         self.flush_ordered_slots(&mut slots, &mut next_persist, event_tx)?;
-        Ok(*cancel_rx.borrow())
+        if *cancel_rx.borrow() {
+            Ok(BatchOutcome::Aborted)
+        } else if all_terminated {
+            Ok(BatchOutcome::Terminated)
+        } else {
+            Ok(BatchOutcome::Continue)
+        }
     }
 
     async fn run_exclusive_item(
@@ -1334,13 +1472,13 @@ impl AgentRuntime {
         event_tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel_rx: &mut watch::Receiver<bool>,
         queued_at: Instant,
-    ) -> Result<ChatMessage> {
+    ) -> Result<(ChatMessage, bool)> {
         let preview = if item.preview.is_empty() {
             "{}".into()
         } else {
             item.preview
         };
-        let args = match item.parsed {
+        let mut args = match item.parsed {
             Ok(v) => v,
             Err(msg) => {
                 let _ = event_tx.send(AgentEvent::ToolCallStart {
@@ -1358,14 +1496,17 @@ impl AgentRuntime {
                     output: msg.clone(),
                     output_preview: compact_preview(&msg, 120),
                 });
-                return Ok(ChatMessage::Tool {
-                    process: None,
-                    tool_call_id: item.tc.id,
-                    tool_name: item.tc.name,
-                    content: msg,
-                    is_error: true,
-                    images: Vec::new(),
-                });
+                return Ok((
+                    ChatMessage::Tool {
+                        process: None,
+                        tool_call_id: item.tc.id,
+                        tool_name: item.tc.name,
+                        content: msg,
+                        is_error: true,
+                        images: Vec::new(),
+                    },
+                    false,
+                ));
             }
         };
         let _ = event_tx.send(AgentEvent::ToolCallStart {
@@ -1375,20 +1516,46 @@ impl AgentRuntime {
             args_preview: preview,
         });
 
-        let decision = admit_tool(&item.tc.name, self.is_tool_allowed(&item.tc.name), budget);
+        let mut decision = admit_tool(&item.tc.name, self.is_tool_allowed(&item.tc.name), budget);
         emit_timing(event_tx, "schedule_wait", Some(&item.tc.id), queued_at);
         if decision == ToolAdmission::Allow {
-            self.tool_face.mount(&item.tc.name);
+            let ptools = self.plugins.plugin_tools();
+            self.tool_face.mount_with_plugins(&item.tc.name, &ptools);
             budget.calls = budget.calls.saturating_add(1);
             timed(event_tx, "persistence", Some(&item.tc.id), || {
                 budget.save(&mut self.session)
             })?;
         }
 
+        let mut terminated = false;
+        if decision == ToolAdmission::Allow
+            && self.subagent_mode == SubagentMode::Root
+            && self.plugins.has_before_call_hook(&item.tc.name)
+        {
+            match self
+                .plugins
+                .on_tool_before_call(&item.tc.id, &item.tc.name, args.clone(), cancel_rx.clone())
+                .await
+            {
+                crate::agent::plugins::ToolBeforeCallOutcome::Allow { input } => {
+                    args = input;
+                }
+                crate::agent::plugins::ToolBeforeCallOutcome::Block { reason, terminate } => {
+                    decision = ToolAdmission::Block { reason };
+                    terminated = terminate;
+                }
+            }
+        }
+
+        let allowed = decision == ToolAdmission::Allow;
         let (mut out, undone_paths) = match decision {
             ToolAdmission::Allow if item.tc.name == Tool::ToolSearch.name() => {
                 let started = Instant::now();
-                let content = self.tool_face.execute_search(&args, builtin_tool_specs());
+                let all_specs = self.all_tool_specs();
+                let ptools = self.plugins.plugin_tools();
+                let content = self
+                    .tool_face
+                    .execute_search_with_plugins(&args, &all_specs, &ptools);
                 emit_timing(event_tx, "tool_body", Some(&item.tc.id), started);
                 (
                     ToolOutput {
@@ -1399,6 +1566,45 @@ impl AgentRuntime {
                     },
                     Vec::new(),
                 )
+            }
+            ToolAdmission::Allow
+                if self.subagent_mode == SubagentMode::Root
+                    && self.plugins.is_plugin_tool(&item.tc.name) =>
+            {
+                let started = Instant::now();
+                let ev_progress = event_tx.clone();
+                let call_id_prog = item.tc.id.clone();
+                let res = self
+                    .plugins
+                    .execute_tool(
+                        &item.tc.id,
+                        &item.tc.name,
+                        &args,
+                        cancel_rx.clone(),
+                        move |tail| {
+                            let _ = ev_progress.send(AgentEvent::ToolProgress {
+                                id: call_id_prog.clone(),
+                                tail: truncate_middle(&tail, 2000),
+                            });
+                        },
+                    )
+                    .await;
+                emit_timing(event_tx, "tool_body", Some(&item.tc.id), started);
+                match res {
+                    Some(outcome) => {
+                        terminated = outcome.terminate;
+                        (outcome.output, Vec::new())
+                    }
+                    None => (
+                        ToolOutput {
+                            process: None,
+                            content: format!("Error: plugin tool '{}' unavailable", item.tc.name),
+                            images: Vec::new(),
+                            is_error: true,
+                        },
+                        Vec::new(),
+                    ),
+                }
             }
             ToolAdmission::Allow if item.tc.name == Tool::ToolRegister.name() => {
                 let started = Instant::now();
@@ -1648,6 +1854,14 @@ impl AgentRuntime {
         }
         let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
         redact_tool_output(&item.tc.name, Some(&args), &mut out);
+        if allowed
+            && self.subagent_mode == SubagentMode::Root
+            && self.plugins.has_after_result_hook(&item.tc.name)
+        {
+            self.plugins
+                .on_tool_after_result(&item.tc.id, &item.tc.name, &args, &mut out)
+                .await;
+        }
         emit_tool_end(event_tx, &self.telemetry, &item.tc, &out);
         if item.tc.name == Tool::Schedule.name() && !out.is_error {
             let _ = event_tx.send(AgentEvent::Alarms(self.alarms()));
@@ -1655,14 +1869,17 @@ impl AgentRuntime {
         if item.tc.name == Tool::UpdatePlan.name() && !out.is_error {
             let _ = event_tx.send(AgentEvent::Plan(self.session.latest_plan()));
         }
-        Ok(ChatMessage::Tool {
-            process: out.process,
-            tool_call_id: item.tc.id,
-            tool_name: item.tc.name,
-            content: out.content,
-            is_error: out.is_error,
-            images: out.images,
-        })
+        Ok((
+            ChatMessage::Tool {
+                process: out.process,
+                tool_call_id: item.tc.id,
+                tool_name: item.tc.name,
+                content: out.content,
+                is_error: out.is_error,
+                images: out.images,
+            },
+            terminated,
+        ))
     }
 }
 
@@ -1996,7 +2213,7 @@ mod tests {
         })
         .await
         .expect("unrelated calls should finish without waiting for grep");
-        assert!(!result.unwrap());
+        assert!(!result.unwrap().is_aborted());
         let results: Vec<_> = rt
             .session
             .entries
@@ -2143,7 +2360,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(result);
+        assert!(result.is_aborted());
         assert!(recovery::dangling_tool_calls(&rt.session).is_empty());
         assert!(
             matches!(&rt.session.entries.last().unwrap().payload,SessionPayload::Message{message:ChatMessage::Tool{tool_call_id,content,..}} if tool_call_id=="p" && content.contains("web_fetch"))
@@ -2198,7 +2415,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!aborted);
+        assert!(!aborted.is_aborted());
 
         let results: Vec<(&str, &str)> = rt
             .session
@@ -2303,7 +2520,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(!aborted, "{id}");
+            assert!(!aborted.is_aborted(), "{id}");
             let SessionPayload::Message {
                 message:
                     ChatMessage::Tool {
@@ -2418,7 +2635,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(!aborted, "{id}");
+            assert!(!aborted.is_aborted(), "{id}");
             let SessionPayload::Message {
                 message: ChatMessage::Tool { is_error, .. },
             } = &rt.session.entries.last().unwrap().payload
@@ -2534,7 +2751,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(!aborted, "{id}");
+            assert!(!aborted.is_aborted(), "{id}");
             let (last_msg, last_err) = rt
                 .session
                 .entries
@@ -2608,6 +2825,7 @@ mod tests {
                 )
                 .await
                 .unwrap()
+                .is_aborted()
             );
             assert!(!rt.tool_face.is_on_wire("history_ref"));
             assert!(rt.tool_face.mount("history_ref"));
@@ -2749,7 +2967,7 @@ mod tests {
         })
         .await
         .expect("fast end must arrive while its wave is still running");
-        assert!(!result.unwrap());
+        assert!(!result.unwrap().is_aborted());
         while let Ok(event) = event_rx.try_recv() {
             events.push(event);
         }
@@ -3086,7 +3304,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!aborted);
+        assert!(!aborted.is_aborted());
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             "first\n",

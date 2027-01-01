@@ -327,6 +327,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
         }
         Overlay::Jobs | Overlay::Help | Overlay::Hotkeys => {}
         Overlay::List(list) => draw_list(frame, area, list, &t),
+        Overlay::PluginDialog(dialog) => draw_plugin_dialog(frame, area, dialog, &t),
         Overlay::Pager { .. } => {}
     }
 }
@@ -979,6 +980,196 @@ pub(super) fn popup_frame(frame: &mut Frame, area: Rect, title: String, t: &Them
     let inner = outer.inner(popup);
     frame.render_widget(outer, popup);
     inner
+}
+
+fn draw_plugin_dialog(
+    frame: &mut Frame,
+    area: Rect,
+    dialog: &crate::tui::app::PluginDialogState,
+    t: &ThemePalette,
+) {
+    use crate::tui::app::{PluginDialogState, filter_dialog_items};
+
+    let countdown = dialog.deadline().map(|d| {
+        let secs = d
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs();
+        format!(" ({secs}s)")
+    });
+    let suffix = countdown.as_deref().unwrap_or("");
+
+    match dialog {
+        PluginDialogState::Confirm {
+            plugin_id,
+            title,
+            message,
+            selected_yes,
+            ..
+        } => {
+            let header = format!(" [{plugin_id}] {title}{suffix} ");
+            let msg_lines: Vec<&str> = if message.is_empty() {
+                vec!["Confirm action?"]
+            } else {
+                message.lines().collect()
+            };
+            let desired_h = (msg_lines.len() as u16 + 7).clamp(8, 18);
+            let popup = adaptive_rect(76, desired_h, 8, area);
+            let inner = modal_frame(
+                frame,
+                popup,
+                header,
+                &[
+                    ("←→/Tab", "Switch"),
+                    ("y/n", "Quick"),
+                    ("Enter", "Confirm"),
+                    ("Esc", "Cancel"),
+                ],
+                t,
+            );
+            if inner.height < 3 || inner.width < 10 {
+                return;
+            }
+            let split = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).split(inner);
+            let body: Vec<Line> = msg_lines
+                .into_iter()
+                .map(|l| Line::from(Span::styled(format!("  {l}"), Style::default().fg(t.text))))
+                .collect();
+            frame.render_widget(
+                Paragraph::new(body)
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .style(Style::default().bg(t.overlay_bg)),
+                split[0],
+            );
+            let yes_style = if *selected_yes {
+                Style::default()
+                    .fg(t.active_fg)
+                    .bg(t.active_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.text_secondary).bg(t.overlay_bg)
+            };
+            let no_style = if !*selected_yes {
+                Style::default()
+                    .fg(t.active_fg)
+                    .bg(t.active_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(t.text_secondary).bg(t.overlay_bg)
+            };
+            let buttons = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" [ Yes ] ", yes_style),
+                Span::raw("   "),
+                Span::styled(" [ No ] ", no_style),
+            ]);
+            frame.render_widget(
+                Paragraph::new(buttons).style(Style::default().bg(t.overlay_bg)),
+                split[1],
+            );
+        }
+        PluginDialogState::Select {
+            plugin_id,
+            title,
+            items,
+            selected,
+            filter,
+            ..
+        } => {
+            let header = format!(" [{plugin_id}] {title}{suffix} ");
+            let visible = filter_dialog_items(items, filter);
+            let desired_h = (visible.len() as u16 + 7).clamp(9, 20);
+            let popup = adaptive_rect(86, desired_h, 9, area);
+            let inner = modal_frame(
+                frame,
+                popup,
+                header,
+                &[("↑↓", "Move"), ("Enter", "Select"), ("Esc", "Cancel")],
+                t,
+            );
+            if inner.height < 2 || inner.width < 8 {
+                return;
+            }
+            let count_label = Some(format!("{}/{}", visible.len(), items.len()));
+            let body = draw_search(frame, inner, filter, "Filter options…", count_label, false, t);
+            if visible.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(Span::styled("  Nothing matches.", Style::default().fg(t.muted)))
+                        .style(Style::default().bg(t.overlay_bg)),
+                    body,
+                );
+                return;
+            }
+            let height = body.height as usize;
+            let sel = (*selected).min(visible.len() - 1);
+            let start = (sel + 1).saturating_sub(height);
+            let width = body.width.saturating_sub(3) as usize;
+            let rows: Vec<Line> = visible
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(height)
+                .map(|(i, (_, item))| {
+                    let active = i == sel;
+                    let row_bg = if active { t.active_bg } else { t.overlay_bg };
+                    let marker = if active { "▸ " } else { "  " };
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" {marker}"),
+                            Style::default()
+                                .fg(if active { t.accent } else { t.muted })
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            clip_text(item, width),
+                            Style::default()
+                                .fg(if active { t.active_fg } else { t.text_bright })
+                                .bg(row_bg),
+                        ),
+                    ])
+                })
+                .collect();
+            frame.render_widget(
+                Paragraph::new(rows).style(Style::default().bg(t.overlay_bg)),
+                body,
+            );
+        }
+        PluginDialogState::Input {
+            plugin_id,
+            title,
+            placeholder,
+            value,
+            ..
+        } => {
+            let header = format!(" [{plugin_id}] {title}{suffix} ");
+            let popup = adaptive_rect(76, 8, 8, area);
+            let inner = modal_frame(
+                frame,
+                popup,
+                header,
+                &[("Enter", "Submit"), ("Esc", "Cancel")],
+                t,
+            );
+            if inner.height < 2 || inner.width < 8 {
+                return;
+            }
+            let display = if value.is_empty() {
+                Span::styled(
+                    format!("  {}", if placeholder.is_empty() { "Type response…" } else { placeholder }),
+                    Style::default().fg(t.muted),
+                )
+            } else {
+                Span::styled(
+                    format!("  {value}▏"),
+                    Style::default().fg(t.text_bright),
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(display)).style(Style::default().bg(t.overlay_bg)),
+                inner,
+            );
+        }
+    }
 }
 
 fn draw_list(frame: &mut Frame, area: Rect, list: &ListPicker, t: &ThemePalette) {

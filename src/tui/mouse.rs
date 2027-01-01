@@ -64,6 +64,13 @@ pub(super) fn handle_mouse(app: &mut AppState, mouse: MouseEvent) {
                 app.hotkeys_scroll = app.hotkeys_scroll.saturating_sub(1);
             }
             Some(Overlay::List(list)) => list.selected = list.selected.saturating_sub(1),
+            Some(Overlay::PluginDialog(crate::tui::app::PluginDialogState::Select {
+                selected,
+                ..
+            })) => {
+                *selected = selected.saturating_sub(1);
+            }
+            Some(Overlay::PluginDialog(_)) => {}
             Some(Overlay::Pager { scroll, .. }) => *scroll = scroll.saturating_sub(SCROLL_LINES),
             None => {
                 app.auto_scroll = false;
@@ -126,6 +133,18 @@ pub(super) fn handle_mouse(app: &mut AppState, mouse: MouseEvent) {
             Some(Overlay::List(list)) => {
                 list.selected = (list.selected + 1).min(list.visible().len().saturating_sub(1));
             }
+            Some(Overlay::PluginDialog(crate::tui::app::PluginDialogState::Select {
+                items,
+                selected,
+                filter,
+                ..
+            })) => {
+                let len = crate::tui::app::filter_dialog_items(items, filter).len();
+                if len > 0 {
+                    *selected = (*selected + 1).min(len - 1);
+                }
+            }
+            Some(Overlay::PluginDialog(_)) => {}
             Some(Overlay::Pager { scroll, lines, .. }) => {
                 let max_scroll = lines.len().saturating_sub(app.pager_rows.max(1));
                 *scroll = (*scroll + SCROLL_LINES).min(max_scroll);

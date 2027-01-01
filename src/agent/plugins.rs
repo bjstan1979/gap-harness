@@ -4,21 +4,28 @@ mod rpc;
 
 use self::rpc::{LogBuffer, RpcPluginClient};
 use crate::agent::session::RunStatus;
+use crate::agent::tool::{Tool, ToolTier};
+use crate::agent::tools::ToolOutput;
+use crate::provider::types::ToolSpec;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, oneshot, watch},
 };
 
 pub type Outputs = BTreeMap<String, String>;
@@ -26,9 +33,10 @@ pub type Outputs = BTreeMap<String, String>;
 const MAX_PROMPT_SECTION_BYTES: usize = 8_192;
 const MAX_TURN_MESSAGE_BYTES: usize = 8_192;
 const MAX_V1_REPLY_BYTES: usize = 8_192;
+const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 10_000;
-const MAX_REQUEST_TIMEOUT_MS: u64 = 60_000;
+const MAX_REQUEST_TIMEOUT_MS: u64 = 300_000;
 const MAX_STARTUP_TIMEOUT_MS: u64 = 30_000;
 const MAX_V1_TIMEOUT_MS: u64 = 30_000;
 
@@ -62,6 +70,45 @@ pub enum UiNotifyLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginDialogKind {
+    Confirm {
+        message: String,
+    },
+    Select {
+        items: Vec<String>,
+    },
+    Input {
+        placeholder: String,
+        initial: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginDialogResponse {
+    Confirmed(bool),
+    Selected { index: usize, value: String },
+    Text(String),
+    Cancelled,
+}
+
+#[derive(Clone)]
+pub struct PluginDialogRequest {
+    pub plugin_id: String,
+    pub title: String,
+    pub kind: PluginDialogKind,
+    pub timeout_ms: Option<u64>,
+    pub(super) reply: Arc<Mutex<Option<oneshot::Sender<PluginDialogResponse>>>>,
+}
+
+impl PluginDialogRequest {
+    pub fn respond(&self, response: PluginDialogResponse) {
+        if let Some(tx) = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.send(response);
+        }
+    }
+}
+
+#[derive(Clone)]
 pub enum PluginUiEvent {
     Notify {
         plugin_id: String,
@@ -69,10 +116,15 @@ pub enum PluginUiEvent {
         message: String,
     },
     Status {
-        plugin_id: String,
         key: String,
         text: Option<String>,
     },
+    Widget {
+        key: String,
+        lines: Option<Vec<String>>,
+    },
+    Dialog(PluginDialogRequest),
+    CommandsChanged(Vec<PluginCommandDef>),
 }
 
 #[derive(Clone)]
@@ -86,17 +138,20 @@ impl Default for PluginUiSink {
 
 impl PluginUiSink {
     pub fn noop() -> Self {
-        Self(Arc::new(|_| {}))
+        Self(Arc::new(|ev| {
+            if let PluginUiEvent::Dialog(req) = ev {
+                req.respond(PluginDialogResponse::Cancelled);
+            }
+        }))
     }
 
     pub fn stderr() -> Self {
-        Self(Arc::new(|ev| {
-            if let PluginUiEvent::Notify {
+        Self(Arc::new(|ev| match ev {
+            PluginUiEvent::Notify {
                 plugin_id,
                 level,
                 message,
-            } = ev
-            {
+            } => {
                 let tag = match level {
                     UiNotifyLevel::Info => "info",
                     UiNotifyLevel::Warning => "warn",
@@ -104,6 +159,8 @@ impl PluginUiSink {
                 };
                 let _ = writeln!(std::io::stderr(), "[plugin:{plugin_id}:{tag}] {message}");
             }
+            PluginUiEvent::Dialog(req) => req.respond(PluginDialogResponse::Cancelled),
+            _ => {}
         }))
     }
 
@@ -115,8 +172,6 @@ impl PluginUiSink {
         (self.0)(event);
     }
 }
-
-use std::io::Write as _;
 
 #[derive(Debug, Clone, Default)]
 pub struct PluginOptions {
@@ -156,6 +211,70 @@ pub struct SettledEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputOutcome {
+    Continue(String),
+    Handled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolBeforeCallOutcome {
+    Allow { input: Value },
+    Block { reason: String, terminate: bool },
+}
+
+pub struct PluginToolOutcome {
+    pub output: ToolOutput,
+    pub terminate: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOutcome {
+    pub notice: Option<String>,
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginToolDef {
+    pub plugin_id: String,
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+    pub tier: ToolTier,
+    pub prompt_snippet: String,
+    pub prompt_guidelines: Vec<String>,
+    pub sequential: bool,
+}
+
+impl PluginToolDef {
+    pub fn to_tool_spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            parameters: self.parameters.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSubcommandDef {
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginCommandDef {
+    pub plugin_id: String,
+    pub original_name: String,
+    /// Invocable slash command including leading `/`, unique across built-ins and plugins.
+    pub invoked_name: String,
+    pub description: String,
+    pub usage: String,
+    pub takes_arg: bool,
+    pub requires_arg: bool,
+    pub subcommands: Vec<PluginSubcommandDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginRuntimeState {
     Ready,
     Running,
@@ -183,12 +302,16 @@ pub struct PluginSnapshot {
     pub from_cli: bool,
     pub state: PluginRuntimeState,
     pub events: Vec<String>,
+    pub tools: Vec<String>,
+    pub commands: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct UiCapabilities {
     pub notify: bool,
     pub status: bool,
+    pub widget: bool,
+    pub dialog: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -245,18 +368,8 @@ enum RawEventSub {
     Filtered {
         name: String,
         #[serde(default)]
-        #[allow(dead_code)]
         tools: Vec<String>,
     },
-}
-
-impl RawEventSub {
-    fn name(&self) -> &str {
-        match self {
-            Self::Name(s) => s,
-            Self::Filtered { name, .. } => name,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -282,6 +395,9 @@ impl TransportKind {
     }
 }
 
+/// Maps subscribed event name -> optional tool-name allowlist (`None` = all tools).
+type EventFilterMap = BTreeMap<String, Option<BTreeSet<String>>>;
+
 #[derive(Debug, Clone)]
 struct PluginSpec {
     id: String,
@@ -293,8 +409,10 @@ struct PluginSpec {
     env: BTreeMap<String, String>,
     startup_timeout_ms: u64,
     request_timeout_ms: u64,
-    events: BTreeSet<String>,
+    events: EventFilterMap,
     ui_caps: UiCapabilities,
+    allow_tools: bool,
+    allow_commands: bool,
     output: Option<Field>,
     dir: PathBuf,
     from_cli: bool,
@@ -324,6 +442,12 @@ fn valid(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_ident(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 fn valid_tag(s: &str) -> bool {
@@ -401,8 +525,7 @@ pub fn installed(root: &Path) -> Result<BTreeMap<String, bool>> {
 /// Enable or disable an installed plugin in `plugins.json`.
 ///
 /// Fault-isolated: enabling plugin B validates plugin B and checks output field
-/// collisions only against other currently valid enabled plugins, so an unrelated
-/// broken plugin A never blocks managing plugin B.
+/// collisions only against other currently valid enabled plugins.
 pub fn set_enabled(root: &Path, id: &str, on: bool) -> Result<()> {
     ensure!(valid(id), "invalid plugin id");
     let before = read_plugins_config(root)?;
@@ -417,10 +540,7 @@ pub fn set_enabled(root: &Path, id: &str, on: bool) -> Result<()> {
                 }
                 let other_dir = root.join("plugins").join(other_id);
                 if let Ok(other) = load_manifest(&other_dir, Some(other_id), false, Value::Null)
-                    && other
-                        .output
-                        .as_ref()
-                        .is_some_and(|f| f.name == field.name)
+                    && other.output.as_ref().is_some_and(|f| f.name == field.name)
                 {
                     bail!(
                         "output field '{}' conflicts with enabled plugin '{}'",
@@ -486,12 +606,10 @@ fn resolve_plugin_env(specs: &BTreeMap<String, String>) -> Result<BTreeMap<Strin
             if let Ok(val) = std::env::var(var) {
                 resolved.insert(k.clone(), val);
             }
-        } else if let Some(var) = raw
-            .strip_prefix("${ENV:")
-            .and_then(|s| s.strip_suffix('}'))
-        {
-            let val = std::env::var(var)
-                .with_context(|| format!("missing required env var '{var}' for plugin env '{k}'"))?;
+        } else if let Some(var) = raw.strip_prefix("${ENV:").and_then(|s| s.strip_suffix('}')) {
+            let val = std::env::var(var).with_context(|| {
+                format!("missing required env var '{var}' for plugin env '{k}'")
+            })?;
             resolved.insert(k.clone(), val);
         } else {
             bail!("invalid env reference for '{k}'");
@@ -519,6 +637,33 @@ fn is_known_v2_event(name: &str) -> bool {
             | "model.changed"
             | "effort.changed"
     )
+}
+
+fn merge_event_filter(
+    map: &mut EventFilterMap,
+    name: String,
+    tools: Option<BTreeSet<String>>,
+) {
+    match (map.get_mut(&name), tools) {
+        (Some(existing), Some(new_set)) => {
+            if let Some(cur) = existing {
+                cur.extend(new_set);
+            }
+        }
+        (Some(existing), None) => {
+            *existing = None;
+        }
+        (None, filter) => {
+            map.insert(name, filter);
+        }
+    }
+}
+
+fn filter_matches(filter: &Option<BTreeSet<String>>, tool_name: &str) -> bool {
+    match filter {
+        None => true,
+        Some(set) => set.contains(tool_name),
+    }
 }
 
 fn load_manifest(
@@ -566,96 +711,126 @@ fn load_manifest(
         );
     }
 
-    let (transport, modes, startup_timeout_ms, request_timeout_ms, events, ui_caps) =
-        match raw.api_version {
-            1 => {
-                ensure!(
-                    raw.event.as_deref() == Some("turn.completed"),
-                    "v1 plugin {} must declare event \"turn.completed\"",
-                    raw.id
-                );
-                let timeout = raw
-                    .timeout_ms
-                    .context("v1 plugin missing timeout_ms")?;
-                ensure!(
-                    (1..=MAX_V1_TIMEOUT_MS).contains(&timeout),
-                    "v1 plugin {} timeout_ms must be 1..={MAX_V1_TIMEOUT_MS}",
-                    raw.id
-                );
-                ensure!(
-                    raw.transport.is_none() || raw.transport.as_deref() == Some("oneshot"),
-                    "v1 plugin {} only supports oneshot transport",
-                    raw.id
-                );
-                let modes = raw.modes.unwrap_or_else(|| vec![PluginMode::Tui]);
-                let mut events = BTreeSet::new();
-                events.insert("turn.completed".into());
-                (
-                    TransportKind::Oneshot,
-                    modes,
-                    DEFAULT_STARTUP_TIMEOUT_MS,
-                    timeout,
-                    events,
-                    UiCapabilities::default(),
-                )
-            }
-            2 => {
-                let transport = match raw.transport.as_deref().unwrap_or("stdio") {
-                    "stdio" => TransportKind::Stdio,
-                    "oneshot" => TransportKind::Oneshot,
-                    other => bail!("unsupported transport '{other}' in plugin {}", raw.id),
-                };
-                let startup = raw.startup_timeout_ms.unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS);
-                let request = raw
-                    .request_timeout_ms
-                    .or(raw.timeout_ms)
-                    .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
-                ensure!(
-                    (500..=MAX_STARTUP_TIMEOUT_MS).contains(&startup),
-                    "plugin {} startup_timeout_ms must be 500..={MAX_STARTUP_TIMEOUT_MS}",
-                    raw.id
-                );
-                ensure!(
-                    (100..=MAX_REQUEST_TIMEOUT_MS).contains(&request),
-                    "plugin {} request_timeout_ms must be 100..={MAX_REQUEST_TIMEOUT_MS}",
-                    raw.id
-                );
-                let modes = raw.modes.unwrap_or_else(|| {
-                    vec![PluginMode::Tui, PluginMode::Headless, PluginMode::Acp]
-                });
-                let caps = raw.capabilities.unwrap_or_default();
-                let mut events = BTreeSet::new();
-                for sub in &caps.events {
-                    let name = sub.name();
-                    ensure!(
-                        is_known_v2_event(name),
-                        "unknown event '{name}' in plugin {}",
-                        raw.id
-                    );
-                    events.insert(name.to_owned());
-                }
-                if transport == TransportKind::Oneshot && events.is_empty() {
-                    events.insert("agent.settled".into());
-                }
-                let mut ui_caps = UiCapabilities::default();
-                for cap in &caps.ui {
-                    match cap.as_str() {
-                        "notify" => ui_caps.notify = true,
-                        "status" => ui_caps.status = true,
-                        "widget" | "dialog" => {}
-                        other => bail!("unknown ui capability '{other}' in plugin {}", raw.id),
+    let (
+        transport,
+        modes,
+        startup_timeout_ms,
+        request_timeout_ms,
+        events,
+        ui_caps,
+        allow_tools,
+        allow_commands,
+    ) = match raw.api_version {
+        1 => {
+            ensure!(
+                raw.event.as_deref() == Some("turn.completed"),
+                "v1 plugin {} must declare event \"turn.completed\"",
+                raw.id
+            );
+            let timeout = raw.timeout_ms.context("v1 plugin missing timeout_ms")?;
+            ensure!(
+                (1..=MAX_V1_TIMEOUT_MS).contains(&timeout),
+                "v1 plugin {} timeout_ms must be 1..={MAX_V1_TIMEOUT_MS}",
+                raw.id
+            );
+            ensure!(
+                raw.transport.is_none() || raw.transport.as_deref() == Some("oneshot"),
+                "v1 plugin {} only supports oneshot transport",
+                raw.id
+            );
+            let modes = raw.modes.unwrap_or_else(|| vec![PluginMode::Tui]);
+            let mut events = EventFilterMap::new();
+            events.insert("turn.completed".into(), None);
+            (
+                TransportKind::Oneshot,
+                modes,
+                DEFAULT_STARTUP_TIMEOUT_MS,
+                timeout,
+                events,
+                UiCapabilities::default(),
+                false,
+                false,
+            )
+        }
+        2 => {
+            let transport = match raw.transport.as_deref().unwrap_or("stdio") {
+                "stdio" => TransportKind::Stdio,
+                "oneshot" => TransportKind::Oneshot,
+                other => bail!("unsupported transport '{other}' in plugin {}", raw.id),
+            };
+            let startup = raw.startup_timeout_ms.unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS);
+            let request = raw
+                .request_timeout_ms
+                .or(raw.timeout_ms)
+                .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS);
+            ensure!(
+                (500..=MAX_STARTUP_TIMEOUT_MS).contains(&startup),
+                "plugin {} startup_timeout_ms must be 500..={MAX_STARTUP_TIMEOUT_MS}",
+                raw.id
+            );
+            ensure!(
+                (100..=MAX_REQUEST_TIMEOUT_MS).contains(&request),
+                "plugin {} request_timeout_ms must be 100..={MAX_REQUEST_TIMEOUT_MS}",
+                raw.id
+            );
+            let modes = raw
+                .modes
+                .unwrap_or_else(|| vec![PluginMode::Tui, PluginMode::Headless, PluginMode::Acp]);
+            let caps = raw.capabilities.unwrap_or_default();
+            let mut events = EventFilterMap::new();
+            for sub in &caps.events {
+                match sub {
+                    RawEventSub::Name(name) => {
+                        ensure!(
+                            is_known_v2_event(name),
+                            "unknown event '{name}' in plugin {}",
+                            raw.id
+                        );
+                        merge_event_filter(&mut events, name.clone(), None);
+                    }
+                    RawEventSub::Filtered { name, tools } => {
+                        ensure!(
+                            is_known_v2_event(name),
+                            "unknown event '{name}' in plugin {}",
+                            raw.id
+                        );
+                        let set: BTreeSet<String> = tools
+                            .iter()
+                            .map(|t| t.trim().to_owned())
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        let filter = if set.is_empty() { None } else { Some(set) };
+                        merge_event_filter(&mut events, name.clone(), filter);
                     }
                 }
-                let _ = (
-                    caps.tools,
-                    caps.commands,
-                    caps.session_entries,
-                    caps.send_message,
-                );
-                (transport, modes, startup, request, events, ui_caps)
             }
-            v => bail!("unsupported api_version {v} in plugin {}", raw.id),
-        };
+            if transport == TransportKind::Oneshot && events.is_empty() {
+                events.insert("agent.settled".into(), None);
+            }
+            let mut ui_caps = UiCapabilities::default();
+            for cap in &caps.ui {
+                match cap.as_str() {
+                    "notify" => ui_caps.notify = true,
+                    "status" => ui_caps.status = true,
+                    "widget" => ui_caps.widget = true,
+                    "dialog" => ui_caps.dialog = true,
+                    other => bail!("unknown ui capability '{other}' in plugin {}", raw.id),
+                }
+            }
+            let _ = (caps.session_entries, caps.send_message);
+            (
+                transport,
+                modes,
+                startup,
+                request,
+                events,
+                ui_caps,
+                caps.tools,
+                caps.commands,
+            )
+        }
+        v => bail!("unsupported api_version {v} in plugin {}", raw.id),
+    };
 
     if cfg!(windows)
         && let Some(args) = raw.windows_command.take()
@@ -691,6 +866,8 @@ fn load_manifest(
         request_timeout_ms,
         events,
         ui_caps,
+        allow_tools,
+        allow_commands,
         output: raw.output,
         dir,
         from_cli,
@@ -698,23 +875,214 @@ fn load_manifest(
     })
 }
 
+fn parse_init_tools(
+    plugin_id: &str,
+    val: &Value,
+    seen_tools: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<PluginToolDef> {
+    let Some(arr) = val.get("tools").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(name) = item.get("name").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if !valid_ident(name) {
+            warnings.push(format!("skipped tool with invalid name '{name}'"));
+            continue;
+        }
+        if Tool::parse(name).is_some() {
+            warnings.push(format!(
+                "skipped tool '{name}' (cannot shadow built-in tool)"
+            ));
+            continue;
+        }
+        if !seen_tools.insert(name.to_owned()) {
+            warnings.push(format!("skipped duplicate plugin tool '{name}'"));
+            continue;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Plugin tool")
+            .chars()
+            .take(1024)
+            .collect::<String>();
+        let parameters = match item.get("parameters") {
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => json!({ "type": "object", "properties": {} }),
+        };
+        let tier = match item.get("tier").and_then(Value::as_str) {
+            Some("resident") => ToolTier::Resident,
+            _ => ToolTier::Deferred,
+        };
+        let prompt_snippet = item
+            .get("prompt_snippet")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&description)
+            .chars()
+            .take(200)
+            .collect::<String>();
+        let prompt_guidelines = item
+            .get("prompt_guidelines")
+            .and_then(Value::as_array)
+            .map(|g| {
+                g.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(8)
+                    .map(|s| s.chars().take(400).collect::<String>())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sequential = matches!(
+            item.get("concurrency").and_then(Value::as_str),
+            Some("sequential")
+        );
+        out.push(PluginToolDef {
+            plugin_id: plugin_id.to_owned(),
+            name: name.to_owned(),
+            description,
+            parameters,
+            tier,
+            prompt_snippet,
+            prompt_guidelines,
+            sequential,
+        });
+    }
+    out
+}
+
+fn parse_init_commands(
+    plugin_id: &str,
+    val: &Value,
+    used_invoked: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> Vec<PluginCommandDef> {
+    let Some(arr) = val.get("commands").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(raw_name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_start_matches('/'))
+        else {
+            continue;
+        };
+        if !valid_ident(raw_name) {
+            warnings.push(format!("skipped command with invalid name '{raw_name}'"));
+            continue;
+        }
+        let base = format!("/{raw_name}");
+        let invoked_name = if !crate::tui::slash::is_known(&base) && !used_invoked.contains(&base) {
+            base
+        } else {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("/{raw_name}:{n}");
+                if !crate::tui::slash::is_known(&candidate) && !used_invoked.contains(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        };
+        used_invoked.insert(invoked_name.clone());
+
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Plugin command")
+            .chars()
+            .take(120)
+            .collect::<String>();
+        let usage = item
+            .get("usage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let requires_arg = item
+            .get("requires_arg")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let takes_arg = item
+            .get("takes_arg")
+            .and_then(Value::as_bool)
+            .unwrap_or(requires_arg || !usage.is_empty());
+        let subcommands = item
+            .get("subcommands")
+            .and_then(Value::as_array)
+            .map(|subs| {
+                subs.iter()
+                    .filter_map(|s| {
+                        let name = s.get("name").and_then(Value::as_str)?.trim();
+                        if name.is_empty() || name.contains(char::is_whitespace) {
+                            return None;
+                        }
+                        let desc = s
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .chars()
+                            .take(120)
+                            .collect::<String>();
+                        Some(PluginSubcommandDef {
+                            name: name.to_owned(),
+                            description: desc,
+                        })
+                    })
+                    .take(32)
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(PluginCommandDef {
+            plugin_id: plugin_id.to_owned(),
+            original_name: raw_name.to_owned(),
+            invoked_name,
+            description,
+            usage,
+            takes_arg,
+            requires_arg,
+            subcommands,
+        });
+    }
+    out
+}
+
 struct ManagedPlugin {
     spec: PluginSpec,
     state: PluginRuntimeState,
     client: Option<Arc<RpcPluginClient>>,
-    logs: Arc<Mutex<LogBuffer>>,
-    subscribed_events: BTreeSet<String>,
+    logs: SharedLogs,
+    subscribed_events: EventFilterMap,
+    tools: Vec<PluginToolDef>,
+    commands: Vec<PluginCommandDef>,
 }
 
 struct HostInner {
     plugins: Vec<ManagedPlugin>,
     active_status_keys: Arc<Mutex<BTreeSet<String>>>,
+    active_widget_keys: Arc<Mutex<BTreeSet<String>>>,
 }
 
 type SharedLogs = Arc<Mutex<LogBuffer>>;
 type LogRegistryMap = BTreeMap<String, (Option<String>, SharedLogs)>;
 
-struct BeforeTurnTarget {
+struct RpcTarget {
     id: String,
     client: Arc<RpcPluginClient>,
     timeout: Duration,
@@ -727,12 +1095,22 @@ pub struct PluginHost {
     mode: PluginMode,
     options: PluginOptions,
     ui_sink: PluginUiSink,
-    /// Fast sync cache of active output trailer fields (avoids async locking during streaming).
+    /// Fast sync cache of active output trailer fields.
     fields: Mutex<Vec<Field>>,
     /// Fast sync cache of snapshots for `/plugin status` and `/plugin list`.
     snapshots: Mutex<Vec<PluginSnapshot>>,
     /// Fast sync map of per-plugin log buffers + last error for `/plugin logs <id>`.
     log_registry: Mutex<LogRegistryMap>,
+    /// Fast sync cache of registered plugin tools.
+    tools: Mutex<Vec<PluginToolDef>>,
+    /// Fast sync cache of registered plugin slash commands.
+    commands: Mutex<Vec<PluginCommandDef>>,
+    /// Fast sync cache of `tool.before_call` tool filters for zero-IPC hot paths.
+    before_call_filters: Mutex<Vec<Option<BTreeSet<String>>>>,
+    /// Fast sync cache of `tool.after_result` tool filters for zero-IPC hot paths.
+    after_result_filters: Mutex<Vec<Option<BTreeSet<String>>>>,
+    /// Fast sync flag for whether any active plugin subscribes to `input`.
+    has_input_hook: AtomicBool,
     /// Active plugins and v2 daemon handles.
     inner: AsyncMutex<HostInner>,
     /// Background `agent_settled` tasks drained on `shutdown_session`.
@@ -777,9 +1155,15 @@ impl PluginHost {
             fields: Mutex::new(Vec::new()),
             snapshots: Mutex::new(Vec::new()),
             log_registry: Mutex::new(BTreeMap::new()),
+            tools: Mutex::new(Vec::new()),
+            commands: Mutex::new(Vec::new()),
+            before_call_filters: Mutex::new(Vec::new()),
+            after_result_filters: Mutex::new(Vec::new()),
+            has_input_hook: AtomicBool::new(false),
             inner: AsyncMutex::new(HostInner {
                 plugins: Vec::new(),
                 active_status_keys: Arc::new(Mutex::new(BTreeSet::new())),
+                active_widget_keys: Arc::new(Mutex::new(BTreeSet::new())),
             }),
             in_flight: AsyncMutex::new(Vec::new()),
         }
@@ -799,12 +1183,68 @@ impl PluginHost {
     pub fn logs(&self, id: &str) -> Option<(Option<String>, Vec<String>)> {
         let guard = self.log_registry.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(id).map(|(err, buf)| {
-            let lines = buf
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot();
+            let lines = buf.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
             (err.clone(), lines)
         })
+    }
+
+    pub fn plugin_tools(&self) -> Vec<PluginToolDef> {
+        self.tools.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn is_plugin_tool(&self, name: &str) -> bool {
+        self.tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|t| t.name == name)
+    }
+
+    pub fn is_plugin_tool_sequential(&self, name: &str) -> bool {
+        self.tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|t| t.name == name)
+            .is_some_and(|t| t.sequential)
+    }
+
+    pub fn has_before_call_hook(&self, tool_name: &str) -> bool {
+        if self.options.disabled {
+            return false;
+        }
+        self.before_call_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|f| filter_matches(f, tool_name))
+    }
+
+    pub fn has_after_result_hook(&self, tool_name: &str) -> bool {
+        if self.options.disabled {
+            return false;
+        }
+        self.after_result_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|f| filter_matches(f, tool_name))
+    }
+
+    pub fn commands(&self) -> Vec<PluginCommandDef> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn find_command(&self, invoked_name: &str) -> Option<PluginCommandDef> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|c| c.invoked_name.eq_ignore_ascii_case(invoked_name))
+            .cloned()
     }
 
     fn emit_notice(&self, plugin_id: &str, level: UiNotifyLevel, message: impl Into<String>) {
@@ -819,13 +1259,34 @@ impl PluginHost {
         let mut fields = Vec::new();
         let mut snaps = Vec::new();
         let mut log_map = BTreeMap::new();
+        let mut tools = Vec::new();
+        let mut commands = Vec::new();
+        let mut before_filters = Vec::new();
+        let mut after_filters = Vec::new();
+        let mut any_input = false;
+
         for p in &inner.plugins {
-            if matches!(
+            let active = matches!(
                 p.state,
                 PluginRuntimeState::Ready | PluginRuntimeState::Running
-            ) && let Some(ref f) = p.spec.output
-            {
-                fields.push(f.clone());
+            );
+            if active {
+                if let Some(ref f) = p.spec.output {
+                    fields.push(f.clone());
+                }
+                if p.client.is_some() {
+                    tools.extend(p.tools.iter().cloned());
+                    commands.extend(p.commands.iter().cloned());
+                    if let Some(filter) = p.subscribed_events.get("tool.before_call") {
+                        before_filters.push(filter.clone());
+                    }
+                    if let Some(filter) = p.subscribed_events.get("tool.after_result") {
+                        after_filters.push(filter.clone());
+                    }
+                    if p.subscribed_events.contains_key("input") {
+                        any_input = true;
+                    }
+                }
             }
             let err = match &p.state {
                 PluginRuntimeState::Errored(msg) => Some(msg.clone()),
@@ -839,30 +1300,49 @@ impl PluginHost {
                 description: p.spec.description.clone(),
                 from_cli: p.spec.from_cli,
                 state: p.state.clone(),
-                events: p.subscribed_events.iter().cloned().collect(),
+                events: p.subscribed_events.keys().cloned().collect(),
+                tools: p.tools.iter().map(|t| t.name.clone()).collect(),
+                commands: p.commands.iter().map(|c| c.invoked_name.clone()).collect(),
             });
         }
         *self.fields.lock().unwrap_or_else(|e| e.into_inner()) = fields;
         *self.snapshots.lock().unwrap_or_else(|e| e.into_inner()) = snaps;
         *self.log_registry.lock().unwrap_or_else(|e| e.into_inner()) = log_map;
+        *self.tools.lock().unwrap_or_else(|e| e.into_inner()) = tools;
+        *self.commands.lock().unwrap_or_else(|e| e.into_inner()) = commands.clone();
+        *self
+            .before_call_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = before_filters;
+        *self
+            .after_result_filters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = after_filters;
+        self.has_input_hook.store(any_input, Ordering::SeqCst);
+        self.ui_sink.emit(PluginUiEvent::CommandsChanged(commands));
     }
 
     /// Load manifests with per-plugin fault isolation, initialize v2 daemons,
-    /// and dispatch `event/session_start`.
+    /// register tools/commands, and dispatch `event/session_start`.
     pub async fn start_session(&self, reason: &str, ctx: &SessionContext) {
         if self.options.disabled {
             return;
         }
         let mut inner = self.inner.lock().await;
-        // Shutdown any prior instances first.
-        shutdown_plugins_locked(&mut inner, "restart", Duration::from_millis(500), &self.ui_sink)
-            .await;
+        shutdown_plugins_locked(
+            &mut inner,
+            "restart",
+            Duration::from_millis(500),
+            &self.ui_sink,
+        )
+        .await;
 
         let mut loaded = Vec::new();
         let mut seen_ids = BTreeSet::new();
         let mut seen_fields = BTreeSet::new();
+        let mut seen_tools = BTreeSet::new();
+        let mut used_commands = BTreeSet::new();
 
-        // 1. Load plugins enabled in plugins.json
         if let Some(ref root) = self.root {
             match read_plugins_config(root) {
                 Ok(cfg) => {
@@ -901,7 +1381,6 @@ impl PluginHost {
             }
         }
 
-        // 2. Load CLI `--plugin <path>` entries
         for extra in &self.options.extra_paths {
             let label = extra
                 .file_stem()
@@ -932,7 +1411,6 @@ impl PluginHost {
             }
         }
 
-        // 3. Filter by mode, check output field collisions, spawn v2 daemons
         for spec in loaded {
             if !spec.modes.contains(&self.mode) {
                 continue;
@@ -956,6 +1434,8 @@ impl PluginHost {
                     state: PluginRuntimeState::Errored(msg),
                     client: None,
                     logs,
+                    tools: Vec::new(),
+                    commands: Vec::new(),
                 });
                 continue;
             }
@@ -970,6 +1450,8 @@ impl PluginHost {
                         client: None,
                         logs,
                         subscribed_events: events,
+                        tools: Vec::new(),
+                        commands: Vec::new(),
                     });
                 }
                 TransportKind::Stdio => {
@@ -991,6 +1473,8 @@ impl PluginHost {
                                 state: PluginRuntimeState::Errored(msg),
                                 client: None,
                                 logs,
+                                tools: Vec::new(),
+                                commands: Vec::new(),
                             });
                             continue;
                         }
@@ -1001,9 +1485,11 @@ impl PluginHost {
                         command: &spec.command,
                         dir: &spec.dir,
                         env_overrides: &env_resolved,
+                        has_ui: self.mode.has_ui(),
                         ui_caps: spec.ui_caps,
                         ui_sink: sink,
                         status_keys: Arc::clone(&inner.active_status_keys),
+                        widget_keys: Arc::clone(&inner.active_widget_keys),
                         logs: Arc::clone(&logs),
                     }) {
                         Ok(c) => Arc::new(c),
@@ -1023,6 +1509,8 @@ impl PluginHost {
                                 state: PluginRuntimeState::Errored(msg),
                                 client: None,
                                 logs,
+                                tools: Vec::new(),
+                                commands: Vec::new(),
                             });
                             continue;
                         }
@@ -1064,6 +1552,8 @@ impl PluginHost {
                                     state: PluginRuntimeState::Errored(msg),
                                     client: None,
                                     logs,
+                                    tools: Vec::new(),
+                                    commands: Vec::new(),
                                 });
                                 continue;
                             }
@@ -1074,20 +1564,41 @@ impl PluginHost {
                                     .filter_map(Value::as_str)
                                     .map(ToOwned::to_owned)
                                     .collect();
-                                // Narrow to events declared in manifest.
-                                subscribed = subscribed
-                                    .intersection(&requested)
-                                    .cloned()
-                                    .collect();
+                                subscribed.retain(|k, _| requested.contains(k));
                             }
+                            let mut warnings = Vec::new();
+                            let reg_tools = if spec.allow_tools {
+                                parse_init_tools(&spec.id, &res, &mut seen_tools, &mut warnings)
+                            } else {
+                                Vec::new()
+                            };
+                            let reg_commands = if spec.allow_commands {
+                                parse_init_commands(
+                                    &spec.id,
+                                    &res,
+                                    &mut used_commands,
+                                    &mut warnings,
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            for w in warnings {
+                                if let Ok(mut g) = logs.lock() {
+                                    g.push(format!("[host] {w}"));
+                                }
+                                self.emit_notice(&spec.id, UiNotifyLevel::Warning, w);
+                            }
+
                             let mut managed = ManagedPlugin {
                                 spec,
                                 state: PluginRuntimeState::Running,
                                 client: Some(client),
                                 logs,
                                 subscribed_events: subscribed,
+                                tools: reg_tools,
+                                commands: reg_commands,
                             };
-                            if managed.subscribed_events.contains("session.start") {
+                            if managed.subscribed_events.contains_key("session.start") {
                                 let params = json!({
                                     "reason": reason,
                                     "cwd": ctx.cwd.display().to_string(),
@@ -1137,6 +1648,8 @@ impl PluginHost {
                                 state: PluginRuntimeState::Errored(msg),
                                 client: None,
                                 logs,
+                                tools: Vec::new(),
+                                commands: Vec::new(),
                             });
                         }
                     }
@@ -1146,7 +1659,6 @@ impl PluginHost {
         self.sync_caches(&inner);
     }
 
-    /// Gracefully shut down current plugins, reload manifests, and start fresh.
     pub async fn reload(&self, ctx: &SessionContext) -> Vec<PluginSnapshot> {
         self.shutdown_session("reload", Duration::from_millis(1_000))
             .await;
@@ -1154,9 +1666,7 @@ impl PluginHost {
         self.snapshots()
     }
 
-    /// Drain in-flight settled hooks, emit `event/session_shutdown`, and stop daemons.
     pub async fn shutdown_session(&self, reason: &str, drain_timeout: Duration) {
-        // 1. Drain any background `agent_settled` dispatches within budget.
         let handles: Vec<_> = {
             let mut guard = self.in_flight.lock().await;
             std::mem::take(&mut *guard)
@@ -1169,10 +1679,79 @@ impl PluginHost {
             })
             .await;
         }
-        // 2. Shut down all managed plugins.
         let mut inner = self.inner.lock().await;
         shutdown_plugins_locked(&mut inner, reason, drain_timeout, &self.ui_sink).await;
         self.sync_caches(&inner);
+    }
+
+    /// Dispatch `event/input` to subscribed v2 plugins. Transforms chain in load order;
+    /// first `handled` short-circuits and skips agent execution.
+    pub async fn on_input(&self, text: &str, source: &str) -> InputOutcome {
+        if self.options.disabled || !self.has_input_hook.load(Ordering::Relaxed) {
+            return InputOutcome::Continue(text.to_owned());
+        }
+        let targets: Vec<RpcTarget> = {
+            let inner = self.inner.lock().await;
+            inner
+                .plugins
+                .iter()
+                .filter(|p| p.subscribed_events.contains_key("input"))
+                .filter_map(|p| {
+                    p.client.as_ref().map(|c| RpcTarget {
+                        id: p.spec.id.clone(),
+                        client: Arc::clone(c),
+                        timeout: Duration::from_millis(p.spec.request_timeout_ms),
+                        logs: Arc::clone(&p.logs),
+                    })
+                })
+                .collect()
+        };
+        let mut current = text.to_owned();
+        let mut dead = Vec::new();
+        for target in targets {
+            let params = json!({
+                "text": current,
+                "source": source,
+            });
+            match target
+                .client
+                .call("event/input", params, target.timeout)
+                .await
+            {
+                Ok(val) => match val.get("action").and_then(Value::as_str) {
+                    Some("handled") => {
+                        if !dead.is_empty() {
+                            self.mark_dead(dead).await;
+                        }
+                        return InputOutcome::Handled;
+                    }
+                    Some("transform") => {
+                        if let Some(next) = val.get("text").and_then(Value::as_str) {
+                            current = next.to_owned();
+                        }
+                    }
+                    _ => {}
+                },
+                Err(err) => {
+                    let msg = format!("input hook failed: {err:#}");
+                    if let Ok(mut g) = target.logs.lock() {
+                        g.push(format!("[host] {msg}"));
+                    }
+                    self.emit_notice(
+                        &target.id,
+                        UiNotifyLevel::Warning,
+                        format!("Plugin {}: {msg}", target.id),
+                    );
+                    if !target.client.is_alive() {
+                        dead.push((target.id, msg));
+                    }
+                }
+            }
+        }
+        if !dead.is_empty() {
+            self.mark_dead(dead).await;
+        }
+        InputOutcome::Continue(current)
     }
 
     /// Dispatch `event/before_turn` to subscribed v2 plugins and collect structured additions.
@@ -1186,14 +1765,14 @@ impl PluginHost {
         if self.options.disabled {
             return additions;
         }
-        let targets: Vec<BeforeTurnTarget> = {
+        let targets: Vec<RpcTarget> = {
             let inner = self.inner.lock().await;
             inner
                 .plugins
                 .iter()
-                .filter(|p| p.subscribed_events.contains("before_turn"))
+                .filter(|p| p.subscribed_events.contains_key("before_turn"))
                 .filter_map(|p| {
-                    p.client.as_ref().map(|c| BeforeTurnTarget {
+                    p.client.as_ref().map(|c| RpcTarget {
                         id: p.spec.id.clone(),
                         client: Arc::clone(c),
                         timeout: Duration::from_millis(p.spec.request_timeout_ms),
@@ -1216,7 +1795,7 @@ impl PluginHost {
         });
 
         let mut dead = Vec::new();
-        for BeforeTurnTarget {
+        for RpcTarget {
             id,
             client,
             timeout,
@@ -1255,8 +1834,9 @@ impl PluginHost {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        let clipped = clip_bytes(msg, MAX_TURN_MESSAGE_BYTES);
-                        additions.messages.push(clipped);
+                        additions
+                            .messages
+                            .push(clip_bytes(msg, MAX_TURN_MESSAGE_BYTES));
                     }
                 }
                 Err(err) => {
@@ -1264,11 +1844,7 @@ impl PluginHost {
                     if let Ok(mut g) = logs.lock() {
                         g.push(format!("[host] {msg}"));
                     }
-                    self.emit_notice(
-                        &id,
-                        UiNotifyLevel::Warning,
-                        format!("Plugin {id}: {msg}"),
-                    );
+                    self.emit_notice(&id, UiNotifyLevel::Warning, format!("Plugin {id}: {msg}"));
                     if !client.is_alive() {
                         dead.push((id, msg));
                     }
@@ -1281,8 +1857,368 @@ impl PluginHost {
         additions
     }
 
-    /// Spawn `agent_settled` dispatch in the background (non-blocking for TUI) while
-    /// tracking the handle so `shutdown_session` can drain it cleanly.
+    /// Dispatch `event/tool_before_call` to matching gate plugins in load order.
+    ///
+    /// Fail-closed: if any subscribed gate plugin errors, crashes, or times out,
+    /// the tool call is blocked rather than silently allowed.
+    pub async fn on_tool_before_call(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        mut input: Value,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> ToolBeforeCallOutcome {
+        if !self.has_before_call_hook(tool_name) {
+            return ToolBeforeCallOutcome::Allow { input };
+        }
+        let targets: Vec<RpcTarget> = {
+            let inner = self.inner.lock().await;
+            inner
+                .plugins
+                .iter()
+                .filter(|p| {
+                    p.subscribed_events
+                        .get("tool.before_call")
+                        .is_some_and(|f| filter_matches(f, tool_name))
+                })
+                .filter_map(|p| {
+                    p.client.as_ref().map(|c| {
+                        let base_ms = p.spec.request_timeout_ms;
+                        let effective_ms = if p.spec.ui_caps.dialog {
+                            base_ms.max(60_000)
+                        } else {
+                            base_ms
+                        };
+                        RpcTarget {
+                            id: p.spec.id.clone(),
+                            client: Arc::clone(c),
+                            timeout: Duration::from_millis(effective_ms),
+                            logs: Arc::clone(&p.logs),
+                        }
+                    })
+                })
+                .collect()
+        };
+
+        let mut dead = Vec::new();
+        for target in targets {
+            let params = json!({
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "input": input,
+            });
+            match target
+                .client
+                .call_cancellable(
+                    "event/tool_before_call",
+                    params,
+                    target.timeout,
+                    Some(cancel_rx.clone()),
+                )
+                .await
+            {
+                Ok(val) => {
+                    if val.get("block").and_then(Value::as_bool) == Some(true) {
+                        let reason = val
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| format!("Blocked by plugin {}", target.id));
+                        let terminate = val
+                            .get("terminate")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !dead.is_empty() {
+                            self.mark_dead(dead).await;
+                        }
+                        return ToolBeforeCallOutcome::Block { reason, terminate };
+                    }
+                    if let Some(patched @ Value::Object(_)) = val.get("input") {
+                        input = patched.clone();
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("tool.before_call failed (fail-closed): {err:#}");
+                    if let Ok(mut g) = target.logs.lock() {
+                        g.push(format!("[host] {msg}"));
+                    }
+                    self.emit_notice(
+                        &target.id,
+                        UiNotifyLevel::Error,
+                        format!("Plugin {}: {msg}", target.id),
+                    );
+                    if !target.client.is_alive() {
+                        dead.push((target.id.clone(), msg.clone()));
+                    }
+                    if !dead.is_empty() {
+                        self.mark_dead(dead).await;
+                    }
+                    return ToolBeforeCallOutcome::Block {
+                        reason: format!("Plugin {} gate error: {err:#}", target.id),
+                        terminate: false,
+                    };
+                }
+            }
+        }
+        if !dead.is_empty() {
+            self.mark_dead(dead).await;
+        }
+        ToolBeforeCallOutcome::Allow { input }
+    }
+
+    /// Dispatch `event/tool_after_result` middleware chain in load order.
+    /// Preserves `output.process` unless explicitly replaced.
+    pub async fn on_tool_after_result(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        input: &Value,
+        output: &mut ToolOutput,
+    ) {
+        if !self.has_after_result_hook(tool_name) {
+            return;
+        }
+        let targets: Vec<RpcTarget> = {
+            let inner = self.inner.lock().await;
+            inner
+                .plugins
+                .iter()
+                .filter(|p| {
+                    p.subscribed_events
+                        .get("tool.after_result")
+                        .is_some_and(|f| filter_matches(f, tool_name))
+                })
+                .filter_map(|p| {
+                    p.client.as_ref().map(|c| RpcTarget {
+                        id: p.spec.id.clone(),
+                        client: Arc::clone(c),
+                        timeout: Duration::from_millis(p.spec.request_timeout_ms),
+                        logs: Arc::clone(&p.logs),
+                    })
+                })
+                .collect()
+        };
+
+        let mut dead = Vec::new();
+        for target in targets {
+            let params = json!({
+                "tool_call_id": tool_call_id,
+                "tool_name": tool_name,
+                "input": input,
+                "content": output.content,
+                "is_error": output.is_error,
+                "process": output.process,
+            });
+            match target
+                .client
+                .call("event/tool_after_result", params, target.timeout)
+                .await
+            {
+                Ok(val) => {
+                    if let Some(content) = val.get("content").and_then(Value::as_str) {
+                        output.content = clip_bytes(content, MAX_TOOL_OUTPUT_BYTES);
+                    }
+                    if let Some(is_error) = val.get("is_error").and_then(Value::as_bool) {
+                        output.is_error = is_error;
+                    }
+                    if let Some(proc_val) = val.get("process") {
+                        if proc_val.is_null() {
+                            output.process = None;
+                        } else if let Ok(parsed) = serde_json::from_value(proc_val.clone()) {
+                            output.process = Some(parsed);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("tool.after_result failed: {err:#}");
+                    if let Ok(mut g) = target.logs.lock() {
+                        g.push(format!("[host] {msg}"));
+                    }
+                    self.emit_notice(
+                        &target.id,
+                        UiNotifyLevel::Warning,
+                        format!("Plugin {}: {msg}", target.id),
+                    );
+                    if !target.client.is_alive() {
+                        dead.push((target.id, msg));
+                    }
+                }
+            }
+        }
+        if !dead.is_empty() {
+            self.mark_dead(dead).await;
+        }
+    }
+
+    /// Execute a plugin-registered tool via `tool/execute`.
+    pub async fn execute_tool(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        args: &Value,
+        cancel_rx: watch::Receiver<bool>,
+        on_progress: impl Fn(String) + Send + Sync + 'static,
+    ) -> Option<PluginToolOutcome> {
+        let target: RpcTarget = {
+            let inner = self.inner.lock().await;
+            inner.plugins.iter().find_map(|p| {
+                if !p.tools.iter().any(|t| t.name == tool_name) {
+                    return None;
+                }
+                p.client.as_ref().map(|c| {
+                    let base_ms = p.spec.request_timeout_ms;
+                    let effective_ms = if p.spec.ui_caps.dialog {
+                        base_ms.max(60_000)
+                    } else {
+                        base_ms.max(30_000)
+                    };
+                    RpcTarget {
+                        id: p.spec.id.clone(),
+                        client: Arc::clone(c),
+                        timeout: Duration::from_millis(effective_ms),
+                        logs: Arc::clone(&p.logs),
+                    }
+                })
+            })?
+        };
+
+        target
+            .client
+            .register_progress(tool_call_id.to_owned(), Arc::new(on_progress));
+        let params = json!({
+            "tool_call_id": tool_call_id,
+            "name": tool_name,
+            "arguments": args,
+        });
+        let res = target
+            .client
+            .call_cancellable("tool/execute", params, target.timeout, Some(cancel_rx))
+            .await;
+        target.client.unregister_progress(tool_call_id);
+
+        match res {
+            Ok(val) => {
+                let content = val
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(|s| clip_bytes(s, MAX_TOOL_OUTPUT_BYTES))
+                    .unwrap_or_else(|| val.to_string());
+                let is_error = val
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let terminate = val
+                    .get("terminate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Some(PluginToolOutcome {
+                    output: ToolOutput {
+                        process: None,
+                        content,
+                        images: Vec::new(),
+                        is_error,
+                    },
+                    terminate,
+                })
+            }
+            Err(err) => {
+                let msg = format!("tool '{tool_name}' failed: {err:#}");
+                if let Ok(mut g) = target.logs.lock() {
+                    g.push(format!("[host] {msg}"));
+                }
+                if !target.client.is_alive() {
+                    self.mark_dead(vec![(target.id.clone(), msg.clone())]).await;
+                }
+                Some(PluginToolOutcome {
+                    output: ToolOutput {
+                        process: None,
+                        content: format!("Error: {msg}"),
+                        images: Vec::new(),
+                        is_error: true,
+                    },
+                    terminate: false,
+                })
+            }
+        }
+    }
+
+    /// Execute a plugin-registered slash command via `command/execute`.
+    pub async fn execute_command(
+        &self,
+        invoked_name: &str,
+        args: &str,
+        ctx: &SessionContext,
+    ) -> Option<Result<CommandOutcome>> {
+        let (cmd_def, target) = {
+            let inner = self.inner.lock().await;
+            inner.plugins.iter().find_map(|p| {
+                let def = p
+                    .commands
+                    .iter()
+                    .find(|c| c.invoked_name.eq_ignore_ascii_case(invoked_name))?
+                    .clone();
+                let c = p.client.as_ref()?;
+                let base_ms = p.spec.request_timeout_ms;
+                let effective_ms = if p.spec.ui_caps.dialog {
+                    base_ms.max(60_000)
+                } else {
+                    base_ms
+                };
+                Some((
+                    def,
+                    RpcTarget {
+                        id: p.spec.id.clone(),
+                        client: Arc::clone(c),
+                        timeout: Duration::from_millis(effective_ms),
+                        logs: Arc::clone(&p.logs),
+                    },
+                ))
+            })?
+        };
+        let params = json!({
+            "name": cmd_def.original_name,
+            "invoked_name": cmd_def.invoked_name,
+            "args": args,
+            "cwd": ctx.cwd.display().to_string(),
+            "session_id": ctx.session_id,
+            "model": ctx.model,
+            "provider": ctx.provider,
+        });
+        match target
+            .client
+            .call("command/execute", params, target.timeout)
+            .await
+        {
+            Ok(val) => {
+                let notice = val
+                    .get("notice")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| clip_bytes(s, MAX_TURN_MESSAGE_BYTES));
+                let prompt = val
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                Some(Ok(CommandOutcome { notice, prompt }))
+            }
+            Err(err) => {
+                let msg = format!("command {} failed: {err:#}", cmd_def.invoked_name);
+                if let Ok(mut g) = target.logs.lock() {
+                    g.push(format!("[host] {msg}"));
+                }
+                if !target.client.is_alive() {
+                    self.mark_dead(vec![(target.id, msg.clone())]).await;
+                }
+                Some(Err(anyhow::anyhow!("{msg}")))
+            }
+        }
+    }
+
     pub fn dispatch_settled_background(self: &Arc<Self>, event: SettledEvent) {
         if self.options.disabled {
             return;
@@ -1299,19 +2235,14 @@ impl PluginHost {
         });
     }
 
-    /// Dispatch `agent_settled` (and v1 `turn.completed`) in enablement order.
     pub async fn dispatch_settled(&self, event: SettledEvent) {
         if self.options.disabled {
             return;
         }
         enum Action {
-            V1(PluginSpec, Arc<Mutex<LogBuffer>>),
-            V2Oneshot(PluginSpec, Arc<Mutex<LogBuffer>>),
-            V2Rpc(
-                PluginSpec,
-                Arc<RpcPluginClient>,
-                Arc<Mutex<LogBuffer>>,
-            ),
+            V1(PluginSpec, SharedLogs),
+            V2Oneshot(PluginSpec, SharedLogs),
+            V2Rpc(PluginSpec, Arc<RpcPluginClient>, SharedLogs),
         }
         let actions: Vec<Action> = {
             let inner = self.inner.lock().await;
@@ -1323,13 +2254,11 @@ impl PluginHost {
                         matches!(p.state, PluginRuntimeState::Ready)
                             .then(|| Action::V1(p.spec.clone(), Arc::clone(&p.logs)))
                     }
-                    TransportKind::Oneshot => {
-                        (matches!(p.state, PluginRuntimeState::Ready)
-                            && p.subscribed_events.contains("agent.settled"))
-                        .then(|| Action::V2Oneshot(p.spec.clone(), Arc::clone(&p.logs)))
-                    }
+                    TransportKind::Oneshot => (matches!(p.state, PluginRuntimeState::Ready)
+                        && p.subscribed_events.contains_key("agent.settled"))
+                    .then(|| Action::V2Oneshot(p.spec.clone(), Arc::clone(&p.logs))),
                     TransportKind::Stdio => {
-                        if !p.subscribed_events.contains("agent.settled") {
+                        if !p.subscribed_events.contains_key("agent.settled") {
                             return None;
                         }
                         p.client.as_ref().map(|c| {
@@ -1481,7 +2410,6 @@ impl PluginHost {
         }
     }
 
-    /// Best-effort notification when the UI enters a blocking user prompt/picker.
     pub fn notify_ui_prompt_start(self: &Arc<Self>, kind: &str, title: &str) {
         if self.options.disabled {
             return;
@@ -1493,7 +2421,7 @@ impl PluginHost {
             let inner = host.inner.lock().await;
             let params = json!({ "kind": kind, "title": title });
             for p in &inner.plugins {
-                if p.subscribed_events.contains("ui_prompt.start")
+                if p.subscribed_events.contains_key("ui_prompt.start")
                     && let Some(ref client) = p.client
                 {
                     let _ = client.notify("event/ui_prompt_start", params.clone());
@@ -1502,7 +2430,6 @@ impl PluginHost {
         });
     }
 
-    /// Best-effort notification when the UI leaves a blocking user prompt/picker.
     pub fn notify_ui_prompt_end(self: &Arc<Self>) {
         if self.options.disabled {
             return;
@@ -1511,7 +2438,7 @@ impl PluginHost {
         tokio::spawn(async move {
             let inner = host.inner.lock().await;
             for p in &inner.plugins {
-                if p.subscribed_events.contains("ui_prompt.end")
+                if p.subscribed_events.contains_key("ui_prompt.end")
                     && let Some(ref client) = p.client
                 {
                     let _ = client.notify("event/ui_prompt_end", json!({}));
@@ -1527,7 +2454,13 @@ impl PluginHost {
                 p.state = PluginRuntimeState::Errored(reason);
                 p.client = None;
             }
-            clear_status_keys_for(&inner.active_status_keys, &id, &self.ui_sink);
+            clear_keys_for(&inner.active_status_keys, &id, |key| {
+                self.ui_sink.emit(PluginUiEvent::Status { key, text: None });
+            });
+            clear_keys_for(&inner.active_widget_keys, &id, |key| {
+                self.ui_sink
+                    .emit(PluginUiEvent::Widget { key, lines: None });
+            });
         }
         self.sync_caches(&inner);
     }
@@ -1599,13 +2532,23 @@ async fn shutdown_plugins_locked(
     let params = json!({ "reason": reason });
     for p in &mut inner.plugins {
         if let Some(client) = p.client.take() {
-            if p.subscribed_events.contains("session.shutdown") && !timeout.is_zero() {
+            if p.subscribed_events.contains_key("session.shutdown") && !timeout.is_zero() {
                 let budget = timeout.min(Duration::from_millis(1_000));
-                let _ = client.call("event/session_shutdown", params.clone(), budget).await;
+                let _ = client
+                    .call("event/session_shutdown", params.clone(), budget)
+                    .await;
             }
-            client.shutdown(timeout.min(Duration::from_millis(500))).await;
+            client
+                .shutdown(timeout.min(Duration::from_millis(500)))
+                .await;
         }
-        clear_status_keys_for(&inner.active_status_keys, &p.spec.id, ui_sink);
+        let pid = p.spec.id.clone();
+        clear_keys_for(&inner.active_status_keys, &pid, |key| {
+            ui_sink.emit(PluginUiEvent::Status { key, text: None });
+        });
+        clear_keys_for(&inner.active_widget_keys, &pid, |key| {
+            ui_sink.emit(PluginUiEvent::Widget { key, lines: None });
+        });
         if !matches!(p.state, PluginRuntimeState::Errored(_)) {
             p.state = PluginRuntimeState::Stopped;
         }
@@ -1614,12 +2557,15 @@ async fn shutdown_plugins_locked(
     if let Ok(mut keys) = inner.active_status_keys.lock() {
         keys.clear();
     }
+    if let Ok(mut keys) = inner.active_widget_keys.lock() {
+        keys.clear();
+    }
 }
 
-fn clear_status_keys_for(
+fn clear_keys_for(
     active_keys: &Arc<Mutex<BTreeSet<String>>>,
     plugin_id: &str,
-    ui_sink: &PluginUiSink,
+    mut emit: impl FnMut(String),
 ) {
     let prefix = format!("{plugin_id}:");
     let removed: Vec<String> = if let Ok(mut keys) = active_keys.lock() {
@@ -1636,11 +2582,7 @@ fn clear_status_keys_for(
         Vec::new()
     };
     for key in removed {
-        ui_sink.emit(PluginUiEvent::Status {
-            plugin_id: plugin_id.to_owned(),
-            key,
-            text: None,
-        });
+        emit(key);
     }
 }
 
@@ -1660,8 +2602,10 @@ fn errored_placeholder(id: String, from_cli: bool, msg: String) -> ManagedPlugin
             env: BTreeMap::new(),
             startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
-            events: BTreeSet::new(),
+            events: EventFilterMap::new(),
             ui_caps: UiCapabilities::default(),
+            allow_tools: false,
+            allow_commands: false,
             output: None,
             dir: PathBuf::new(),
             from_cli,
@@ -1670,7 +2614,9 @@ fn errored_placeholder(id: String, from_cli: bool, msg: String) -> ManagedPlugin
         state: PluginRuntimeState::Errored(msg),
         client: None,
         logs,
-        subscribed_events: BTreeSet::new(),
+        subscribed_events: EventFilterMap::new(),
+        tools: Vec::new(),
+        commands: Vec::new(),
     }
 }
 
@@ -1696,11 +2642,7 @@ fn clip_bytes(s: &str, max_bytes: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-async fn invoke_oneshot(
-    spec: &PluginSpec,
-    payload: String,
-    logs: &Arc<Mutex<LogBuffer>>,
-) -> Result<()> {
+async fn invoke_oneshot(spec: &PluginSpec, payload: String, logs: &SharedLogs) -> Result<()> {
     let env_overrides = resolve_plugin_env(&spec.env)?;
     let mut cmd = Command::new(&spec.command[0]);
     super::secrets::strip(cmd.as_std_mut());
@@ -1749,8 +2691,7 @@ async fn invoke_oneshot(
 }
 
 /// Streaming trailer filter: delays ONLY suffix lines that could still be stripped
-/// by `extract()`. Non-trailer lines (including mid-response mentions of `<gap-...>`
-/// followed by body text) flush immediately without stalling the live stream.
+/// by `extract()`. Non-trailer lines flush immediately without stalling live output.
 pub struct Filter {
     fields: Vec<String>,
     pending: String,
@@ -1777,9 +2718,6 @@ impl Filter {
         self.pending
     }
 
-    /// Find the earliest byte index in `self.pending` that could still be part of
-    /// a contiguous trailing `<gap-...>` block (plus trailing whitespace) stripped
-    /// by `extract()`. Returns `self.pending.len()` if nothing needs buffering.
     fn buffered_suffix_start(&self) -> usize {
         let s = self.pending.as_str();
         let Some(last_nl) = s.rfind('\n') else {

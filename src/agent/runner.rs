@@ -557,17 +557,32 @@ impl AgentRuntime {
         Ok(rt)
     }
 
+    pub(crate) fn all_tool_specs(&self) -> Vec<ToolSpec> {
+        let mut specs = builtin_tool_specs().to_vec();
+        if self.subagent_mode == SubagentMode::Root && !self.plugins.is_disabled() {
+            for pt in self.plugins.plugin_tools() {
+                specs.push(pt.to_tool_spec());
+            }
+        }
+        specs
+    }
+
     pub(crate) fn active_tool_specs(&self) -> Vec<ToolSpec> {
-        builtin_tool_specs()
-            .iter()
+        let plugin_tools = if self.subagent_mode == SubagentMode::Root {
+            self.plugins.plugin_tools()
+        } else {
+            Vec::new()
+        };
+        self.all_tool_specs()
+            .into_iter()
             .filter(|t| {
                 if self.subagent_mode == SubagentMode::Root {
-                    self.tool_face.is_on_wire(&t.name) && self.is_tool_allowed(&t.name)
+                    self.tool_face.is_on_wire_with_plugins(&t.name, &plugin_tools)
+                        && self.is_tool_allowed(&t.name)
                 } else {
                     self.is_tool_allowed(&t.name)
                 }
             })
-            .cloned()
             .collect()
     }
 
@@ -683,10 +698,25 @@ impl AgentRuntime {
             "You are an assistant running inside gap-harness on the user's local {HOST_OS} machine. You have direct {capabilities} capabilities. {BASE_SYSTEM_PROMPT}\n\n{}",
             self.env_context
         );
-        let roster = super::tool_face::ToolFaceState::render_roster();
+        let plugin_tools = self.plugins.plugin_tools();
+        let roster = super::tool_face::ToolFaceState::render_roster_with_plugins(&plugin_tools);
         if !roster.is_empty() {
             base.push('\n');
             base.push_str(&roster);
+        }
+        let mut plugin_guidelines = Vec::new();
+        for pt in &plugin_tools {
+            if self.tool_face.is_on_wire_with_plugins(&pt.name, &plugin_tools) {
+                plugin_guidelines.extend(pt.prompt_guidelines.iter().cloned());
+            }
+        }
+        if !plugin_guidelines.is_empty() {
+            base.push_str("\nPlugin tool guidelines:\n");
+            for g in plugin_guidelines {
+                base.push_str("- ");
+                base.push_str(&g);
+                base.push('\n');
+            }
         }
         if let Some(ref prefs) = self.user_prefs {
             base.push_str("\n\n");
@@ -1458,7 +1488,7 @@ impl AgentRuntime {
             }
 
             let mut steer = None;
-            let batch_aborted = self
+            let batch_outcome = self
                 .run_tool_batch(
                     Some(provider),
                     output.tool_calls,
@@ -1474,9 +1504,15 @@ impl AgentRuntime {
                     },
                 )
                 .await?;
-            aborted = batch_aborted;
-            if aborted {
-                break;
+            match batch_outcome {
+                dispatch::BatchOutcome::Aborted => {
+                    aborted = true;
+                    break;
+                }
+                dispatch::BatchOutcome::Terminated => {
+                    break;
+                }
+                dispatch::BatchOutcome::Continue => {}
             }
             if let Some(next_msg) = steer.or_else(|| try_recv_steer(&mut steer_rx)) {
                 budget = self.reload_turn_budget(None)?;
@@ -1915,7 +1951,9 @@ impl AgentRuntime {
                             && self.is_tool_allowed(&tc.name)
                             && let Ok(args) = serde_json::from_str::<Value>(&tc.arguments)
                         {
-                            if let Some(tool) = Tool::parse(&tc.name).filter(|t| t.traits().speculative) {
+                            if let Some(tool) = Tool::parse(&tc.name).filter(|t| {
+                                t.traits().speculative && !self.plugins.has_before_call_hook(&tc.name)
+                            }) {
                                 let cwd = self.cwd.clone();
                                 let events = event_tx.clone();
                                 let tool_id = tc.id.clone();

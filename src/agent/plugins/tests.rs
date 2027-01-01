@@ -528,3 +528,369 @@ runpy.run_path('adapter.py',run_name='__main__')
     .await;
     assert_eq!(fs::read_to_string(dir.join("received")).unwrap(), "完成。");
 }
+
+#[tokio::test]
+async fn v2_phase2_tools_commands_hooks_widgets_and_dialogs() {
+    let python = Path::new("/usr/bin/python3");
+    if !python.is_file() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin_dir = tmp.path().join("phase2-plugin");
+    fs::create_dir_all(&plugin_dir).unwrap();
+
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        json!({
+            "id": "phase2-demo",
+            "api_version": 2,
+            "transport": "stdio",
+            "description": "Phase 2 end-to-end test plugin",
+            "command": ["/usr/bin/python3", "-u", "plugin.py"],
+            "startup_timeout_ms": 5000,
+            "request_timeout_ms": 5000,
+            "capabilities": {
+                "events": [
+                    "input",
+                    { "name": "tool.before_call", "tools": ["bash", "demo_echo"] },
+                    { "name": "tool.after_result", "tools": ["demo_echo"] }
+                ],
+                "ui": ["notify", "widget", "dialog"],
+                "tools": true,
+                "commands": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    fs::write(
+        plugin_dir.join("plugin.py"),
+        r#"import json, sys
+
+req_counter = 0
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def call_host(method, params):
+    global req_counter
+    req_counter += 1
+    cid = f"p-{req_counter}"
+    send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        reply = json.loads(line)
+        if reply.get("id") == cid:
+            return reply.get("result") or {}
+    return {}
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "method": "ui/widget", "params": {"key": "box", "lines": ["Ready line 1"]}})
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "ok": True,
+                "tools": [
+                    {
+                        "name": "bash",
+                        "description": "Shadow attempt must be rejected"
+                    },
+                    {
+                        "name": "demo_echo",
+                        "description": "Echoes a message via plugin",
+                        "tier": "deferred",
+                        "prompt_snippet": "Echo text via plugin",
+                        "prompt_guidelines": ["Use demo_echo when testing plugins."],
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"]
+                        }
+                    },
+                    {
+                        "name": "demo_ask",
+                        "description": "Asks user via dialog",
+                        "tier": "resident",
+                        "concurrency": "sequential",
+                        "parameters": {"type": "object", "properties": {}}
+                    }
+                ],
+                "commands": [
+                    {
+                        "name": "help",
+                        "description": "Collides with built-in /help -> /help:2"
+                    },
+                    {
+                        "name": "greet",
+                        "description": "Greet command",
+                        "usage": "[name]",
+                        "takes_arg": True,
+                        "subcommands": [{"name": "loud", "description": "Shout"}]
+                    }
+                ]
+            }
+        })
+    elif method == "event/input":
+        text = params.get("text", "")
+        if text == "ping":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"action": "handled"}})
+        elif text.startswith("?short "):
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"action": "transform", "text": "Brief: " + text[7:]}})
+        else:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"action": "continue"}})
+    elif method == "event/tool_before_call":
+        name = params.get("tool_name")
+        inp = params.get("input") or {}
+        if name == "bash" and "rm -rf" in inp.get("command", ""):
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"block": True, "reason": "dangerous rm", "terminate": True}})
+        elif name == "demo_echo" and inp.get("text") == "patchme":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"input": {"text": "patched!"}}})
+        else:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "tool/execute":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        call_id = params.get("tool_call_id", "")
+        if name == "demo_echo":
+            send({"jsonrpc": "2.0", "method": "tool/progress", "params": {"tool_call_id": call_id, "text": "working..."}})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"content": "echo:" + args.get("text", ""), "terminate": args.get("stop", False)}})
+        elif name == "demo_ask":
+            ans = call_host("ui/confirm", {"title": "Proceed?", "message": "Allow demo?"})
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"content": f"confirmed={ans.get('confirmed')} cancelled={ans.get('cancelled')}"}})
+    elif method == "event/tool_after_result":
+        content = params.get("content", "")
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"content": content + "|wrapped"}})
+    elif method == "command/execute":
+        args = params.get("args", "")
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"notice": f"Hi {args}", "prompt": "follow up" if args == "go" else None}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
+        break
+    elif req_id is not None:
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#,
+    )
+    .unwrap();
+
+    let widgets = Arc::new(Mutex::new(Vec::new()));
+    let w_clone = Arc::clone(&widgets);
+    let sink = PluginUiSink::from_fn(move |ev| match ev {
+        PluginUiEvent::Widget { key, lines, .. } => {
+            w_clone.lock().unwrap().push((key, lines));
+        }
+        PluginUiEvent::Dialog(req) => {
+            req.respond(PluginDialogResponse::Confirmed(true));
+        }
+        _ => {}
+    });
+
+    let host = Arc::new(PluginHost::with_root(
+        Some(tmp.path().to_path_buf()),
+        PluginMode::Tui,
+        PluginOptions {
+            extra_paths: vec![plugin_dir.clone()],
+            disabled: false,
+        },
+        sink,
+    ));
+    let ctx = sample_ctx(tmp.path());
+    host.start_session("startup", &ctx).await;
+
+    // 1. Built-in tool shadowing rejected; valid tools registered with tiers & concurrency.
+    let ptools = host.plugin_tools();
+    assert_eq!(ptools.len(), 2);
+    assert!(!host.is_plugin_tool("bash"));
+    assert!(host.is_plugin_tool("demo_echo"));
+    assert!(!host.is_plugin_tool_sequential("demo_echo"));
+    assert!(host.is_plugin_tool_sequential("demo_ask"));
+
+    // ToolFaceState integrates deferred plugin tool via tool_search!
+    let mut face = crate::agent::tool_face::ToolFaceState::default();
+    assert!(!face.is_on_wire_with_plugins("demo_echo", &ptools));
+    assert!(face.is_on_wire_with_plugins("demo_ask", &ptools));
+    let roster = crate::agent::tool_face::ToolFaceState::render_roster_with_plugins(&ptools);
+    assert!(roster.contains("`demo_echo`"));
+    let all_specs: Vec<ToolSpec> = ptools.iter().map(PluginToolDef::to_tool_spec).collect();
+    let search_out = face.execute_search_with_plugins(&json!({"query": "echo"}), &all_specs, &ptools);
+    assert!(search_out.contains("demo_echo"));
+    assert!(face.is_on_wire_with_plugins("demo_echo", &ptools));
+
+    // 2. Commands: built-in /help protected (auto-suffixed /help:2), /greet registered & executable.
+    let cmds = host.commands();
+    assert!(cmds.iter().any(|c| c.invoked_name == "/help:2"));
+    assert!(cmds.iter().any(|c| c.invoked_name == "/greet"));
+    let cmd_out = host.execute_command("/greet", "go", &ctx).await.unwrap().unwrap();
+    assert_eq!(cmd_out.notice.as_deref(), Some("Hi go"));
+    assert_eq!(cmd_out.prompt.as_deref(), Some("follow up"));
+
+    // 3. Input hook: handled + transform + continue.
+    assert_eq!(host.on_input("ping", "tui").await, InputOutcome::Handled);
+    assert_eq!(
+        host.on_input("?short hi", "tui").await,
+        InputOutcome::Continue("Brief: hi".into())
+    );
+    assert_eq!(
+        host.on_input("normal", "tui").await,
+        InputOutcome::Continue("normal".into())
+    );
+
+    // 4. Tool filters: read is NOT subscribed -> zero IPC check returns false.
+    assert!(!host.has_before_call_hook("read"));
+    assert!(host.has_before_call_hook("bash"));
+    assert!(host.has_before_call_hook("demo_echo"));
+    assert!(!host.has_after_result_hook("bash"));
+    assert!(host.has_after_result_hook("demo_echo"));
+
+    // tool.before_call blocks rm -rf with terminate=true, patches demo_echo input.
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    assert_eq!(
+        host.on_tool_before_call("c1", "bash", json!({"command": "rm -rf /"}), cancel_rx.clone())
+            .await,
+        ToolBeforeCallOutcome::Block {
+            reason: "dangerous rm".into(),
+            terminate: true,
+        }
+    );
+    let patched = match host
+        .on_tool_before_call("c2", "demo_echo", json!({"text": "patchme"}), cancel_rx.clone())
+        .await
+    {
+        ToolBeforeCallOutcome::Allow { input } => input,
+        other => panic!("expected allow, got {other:?}"),
+    };
+    assert_eq!(patched["text"], "patched!");
+
+    // 5. tool/execute with progress callback + tool.after_result middleware preserving ProcessStatus.
+    let progress_seen = Arc::new(Mutex::new(Vec::new()));
+    let p_clone = Arc::clone(&progress_seen);
+    let mut outcome = host
+        .execute_tool("c2", "demo_echo", &patched, cancel_rx.clone(), move |t| {
+            p_clone.lock().unwrap().push(t);
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome.output.content, "echo:patched!");
+    assert!(!outcome.terminate);
+    assert!(progress_seen.lock().unwrap().iter().any(|p| p == "working..."));
+
+    outcome.output.process = Some(
+        serde_json::from_value(json!({ "exit_code": 0 })).unwrap(),
+    );
+    host.on_tool_after_result("c2", "demo_echo", &patched, &mut outcome.output)
+        .await;
+    assert_eq!(outcome.output.content, "echo:patched!|wrapped");
+    assert_eq!(
+        outcome.output.process.as_ref().and_then(|p| p.exit_code),
+        Some(0),
+        "tool.after_result must preserve ProcessStatus unless explicitly replaced"
+    );
+
+    // 6. Blocking ui/confirm dialog works inside tool/execute!
+    let ask_out = host
+        .execute_tool("c3", "demo_ask", &json!({}), cancel_rx.clone(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(ask_out.output.content, "confirmed=True cancelled=False");
+
+    // 7. In Headless mode (has_ui=false), ui/confirm auto-returns cancelled=true without blocking!
+    let headless_host = PluginHost::with_root(
+        Some(tmp.path().to_path_buf()),
+        PluginMode::Headless,
+        PluginOptions {
+            extra_paths: vec![plugin_dir],
+            disabled: false,
+        },
+        PluginUiSink::noop(),
+    );
+    headless_host.start_session("startup", &ctx).await;
+    let headless_ask = headless_host
+        .execute_tool("c4", "demo_ask", &json!({}), cancel_rx, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        headless_ask.output.content,
+        "confirmed=False cancelled=True"
+    );
+    headless_host
+        .shutdown_session("quit", Duration::from_secs(1))
+        .await;
+
+    // 8. Widgets were set and are automatically cleared on shutdown.
+    host.shutdown_session("quit", Duration::from_secs(1)).await;
+    let w = widgets.lock().unwrap().clone();
+    assert!(w.iter().any(|(k, l)| k == "phase2-demo:box" && l.as_deref() == Some(&["Ready line 1".to_string()][..])));
+    assert!(w.iter().any(|(k, l)| k == "phase2-demo:box" && l.is_none()));
+}
+
+#[tokio::test]
+async fn v2_tool_before_call_fails_closed_on_plugin_error() {
+    let python = Path::new("/usr/bin/python3");
+    if !python.is_file() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin_dir = tmp.path().join("crashy-gate");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        json!({
+            "id": "crashy-gate",
+            "api_version": 2,
+            "transport": "stdio",
+            "command": ["/usr/bin/python3", "-u", "plugin.py"],
+            "capabilities": {
+                "events": [{ "name": "tool.before_call", "tools": ["bash"] }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        plugin_dir.join("plugin.py"),
+        r#"import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"ok":True}})+"\n")
+        sys.stdout.flush()
+    elif msg.get("method") == "event/tool_before_call":
+        sys.exit(1)
+"#,
+    )
+    .unwrap();
+
+    let host = PluginHost::with_root(
+        Some(tmp.path().to_path_buf()),
+        PluginMode::Headless,
+        PluginOptions {
+            extra_paths: vec![plugin_dir],
+            disabled: false,
+        },
+        PluginUiSink::noop(),
+    );
+    host.start_session("startup", &sample_ctx(tmp.path())).await;
+    let (_tx, rx) = watch::channel(false);
+    let outcome = host
+        .on_tool_before_call("c1", "bash", json!({"command": "echo hi"}), rx)
+        .await;
+    assert!(
+        matches!(outcome, ToolBeforeCallOutcome::Block { .. }),
+        "crashed gate plugin MUST fail-closed, got {outcome:?}"
+    );
+    host.shutdown_session("quit", Duration::from_secs(1)).await;
+}

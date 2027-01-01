@@ -102,9 +102,44 @@ impl Frontend {
             "/model" => self.model(arg).await,
             "/account" => self.account(arg).await,
             "/login" => self.login(arg),
+            _ if self.plugins.find_command(cmd).is_some() => {
+                self.run_plugin_command(cmd, arg).await;
+            }
             _ => self
                 .app
                 .push_system(format!("Unknown command: {cmd}. Type /help for commands.")),
+        }
+    }
+
+    async fn run_plugin_command(&mut self, cmd: &str, arg: &str) {
+        let pctx = crate::agent::plugins::SessionContext {
+            cwd: self.app.cwd.clone(),
+            session_id: self.app.session_id.clone(),
+            session_file: self.app.session_path.clone(),
+            model: self.app.model.clone(),
+            provider: self.app.provider.as_str().to_owned(),
+        };
+        match self.plugins.execute_command(cmd, arg, &pctx).await {
+            Some(Ok(outcome)) => {
+                if let Some(notice) = outcome.notice {
+                    self.app.push_system(notice);
+                }
+                if let Some(prompt) = outcome.prompt {
+                    if self.app.runtime_busy() {
+                        self.app.follow_up_queue.push_back(prompt);
+                    } else {
+                        self.launch(prompt, true);
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                self.app
+                    .push_system(format!("Plugin command {cmd} failed: {err:#}"));
+            }
+            None => {
+                self.app
+                    .push_system(format!("Plugin command {cmd} is no longer active."));
+            }
         }
     }
 
@@ -373,7 +408,9 @@ impl Frontend {
                     .shutdown_session("switch", std::time::Duration::from_millis(1_000))
                     .await;
                 app.plugin_statuses.clear();
+                app.plugin_widgets.clear();
                 plugins.start_session("new", &pctx).await;
+                app.plugin_commands = plugins.commands();
                 app.session_id = sid;
                 reset_session_view(app);
                 reset_history(app);
@@ -425,11 +462,13 @@ impl Frontend {
             .shutdown_session("switch", std::time::Duration::from_millis(1_000))
             .await;
         self.app.plugin_statuses.clear();
+        self.app.plugin_widgets.clear();
         let pctx = {
             let rt = self.runtime.lock().await;
             rt.plugin_session_context(self.provider.kind().as_str())
         };
         self.plugins.start_session("resume", &pctx).await;
+        self.app.plugin_commands = self.plugins.commands();
         let last = self
             .runtime
             .lock()
@@ -1336,10 +1375,20 @@ impl Frontend {
                     let mut lines = vec![format!("Active plugins ({}):", snaps.len())];
                     for s in snaps {
                         let origin = if s.from_cli { " · cli" } else { "" };
-                        let evs = if s.events.is_empty() {
+                        let mut meta = Vec::new();
+                        if !s.events.is_empty() {
+                            meta.push(format!("events: {}", s.events.join(", ")));
+                        }
+                        if !s.tools.is_empty() {
+                            meta.push(format!("tools: {}", s.tools.join(", ")));
+                        }
+                        if !s.commands.is_empty() {
+                            meta.push(format!("commands: {}", s.commands.join(", ")));
+                        }
+                        let suffix = if meta.is_empty() {
                             String::new()
                         } else {
-                            format!(" · events: {}", s.events.join(", "))
+                            format!(" · {}", meta.join(" · "))
                         };
                         lines.push(format!(
                             "  {} (v{} {}{}) — {}{}",
@@ -1348,7 +1397,7 @@ impl Frontend {
                             s.transport,
                             origin,
                             s.state.label(),
-                            evs
+                            suffix
                         ));
                     }
                     self.app.push_system(lines.join("\n"));
@@ -1371,7 +1420,9 @@ impl Frontend {
                     rt.plugin_session_context(self.provider.kind().as_str())
                 };
                 self.app.plugin_statuses.clear();
+                self.app.plugin_widgets.clear();
                 let snaps = self.plugins.reload(&pctx).await;
+                self.app.plugin_commands = self.plugins.commands();
                 let ok_count = snaps
                     .iter()
                     .filter(|s| {
@@ -1429,7 +1480,9 @@ impl Frontend {
                         rt.plugin_session_context(self.provider.kind().as_str())
                     };
                     self.app.plugin_statuses.clear();
+                    self.app.plugin_widgets.clear();
                     self.plugins.reload(&pctx).await;
+                    self.app.plugin_commands = self.plugins.commands();
                     self.app.push_system(format!("Plugin {id} {op}d · active now"));
                 } else {
                     self.app

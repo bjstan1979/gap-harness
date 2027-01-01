@@ -26,29 +26,55 @@ pub struct ToolFaceState {
 }
 
 impl ToolFaceState {
+    #[cfg(test)]
     pub fn is_on_wire(&self, name: &str) -> bool {
+        self.is_on_wire_with_plugins(name, &[])
+    }
+
+    pub fn is_on_wire_with_plugins(
+        &self,
+        name: &str,
+        plugin_tools: &[crate::agent::plugins::PluginToolDef],
+    ) -> bool {
         if all_tools_resident_env() {
             return true;
         }
-        Tool::parse(name).is_none_or(|tool| {
-            tool.traits().tier == ToolTier::Resident || self.mounted.contains(name)
-        })
+        if let Some(tool) = Tool::parse(name) {
+            return tool.traits().tier == ToolTier::Resident || self.mounted.contains(name);
+        }
+        if let Some(pt) = plugin_tools.iter().find(|t| t.name == name) {
+            return pt.tier == ToolTier::Resident || self.mounted.contains(name);
+        }
+        true
     }
 
     /// Mount a known deferred tool (and any companion pair partner)
     /// onto the wire for subsequent turns. Returns true if at least one tool
     /// was newly mounted.
     pub fn mount(&mut self, name: &str) -> bool {
-        let Some(tool) = Tool::parse(name) else {
-            return false;
-        };
-        let mut changed = false;
-        for tool in std::iter::once(tool).chain(tool.traits().companion) {
-            if tool.traits().tier != ToolTier::Resident {
-                changed |= self.mounted.insert(tool.name().to_owned());
+        self.mount_with_plugins(name, &[])
+    }
+
+    pub fn mount_with_plugins(
+        &mut self,
+        name: &str,
+        plugin_tools: &[crate::agent::plugins::PluginToolDef],
+    ) -> bool {
+        if let Some(tool) = Tool::parse(name) {
+            let mut changed = false;
+            for tool in std::iter::once(tool).chain(tool.traits().companion) {
+                if tool.traits().tier != ToolTier::Resident {
+                    changed |= self.mounted.insert(tool.name().to_owned());
+                }
             }
+            return changed;
         }
-        changed
+        if let Some(pt) = plugin_tools.iter().find(|t| t.name == name)
+            && pt.tier != ToolTier::Resident
+        {
+            return self.mounted.insert(pt.name.clone());
+        }
+        false
     }
 
     pub fn mounted(&self) -> &BTreeSet<String> {
@@ -84,7 +110,14 @@ impl ToolFaceState {
 
     /// Static roster appended to the Root system prompt. Kept deterministic across turns
     /// so upstream prompt KV-cache stays warm even as tools mount on the wire.
+    #[cfg(test)]
     pub fn render_roster() -> String {
+        Self::render_roster_with_plugins(&[])
+    }
+
+    pub fn render_roster_with_plugins(
+        plugin_tools: &[crate::agent::plugins::PluginToolDef],
+    ) -> String {
         if all_tools_resident_env() {
             return String::new();
         }
@@ -98,6 +131,12 @@ impl ToolFaceState {
         {
             out.push_str(&format!("- `{}`: {}\n", entry.name, entry.capability));
         }
+        for pt in plugin_tools
+            .iter()
+            .filter(|t| t.tier == ToolTier::Deferred)
+        {
+            out.push_str(&format!("- `{}`: {}\n", pt.name, pt.prompt_snippet));
+        }
         out
     }
 
@@ -105,6 +144,15 @@ impl ToolFaceState {
     /// mount matching tools onto the wire, and return concise inline schema summaries
     /// so the model can invoke them on the very next turn without extra lookups.
     pub fn execute_search(&mut self, args: &Value, all_specs: &[ToolSpec]) -> String {
+        self.execute_search_with_plugins(args, all_specs, &[])
+    }
+
+    pub fn execute_search_with_plugins(
+        &mut self,
+        args: &Value,
+        all_specs: &[ToolSpec],
+        plugin_tools: &[crate::agent::plugins::PluginToolDef],
+    ) -> String {
         let mut requested_names: Vec<String> = Vec::new();
         if let Some(arr) = args.get("names").and_then(Value::as_array) {
             for item in arr {
@@ -146,24 +194,35 @@ impl ToolFaceState {
             } else {
                 false
             };
+            let is_deferred_plugin = plugin_tools
+                .iter()
+                .find(|t| t.name == spec.name)
+                .is_some_and(|t| t.tier != ToolTier::Resident);
             let list_all = requested_names.is_empty() && query_terms.is_empty();
             if exact_name
                 || query_hit
                 || (list_all
-                    && Tool::parse(&spec.name)
-                        .is_some_and(|tool| tool.traits().tier != ToolTier::Resident))
+                    && (Tool::parse(&spec.name)
+                        .is_some_and(|tool| tool.traits().tier != ToolTier::Resident)
+                        || is_deferred_plugin))
             {
                 matched.push(spec);
             }
         }
 
         if matched.is_empty() {
-            let available: Vec<&str> = Tool::ALL
+            let mut available: Vec<&str> = Tool::ALL
                 .iter()
                 .map(|tool| tool.traits())
                 .filter(|e| e.tier != ToolTier::Resident)
                 .map(|e| e.name)
                 .collect();
+            for pt in plugin_tools
+                .iter()
+                .filter(|t| t.tier != ToolTier::Resident)
+            {
+                available.push(pt.name.as_str());
+            }
             return format!(
                 "No matching tools found. Available deferred tools: {}",
                 available.join(", ")
@@ -202,19 +261,16 @@ impl ToolFaceState {
         let mut lines = Vec::new();
         let mut newly_mounted = Vec::new();
         for spec in &expanded {
-            let was_mounted = self.is_on_wire(&spec.name);
+            let was_mounted = self.is_on_wire_with_plugins(&spec.name, plugin_tools);
             // Companions were already expanded before applying MAX_MOUNT.
             if !was_mounted {
                 self.mounted.insert(spec.name.to_owned());
             }
-            if !was_mounted && self.is_on_wire(&spec.name) {
+            let on_wire = self.is_on_wire_with_plugins(&spec.name, plugin_tools);
+            if !was_mounted && on_wire {
                 newly_mounted.push(spec.name.as_str());
             }
-            let status = if self.is_on_wire(&spec.name) {
-                "loaded"
-            } else {
-                "available"
-            };
+            let status = if on_wire { "loaded" } else { "available" };
             let params_summary =
                 parameter_hint(&spec.parameters, 320).unwrap_or_else(|| "none".into());
             lines.push(format!(

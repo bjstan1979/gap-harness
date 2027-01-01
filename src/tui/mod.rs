@@ -16,7 +16,7 @@ mod mouse;
 mod paste_burst;
 pub mod render;
 mod selection;
-mod slash;
+pub(crate) mod slash;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -56,6 +56,12 @@ enum UiAsyncMsg {
         key: String,
         text: Option<String>,
     },
+    PluginWidget {
+        key: String,
+        lines: Option<Vec<String>>,
+    },
+    PluginDialog(crate::agent::plugins::PluginDialogRequest),
+    PluginCommands(Vec<crate::agent::plugins::PluginCommandDef>),
     Compacted {
         result: Result<(String, usize), String>,
         cancelled: bool,
@@ -123,6 +129,7 @@ enum KeyAction {
     GoBack,
     SearchHistory,
     Choose(ListKind, String),
+    ResolvePluginDialog(crate::agent::plugins::PluginDialogResponse),
     OpenEditor,
     Suspend,
     Redraw,
@@ -150,6 +157,8 @@ struct Frontend {
     runtime: Arc<Mutex<AgentRuntime>>,
     plugins: Arc<crate::agent::plugins::PluginHost>,
     ui_prompt_active: bool,
+    active_dialog: Option<crate::agent::plugins::PluginDialogRequest>,
+    dialog_queue: std::collections::VecDeque<crate::agent::plugins::PluginDialogRequest>,
     pending_config: Arc<std::sync::Mutex<Vec<RuntimeConfigUpdate>>>,
     provider: Arc<ProviderClient>,
     auth_store: AuthStore,
@@ -257,8 +266,17 @@ pub async fn run_tui(
             };
             let _ = plugin_ui_tx.send(UiAsyncMsg::Notice(text));
         }
-        crate::agent::plugins::PluginUiEvent::Status { key, text, .. } => {
+        crate::agent::plugins::PluginUiEvent::Status { key, text } => {
             let _ = plugin_ui_tx.send(UiAsyncMsg::PluginStatus { key, text });
+        }
+        crate::agent::plugins::PluginUiEvent::Widget { key, lines } => {
+            let _ = plugin_ui_tx.send(UiAsyncMsg::PluginWidget { key, lines });
+        }
+        crate::agent::plugins::PluginUiEvent::Dialog(req) => {
+            let _ = plugin_ui_tx.send(UiAsyncMsg::PluginDialog(req));
+        }
+        crate::agent::plugins::PluginUiEvent::CommandsChanged(cmds) => {
+            let _ = plugin_ui_tx.send(UiAsyncMsg::PluginCommands(cmds));
         }
     });
     let plugins = Arc::new(crate::agent::plugins::PluginHost::new(
@@ -270,12 +288,15 @@ pub async fn run_tui(
     plugins
         .start_session(if resumed { "resume" } else { "startup" }, &pctx)
         .await;
+    app.plugin_commands = plugins.commands();
     rt_instance.plugins = Arc::clone(&plugins);
     let mut ui = Frontend {
         app,
         runtime: Arc::new(Mutex::new(rt_instance)),
         plugins,
         ui_prompt_active: false,
+        active_dialog: None,
+        dialog_queue: std::collections::VecDeque::new(),
         pending_config: Arc::new(std::sync::Mutex::new(Vec::new())),
         provider,
         auth_store,
@@ -437,6 +458,8 @@ pub async fn run_tui(
         }
     }
 
+    // Cancel any open or queued plugin dialogs before shutdown so plugins do not block.
+    ui.cancel_all_dialogs();
     // A running turn holds the runtime, possibly for hours. Stop it, give it a
     // moment to record that, and leave regardless.
     let _ = ui.cancel_tx.send(true);
@@ -473,13 +496,18 @@ pub async fn run_tui(
 }
 
 impl Frontend {
-    /// Time until the next temporary notice should disappear.
+    /// Time until the next temporary notice or dialog timeout should fire.
     fn next_expiry(&self) -> Option<Duration> {
         let now = Instant::now();
+        let dialog_deadline = match &self.app.overlay {
+            Some(Overlay::PluginDialog(d)) => d.deadline(),
+            _ => None,
+        };
         [
             self.app.ctrl_c_armed_until,
             self.app.copied_toast.as_ref().map(|(_, d)| *d),
             self.app.esc_armed_until,
+            dialog_deadline,
         ]
         .into_iter()
         .flatten()
@@ -556,6 +584,78 @@ impl Frontend {
         }
         if self.app.active_copied_toast().is_none() {
             self.app.copied_toast = None;
+        }
+        if let Some(Overlay::PluginDialog(d)) = &self.app.overlay
+            && d.deadline().is_some_and(|at| Instant::now() >= at)
+        {
+            self.resolve_active_dialog(crate::agent::plugins::PluginDialogResponse::Cancelled);
+        }
+    }
+
+    fn present_next_dialog(&mut self) {
+        if self.active_dialog.is_some() {
+            return;
+        }
+        let Some(req) = self.dialog_queue.pop_front() else {
+            return;
+        };
+        let deadline = req
+            .timeout_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let state = match &req.kind {
+            crate::agent::plugins::PluginDialogKind::Confirm { message } => {
+                app::PluginDialogState::Confirm {
+                    plugin_id: req.plugin_id.clone(),
+                    title: req.title.clone(),
+                    message: message.clone(),
+                    selected_yes: true,
+                    deadline,
+                }
+            }
+            crate::agent::plugins::PluginDialogKind::Select { items } => {
+                app::PluginDialogState::Select {
+                    plugin_id: req.plugin_id.clone(),
+                    title: req.title.clone(),
+                    items: items.clone(),
+                    selected: 0,
+                    filter: String::new(),
+                    deadline,
+                }
+            }
+            crate::agent::plugins::PluginDialogKind::Input {
+                placeholder,
+                initial,
+            } => app::PluginDialogState::Input {
+                plugin_id: req.plugin_id.clone(),
+                title: req.title.clone(),
+                placeholder: placeholder.clone(),
+                value: initial.clone(),
+                deadline,
+            },
+        };
+        self.active_dialog = Some(req);
+        self.app.overlay = Some(Overlay::PluginDialog(state));
+    }
+
+    fn resolve_active_dialog(&mut self, response: crate::agent::plugins::PluginDialogResponse) {
+        if matches!(self.app.overlay, Some(Overlay::PluginDialog(_))) {
+            self.app.overlay = None;
+        }
+        if let Some(req) = self.active_dialog.take() {
+            req.respond(response);
+        }
+        self.present_next_dialog();
+    }
+
+    fn cancel_all_dialogs(&mut self) {
+        if matches!(self.app.overlay, Some(Overlay::PluginDialog(_))) {
+            self.app.overlay = None;
+        }
+        if let Some(req) = self.active_dialog.take() {
+            req.respond(crate::agent::plugins::PluginDialogResponse::Cancelled);
+        }
+        while let Some(req) = self.dialog_queue.pop_front() {
+            req.respond(crate::agent::plugins::PluginDialogResponse::Cancelled);
         }
     }
 
@@ -640,6 +740,10 @@ impl Frontend {
                     | Overlay::AccountPicker { .. }
                     | Overlay::SessionPicker { .. }
                     | Overlay::List(_)
+                    | Overlay::PluginDialog(
+                        app::PluginDialogState::Select { .. }
+                            | app::PluginDialogState::Input { .. }
+                    )
             )
         )
     }
@@ -826,6 +930,9 @@ impl Frontend {
                     ListKind::Restore => self.restore(&value).await,
                 }
             }
+            KeyAction::ResolvePluginDialog(resp) => {
+                self.resolve_active_dialog(resp);
+            }
             KeyAction::OpenEditor => return Flow::OpenEditor,
             KeyAction::Suspend => return Flow::Suspend,
             KeyAction::Redraw => return Flow::Redraw,
@@ -843,7 +950,8 @@ impl Frontend {
 
     async fn submit(&mut self, text: String) -> Flow {
         // Absolute paths and pasted text also begin with a slash.
-        if slash::is_command(&text) {
+        let first_token = text.split_whitespace().next().unwrap_or("");
+        if slash::is_command(&text) || self.plugins.find_command(first_token).is_some() {
             self.app.jump_to_bottom();
             self.run_command(&text).await;
             if self.app.should_quit {
@@ -853,6 +961,10 @@ impl Frontend {
         }
         self.app.record_history(&text);
         history::append(&self.app.cwd, text.trim());
+        let text = match self.plugins.on_input(&text, "tui").await {
+            crate::agent::plugins::InputOutcome::Handled => return Flow::Continue,
+            crate::agent::plugins::InputOutcome::Continue(next) => next,
+        };
         if let Some(command) = text
             .strip_prefix('!')
             .map(str::trim)
@@ -1334,6 +1446,16 @@ impl Frontend {
                 list.filter.push_str(&text::one_line(&text));
                 list.selected = 0;
             }
+            Some(Overlay::PluginDialog(app::PluginDialogState::Select {
+                filter, selected, ..
+            })) => {
+                filter.push_str(&text::one_line(&text));
+                *selected = 0;
+            }
+            Some(Overlay::PluginDialog(app::PluginDialogState::Input { value, .. })) => {
+                value.push_str(&text::one_line(&text));
+            }
+            Some(Overlay::PluginDialog(app::PluginDialogState::Confirm { .. })) => {}
             Some(Overlay::Jobs | Overlay::Pager { .. }) => {}
             None => self.app.paste(&text),
         }
@@ -1386,24 +1508,25 @@ impl Frontend {
 
     fn sync_ui_prompt_state(&mut self) {
         let prompt = match &self.app.overlay {
-            Some(Overlay::ModelPicker { .. }) => Some(("picker", "Select model")),
-            Some(Overlay::AccountPicker { .. }) => Some(("picker", "Select account")),
-            Some(Overlay::SessionPicker { .. }) => Some(("picker", "Select session")),
-            Some(Overlay::ThemePicker { .. }) => Some(("picker", "Select theme")),
+            Some(Overlay::ModelPicker { .. }) => Some(("picker", "Select model".to_owned())),
+            Some(Overlay::AccountPicker { .. }) => Some(("picker", "Select account".to_owned())),
+            Some(Overlay::SessionPicker { .. }) => Some(("picker", "Select session".to_owned())),
+            Some(Overlay::ThemePicker { .. }) => Some(("picker", "Select theme".to_owned())),
             Some(Overlay::List(list)) => {
                 let title = match list.kind {
                     ListKind::Plugins => "Select plugin",
                     ListKind::History => "Search history",
                     ListKind::Restore => "Restore checkpoint",
                 };
-                Some(("picker", title))
+                Some(("picker", title.to_owned()))
             }
+            Some(Overlay::PluginDialog(d)) => Some((d.kind_name(), d.title().to_owned())),
             _ => None,
         };
         match (self.ui_prompt_active, prompt) {
             (false, Some((kind, title))) => {
                 self.ui_prompt_active = true;
-                self.plugins.notify_ui_prompt_start(kind, title);
+                self.plugins.notify_ui_prompt_start(kind, &title);
             }
             (true, None) => {
                 self.ui_prompt_active = false;
@@ -1428,6 +1551,26 @@ impl Frontend {
                         self.app.plugin_statuses.remove(&key);
                     }
                 }
+                true
+            }
+            UiAsyncMsg::PluginWidget { key, lines } => {
+                match lines {
+                    Some(v) => {
+                        self.app.plugin_widgets.insert(key, v);
+                    }
+                    None => {
+                        self.app.plugin_widgets.remove(&key);
+                    }
+                }
+                true
+            }
+            UiAsyncMsg::PluginDialog(req) => {
+                self.dialog_queue.push_back(req);
+                self.present_next_dialog();
+                true
+            }
+            UiAsyncMsg::PluginCommands(cmds) => {
+                self.app.plugin_commands = cmds;
                 true
             }
             UiAsyncMsg::LoginCompleted(s) => {

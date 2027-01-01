@@ -132,18 +132,27 @@ pub(super) fn draw_content(frame: &mut Frame, app: &mut AppState) -> Option<(u16
         }
         _ => 0,
     };
+    let widget_budget = plan_budget.saturating_sub(plan_lines);
+    let total_widget_rows: usize = app.plugin_widgets.values().map(Vec::len).sum();
+    let widget_lines = if total_widget_rows > 0 && widget_budget >= 3 {
+        let max_rows = (widget_budget.saturating_sub(2) as usize).min(6);
+        (total_widget_rows.min(max_rows) as u16) + 2
+    } else {
+        0
+    };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),                      // 0: slim top strip
             Constraint::Min(3),                         // 1: transcript + scrollbar
-            Constraint::Length(subagent_lines), // 2: live subagent activity rows (0 when empty)
-            Constraint::Length(plan_lines),     // 3: active working plan
-            Constraint::Length(queue_lines),    // 4: live follow-up queue strip
-            Constraint::Length(job_lines),      // 5: background jobs strip
-            Constraint::Length(input_lines),    // 6: rounded input editor
-            Constraint::Length(hud_lines.len() as u16), // 7: HUD
+            Constraint::Length(subagent_lines),         // 2: live subagent activity rows
+            Constraint::Length(plan_lines),             // 3: active working plan
+            Constraint::Length(widget_lines),           // 4: plugin widgets strip
+            Constraint::Length(queue_lines),            // 5: live follow-up queue strip
+            Constraint::Length(job_lines),              // 6: background jobs strip
+            Constraint::Length(input_lines),            // 7: rounded input editor
+            Constraint::Length(hud_lines.len() as u16), // 8: HUD
         ])
         .split(area);
 
@@ -158,12 +167,15 @@ pub(super) fn draw_content(frame: &mut Frame, app: &mut AppState) -> Option<(u16
     {
         draw_plan_strip(frame, chunks[3], plan, &t);
     }
-    if queue_lines > 0 {
-        draw_queue_strip(frame, chunks[4], app);
+    if widget_lines > 0 {
+        draw_plugin_widgets_strip(frame, chunks[4], app, &t);
     }
-    app.monitor.strip(frame, chunks[5], app.spinner_tick, &t);
-    let cursor = draw_input(frame, chunks[6], app, editor);
-    frame.render_widget(Paragraph::new(hud_lines), chunks[7]);
+    if queue_lines > 0 {
+        draw_queue_strip(frame, chunks[5], app);
+    }
+    app.monitor.strip(frame, chunks[6], app.spinner_tick, &t);
+    let cursor = draw_input(frame, chunks[7], app, editor);
+    frame.render_widget(Paragraph::new(hud_lines), chunks[8]);
 
     // Apply document-space visual selection highlight inside the active viewport.
     if let Some(sel) = app.selection {
@@ -211,11 +223,11 @@ pub(super) fn draw_content(frame: &mut Frame, app: &mut AppState) -> Option<(u16
         let completions = app.completions();
         if !completions.is_empty() {
             let anchor = if queue_lines > 0 {
-                chunks[4]
-            } else if job_lines > 0 {
                 chunks[5]
-            } else {
+            } else if job_lines > 0 {
                 chunks[6]
+            } else {
+                chunks[7]
             };
             draw_slash_popup(
                 frame,
@@ -244,6 +256,45 @@ fn input_block(title: impl Into<String>, t: &ThemePalette) -> Block<'static> {
     } else {
         block.title(Span::styled(title, Style::default().fg(t.input_hint)))
     }
+}
+
+fn draw_plugin_widgets_strip(frame: &mut Frame, area: Rect, app: &AppState, t: &ThemePalette) {
+    if area.is_empty() || app.plugin_widgets.is_empty() {
+        return;
+    }
+    let max_rows = area.height.saturating_sub(2) as usize;
+    let inner_w = area.width.saturating_sub(3) as usize;
+    let mut rows: Vec<ListItem> = Vec::new();
+    for (key, lines) in &app.plugin_widgets {
+        let prefix = key.split(':').next().unwrap_or(key);
+        for (i, line) in lines.iter().enumerate() {
+            if rows.len() >= max_rows {
+                break;
+            }
+            let text = if i == 0 && app.plugin_widgets.len() > 1 {
+                format!("[{prefix}] {line}")
+            } else {
+                line.clone()
+            };
+            rows.push(ListItem::new(Line::from(Span::styled(
+                format!(" {}", clip_text(&text, inner_w)),
+                Style::default().fg(t.text_secondary),
+            ))));
+        }
+    }
+    let title = if app.plugin_widgets.len() == 1 {
+        let key = app.plugin_widgets.keys().next().map(String::as_str).unwrap_or("plugin");
+        format!(" ◆ {key} ")
+    } else {
+        format!(" ◆ Plugins ({}) ", app.plugin_widgets.len())
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(Span::styled(title, Style::default().fg(t.accent)))
+        .border_style(Style::default().fg(t.border))
+        .style(Style::default().bg(t.bg).fg(t.text));
+    frame.render_widget(List::new(rows).block(block), area);
 }
 
 fn draw_subagents_strip(frame: &mut Frame, area: Rect, app: &AppState, t: &ThemePalette) {

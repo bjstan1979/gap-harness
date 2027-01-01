@@ -621,6 +621,18 @@ pub async fn run_acp_server(
                         return;
                     }
 
+                    let acp_plugins = Arc::clone(&rt_arc.lock().await.plugins);
+                    let prompt_text = match acp_plugins.on_input(&prompt_text, "acp").await {
+                        crate::agent::plugins::InputOutcome::Handled => {
+                            if let Some(s) = sessions_ref.lock().await.get_mut(&sid) {
+                                s.cancel_tx = None;
+                            }
+                            send_result(&tx_out, req_id, json!({ "stopReason": "end_turn" }));
+                            return;
+                        }
+                        crate::agent::plugins::InputOutcome::Continue(next) => next,
+                    };
+
                     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
                     let tx_stream = tx_out.clone();
                     let sid_stream = sid.clone();

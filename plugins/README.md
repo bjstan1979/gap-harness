@@ -1,4 +1,4 @@
-# Gap Harness 插件系统（v1 & v2 Phase 1）
+# Gap Harness 插件系统（v1 & v2 Phase 1–2）
 
 完整协议规范见 [docs/plugin-v2-rfc.md](../docs/plugin-v2-rfc.md)。
 
@@ -64,8 +64,10 @@ Copy-Item -Recurse .\plugins\agent-speech-bridge "$root\plugins\"
 
 ### v2 常驻 JSON-RPC 插件（`api_version: 2`, `transport: "stdio"`）
 
-详见 [docs/plugin-v2-rfc.md](../docs/plugin-v2-rfc.md)。Phase 1 已支持：
+详见 [docs/plugin-v2-rfc.md](../docs/plugin-v2-rfc.md)。Phase 1–2 已支持：
 
 - 双向 LF 分隔 JSONL（JSON-RPC 2.0）常驻进程，自动捕获 `stderr` 日志与优雅退出。
-- 清单能力路由 `capabilities.events`：`session.start`、`session.shutdown`、`before_turn`（支持返回 `prompt_sections` / `message`）、`agent.settled`（含 `status` / `aborted` / `final_text` / `outputs`）、`ui_prompt.start` / `ui_prompt.end`。
-- 双向 UI 回调 `capabilities.ui`：`ui/notify`（info/warning/error 系统通知）、`ui/status`（HUD 紧凑状态徽标，重载或崩溃自动清理）。
+- 清单能力路由 `capabilities.events`：`session.start`、`session.shutdown`、`before_turn`（支持返回 `prompt_sections` / `message`）、`agent.settled`（含 `status` / `aborted` / `final_text` / `outputs`）、`ui_prompt.start` / `ui_prompt.end`、`input`、`tool.before_call`（支持按工具白名单过滤，超时/报错 fail-closed）、`tool.after_result`（链式改写并默认保留 `process` 结构化字段）。
+- 工具注册（`capabilities.tools: true`）：在 `initialize` 返回 `tools`，接入 `tool_search` 延迟挂载（默认 `deferred`，支持 `resident`、`concurrency: "sequential"|"parallel"`、`tool/progress` 进度与 `terminate: true`），禁止静默覆写内置工具。
+- 斜杠命令（`capabilities.commands: true`）：在 `initialize` 返回 `commands`，接入 TUI 补全弹窗与 `command/execute`（支持返回 `notice` / `prompt`，重名自动加后缀保护内置命令）。
+- 声明式 UI（`capabilities.ui`）：`ui/notify`、`ui/status`（HUD 徽标）、`ui/widget`（输入框上方紧凑面板，重载/退出/崩溃自动清理），以及阻塞式 `ui/confirm` / `ui/select` / `ui/input` 对话框（支持超时倒计时，Headless/ACP 下自动返回 `cancelled: true`）。

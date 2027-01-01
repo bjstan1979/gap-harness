@@ -1535,7 +1535,7 @@ fn input_selection_copy_expands_folded_paste_markers() {
     app.insert_text(&format!("{label} "));
     assert!(!app.pastes.is_empty(), "expected large paste to fold");
 
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
 
     let sel = TextSelection {
@@ -2198,4 +2198,96 @@ fn job_detail_short_view_prioritizes_logs_and_keeps_scroll_and_follow_working() 
         following.contains("Following") && following.contains("new log line"),
         "{following}"
     );
+}
+
+#[test]
+fn plugin_commands_widgets_and_dialogs_render_and_handle_keys() {
+    use crate::agent::plugins::{PluginCommandDef, PluginDialogResponse, PluginSubcommandDef};
+    use crate::tui::app::PluginDialogState;
+
+    let mut app = AppState::new(
+        PathBuf::from("/tmp/work"),
+        ProviderKind::Codex,
+        "gpt-5.4".into(),
+        "gap: auto".into(),
+    );
+    app.plugin_commands.push(PluginCommandDef {
+        plugin_id: "demo".into(),
+        original_name: "greet".into(),
+        invoked_name: "/greet".into(),
+        description: "Say hello".into(),
+        usage: "[name]".into(),
+        takes_arg: true,
+        requires_arg: false,
+        subcommands: vec![PluginSubcommandDef {
+            name: "loud".into(),
+            description: "Shout".into(),
+        }],
+    });
+    app.set_input("/gre".into());
+    let items = app.completions();
+    assert!(items.iter().any(|c| c.label == "/greet"));
+    app.set_input("/greet lo".into());
+    let subs = app.completions();
+    assert!(subs.iter().any(|c| c.label == "loud" && c.is_argument));
+
+    app.set_input(String::new());
+    app.plugin_widgets.insert(
+        "demo:box".into(),
+        vec!["Watching 2 agents".into(), "All healthy".into()],
+    );
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| render::draw(f, &mut app)).unwrap();
+    let view = buffer_text(&terminal);
+    assert!(view.contains("Watching 2 agents"), "{view}");
+
+    // Confirm dialog
+    app.overlay = Some(Overlay::PluginDialog(PluginDialogState::Confirm {
+        plugin_id: "demo".into(),
+        title: "Deploy?".into(),
+        message: "Ship to prod".into(),
+        selected_yes: true,
+        deadline: None,
+    }));
+    terminal.draw(|f| render::draw(f, &mut app)).unwrap();
+    let confirm_view = buffer_text(&terminal);
+    assert!(confirm_view.contains("Ship to prod"), "{confirm_view}");
+    let act = handle_key(&mut app, KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(matches!(
+        act,
+        Some(KeyAction::ResolvePluginDialog(PluginDialogResponse::Confirmed(false)))
+    ));
+
+    // Select dialog with filter
+    app.overlay = Some(Overlay::PluginDialog(PluginDialogState::Select {
+        plugin_id: "demo".into(),
+        title: "Pick env".into(),
+        items: vec!["dev".into(), "staging".into(), "prod".into()],
+        selected: 0,
+        filter: String::new(),
+        deadline: None,
+    }));
+    handle_key(&mut app, KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut app)).unwrap();
+    let act = handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        act,
+        Some(KeyAction::ResolvePluginDialog(PluginDialogResponse::Selected { index: 2, ref value })) if value == "prod"
+    ));
+
+    // Input dialog
+    app.overlay = Some(Overlay::PluginDialog(PluginDialogState::Input {
+        plugin_id: "demo".into(),
+        title: "Reason".into(),
+        placeholder: "enter reason".into(),
+        value: "ok".into(),
+        deadline: None,
+    }));
+    handle_key(&mut app, KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut app)).unwrap();
+    let act = handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        act,
+        Some(KeyAction::ResolvePluginDialog(PluginDialogResponse::Text(ref t))) if t == "ok!"
+    ));
 }

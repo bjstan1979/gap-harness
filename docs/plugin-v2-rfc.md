@@ -1,6 +1,6 @@
 # Gap Harness Plugin System v2 RFC
 
-Status: **Phase 1 Implemented** (v1 backwards compatible; Phase 2 & 3 specified for incremental delivery)
+Status: **Phase 1 & Phase 2 Implemented** (v1 backwards compatible; Phase 3 specified for incremental delivery)
 
 ## 1. Goals and Non-Goals
 
@@ -265,16 +265,16 @@ Requires `capabilities.ui` to include `"status"`.
 
 ---
 
-### 5.3 Phase 2 Planned Methods (Tools, Gates, Commands, Dialogs)
+### 5.3 Phase 2 Methods (Implemented — Tools, Gates, Commands, Dialogs)
 
-- **Tool Registration**: `initialize` returns `tools: [{ name, description, parameters, tier: "deferred"|"resident", prompt_snippet, prompt_guidelines, effect, concurrency }]` → registered into `ToolFaceState` (`tool_search`).
-- **Tool Execution**: `tool/execute` (Request, supports `$/cancelRequest` & `tool/progress` notifications, returns `{ content, is_error, details?, terminate? }`).
+- **Tool Registration**: `initialize` returns `tools: [{ name, description, parameters, tier: "deferred"|"resident", prompt_snippet, prompt_guidelines, concurrency: "parallel"|"sequential" }]` → registered into `ToolFaceState` (`tool_search`). Built-in tool shadowing is rejected.
+- **Tool Execution**: `tool/execute` (Request, supports `$/cancelRequest` & `tool/progress` notifications, returns `{ content, is_error?, terminate? }`).
 - **Tool Interception**:
   - `event/tool_before_call`: `{ tool_call_id, tool_name, input }` → `{ block: true, reason, terminate? }` or `{ input: patched }`. **Fail-closed on timeout/error.** Disables speculative execution for subscribed tools and runs sequentially in preflight.
-  - `event/tool_after_result`: `{ tool_call_id, tool_name, input, content, is_error, process? }` → partial patch `{ content?, is_error?, details? }` preserving `process` unless explicitly replaced.
-- **Input Interception**: `event/input` → `{ action: "continue" | "transform" | "handled", text? }`.
-- **Slash Commands**: `initialize` returns `commands: [{ name, description, usage, subcommands }]`; host invokes `command/execute` and `command/complete`.
-- **Declarative UI**: `ui/widget` (lines above editor), `ui/confirm`, `ui/select`, `ui/input` (blocking requests with `timeout_ms`, returning `{ cancelled: true }` when `has_ui == false`).
+  - `event/tool_after_result`: `{ tool_call_id, tool_name, input, content, is_error, process? }` → partial patch `{ content?, is_error?, process? }` preserving `process` unless explicitly replaced.
+- **Input Interception**: `event/input` (`{ text, source }`) → `{ action: "continue" | "transform" | "handled", text? }`.
+- **Slash Commands**: `initialize` returns `commands: [{ name, description, usage, takes_arg?, requires_arg?, subcommands }]` (colliding names auto-suffixed like `/cmd:2` to protect built-ins); host invokes `command/execute` returning `{ notice?, prompt? }`.
+- **Declarative UI**: `ui/widget` (lines above editor, auto-cleared on reload/shutdown/crash), blocking `ui/confirm` / `ui/select` / `ui/input` (with optional `timeout_ms`, returning `{ cancelled: true }` when `has_ui == false`).
 
 ### 5.4 Phase 3 Planned Methods (Persistence, Async Wake-up, Compaction/Context)
 

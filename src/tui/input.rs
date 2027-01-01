@@ -1,7 +1,8 @@
 //! Keyboard handling: a key changes the view state or yields an action.
 use super::KeyAction;
 use super::app::{
-    AppState, ModelPickerTarget, Overlay, filter_accounts, filter_models, filter_sessions,
+    AppState, ModelPickerTarget, Overlay, PluginDialogState, filter_accounts, filter_dialog_items,
+    filter_models, filter_sessions,
 };
 use super::theme::ThemeId;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -23,6 +24,12 @@ pub(super) fn handle_key(app: &mut AppState, key: KeyEvent) -> Option<KeyAction>
         return Some(KeyAction::Quit);
     }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if matches!(app.overlay, Some(Overlay::PluginDialog(_))) {
+            app.ctrl_c_armed_until = None;
+            return Some(KeyAction::ResolvePluginDialog(
+                crate::agent::plugins::PluginDialogResponse::Cancelled,
+            ));
+        }
         if let Some(overlay) = app.overlay.take() {
             if let Overlay::ThemePicker { original, .. } = overlay {
                 app.theme = original;
@@ -193,6 +200,83 @@ fn overlay_key(app: &mut AppState, key: KeyEvent) -> Option<KeyAction> {
                     list.selected = 0;
                 }
                 _ => {}
+            }
+            None
+        }
+        Overlay::PluginDialog(dialog) => {
+            use crate::agent::plugins::PluginDialogResponse;
+            match dialog {
+                PluginDialogState::Confirm { selected_yes, .. } => match key.code {
+                    KeyCode::Esc => {
+                        return Some(KeyAction::ResolvePluginDialog(
+                            PluginDialogResponse::Cancelled,
+                        ));
+                    }
+                    KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                        *selected_yes = !*selected_yes;
+                    }
+                    KeyCode::Char('y' | 'Y') => {
+                        return Some(KeyAction::ResolvePluginDialog(
+                            PluginDialogResponse::Confirmed(true),
+                        ));
+                    }
+                    KeyCode::Char('n' | 'N') => {
+                        return Some(KeyAction::ResolvePluginDialog(
+                            PluginDialogResponse::Confirmed(false),
+                        ));
+                    }
+                    KeyCode::Enter => {
+                        return Some(KeyAction::ResolvePluginDialog(
+                            PluginDialogResponse::Confirmed(*selected_yes),
+                        ));
+                    }
+                    _ => {}
+                },
+                PluginDialogState::Select {
+                    items,
+                    selected,
+                    filter,
+                    ..
+                } => match key.code {
+                    KeyCode::Esc => {
+                        return Some(KeyAction::ResolvePluginDialog(
+                            PluginDialogResponse::Cancelled,
+                        ));
+                    }
+                    KeyCode::Enter => {
+                        let visible = filter_dialog_items(items, filter);
+                        if let Some(&(orig_idx, val)) = visible.get(*selected) {
+                            return Some(KeyAction::ResolvePluginDialog(
+                                PluginDialogResponse::Selected {
+                                    index: orig_idx,
+                                    value: val.clone(),
+                                },
+                            ));
+                        }
+                    }
+                    _ => picker_key(key, selected, filter, |q| {
+                        filter_dialog_items(items, q).len()
+                    }),
+                },
+                PluginDialogState::Input { value, .. } => match key.code {
+                    KeyCode::Esc => {
+                        return Some(KeyAction::ResolvePluginDialog(
+                            PluginDialogResponse::Cancelled,
+                        ));
+                    }
+                    KeyCode::Enter => {
+                        return Some(KeyAction::ResolvePluginDialog(PluginDialogResponse::Text(
+                            value.clone(),
+                        )));
+                    }
+                    KeyCode::Backspace => {
+                        value.pop();
+                    }
+                    KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        value.push(c);
+                    }
+                    _ => {}
+                },
             }
             None
         }

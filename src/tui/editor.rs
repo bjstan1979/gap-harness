@@ -371,19 +371,57 @@ impl AppState {
             if arg_raw.contains(char::is_whitespace) {
                 return Vec::new();
             }
-            let Some(spec) = SLASH_COMMANDS
+            if let Some(spec) = SLASH_COMMANDS
                 .iter()
                 .find(|c| c.name.eq_ignore_ascii_case(cmd_token))
+            {
+                if spec.subcommands.is_empty() {
+                    return Vec::new();
+                }
+                let needle = arg_raw.to_ascii_lowercase();
+                let mut prefix = Vec::new();
+                let mut substr = Vec::new();
+                for sub in spec.subcommands {
+                    let lower = sub.name.to_ascii_lowercase();
+                    if needle.is_empty() || lower.starts_with(&needle) {
+                        prefix.push(sub);
+                    } else if lower.contains(&needle) {
+                        substr.push(sub);
+                    }
+                }
+                return prefix
+                    .into_iter()
+                    .chain(substr)
+                    .map(|sub| {
+                        let full = format!("{} {}", spec.name, sub.name);
+                        CompletionItem {
+                            label: sub.name.to_string(),
+                            usage: String::new(),
+                            description: sub.description.to_string(),
+                            category: None,
+                            fill_text: full.clone(),
+                            run_text: full,
+                            submit_on_enter: true,
+                            is_argument: true,
+                            replaces_from: None,
+                        }
+                    })
+                    .collect();
+            }
+            let Some(pcmd) = self
+                .plugin_commands
+                .iter()
+                .find(|c| c.invoked_name.eq_ignore_ascii_case(cmd_token))
             else {
                 return Vec::new();
             };
-            if spec.subcommands.is_empty() {
+            if pcmd.subcommands.is_empty() {
                 return Vec::new();
             }
             let needle = arg_raw.to_ascii_lowercase();
             let mut prefix = Vec::new();
             let mut substr = Vec::new();
-            for sub in spec.subcommands {
+            for sub in &pcmd.subcommands {
                 let lower = sub.name.to_ascii_lowercase();
                 if needle.is_empty() || lower.starts_with(&needle) {
                     prefix.push(sub);
@@ -395,11 +433,11 @@ impl AppState {
                 .into_iter()
                 .chain(substr)
                 .map(|sub| {
-                    let full = format!("{} {}", spec.name, sub.name);
+                    let full = format!("{} {}", pcmd.invoked_name, sub.name);
                     CompletionItem {
-                        label: sub.name.to_string(),
+                        label: sub.name.clone(),
                         usage: String::new(),
-                        description: sub.description.to_string(),
+                        description: sub.description.clone(),
                         category: None,
                         fill_text: full.clone(),
                         run_text: full,
@@ -420,16 +458,7 @@ impl AppState {
             if needle.is_empty() && cmd.name == "/exit" {
                 continue;
             }
-            if cmd.name.starts_with(&query) {
-                prefix.push(cmd);
-            } else if !needle.is_empty() && cmd.name[1..].contains(needle) {
-                substr.push(cmd);
-            }
-        }
-        prefix
-            .into_iter()
-            .chain(substr)
-            .map(|cmd| CompletionItem {
+            let item = CompletionItem {
                 label: cmd.name.to_string(),
                 usage: cmd.usage.to_string(),
                 description: cmd.description.to_string(),
@@ -443,8 +472,37 @@ impl AppState {
                 submit_on_enter: !cmd.requires_arg,
                 is_argument: false,
                 replaces_from: None,
-            })
-            .collect()
+            };
+            if cmd.name.starts_with(&query) {
+                prefix.push(item);
+            } else if !needle.is_empty() && cmd.name[1..].contains(needle) {
+                substr.push(item);
+            }
+        }
+        for pcmd in &self.plugin_commands {
+            let lower = pcmd.invoked_name.to_ascii_lowercase();
+            let item = CompletionItem {
+                label: pcmd.invoked_name.clone(),
+                usage: pcmd.usage.clone(),
+                description: format!("[{}] {}", pcmd.plugin_id, pcmd.description),
+                category: Some(crate::tui::slash::CommandCategory::Interface),
+                fill_text: if pcmd.takes_arg {
+                    format!("{} ", pcmd.invoked_name)
+                } else {
+                    pcmd.invoked_name.clone()
+                },
+                run_text: pcmd.invoked_name.clone(),
+                submit_on_enter: !pcmd.requires_arg,
+                is_argument: false,
+                replaces_from: None,
+            };
+            if lower.starts_with(&query) {
+                prefix.push(item);
+            } else if !needle.is_empty() && lower[1..].contains(needle) {
+                substr.push(item);
+            }
+        }
+        prefix.into_iter().chain(substr).collect()
     }
 
     /// Move to the corresponding column of the previous or next logical line.

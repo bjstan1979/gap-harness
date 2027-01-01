@@ -114,6 +114,67 @@ impl ModelPickerTarget {
 }
 
 #[derive(Debug, Clone)]
+pub enum PluginDialogState {
+    Confirm {
+        plugin_id: String,
+        title: String,
+        message: String,
+        selected_yes: bool,
+        deadline: Option<Instant>,
+    },
+    Select {
+        plugin_id: String,
+        title: String,
+        items: Vec<String>,
+        selected: usize,
+        filter: String,
+        deadline: Option<Instant>,
+    },
+    Input {
+        plugin_id: String,
+        title: String,
+        placeholder: String,
+        value: String,
+        deadline: Option<Instant>,
+    },
+}
+
+impl PluginDialogState {
+    pub fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Confirm { deadline, .. }
+            | Self::Select { deadline, .. }
+            | Self::Input { deadline, .. } => *deadline,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Confirm { title, .. }
+            | Self::Select { title, .. }
+            | Self::Input { title, .. } => title,
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Confirm { .. } => "confirm",
+            Self::Select { .. } => "select",
+            Self::Input { .. } => "input",
+        }
+    }
+}
+
+pub fn filter_dialog_items<'a>(items: &'a [String], filter: &str) -> Vec<(usize, &'a String)> {
+    let q = filter.trim().to_ascii_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| q.is_empty() || item.to_ascii_lowercase().contains(&q))
+        .collect()
+}
+
+#[derive(Debug, Clone)]
 pub enum Overlay {
     Jobs,
     ModelPicker {
@@ -143,6 +204,7 @@ pub enum Overlay {
     Help,
     Hotkeys,
     List(ListPicker),
+    PluginDialog(PluginDialogState),
     Pager {
         title: String,
         lines: Vec<String>,
@@ -421,6 +483,8 @@ pub struct AppState {
     pub tool_stats: std::collections::HashMap<String, ToolRunStats>,
     pub mounted_tools: std::collections::BTreeSet<String>,
     pub plugin_statuses: std::collections::BTreeMap<String, String>,
+    pub plugin_widgets: std::collections::BTreeMap<String, Vec<String>>,
+    pub plugin_commands: Vec<crate::agent::plugins::PluginCommandDef>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -545,6 +609,8 @@ impl AppState {
             tool_stats: std::collections::HashMap::new(),
             mounted_tools: std::collections::BTreeSet::new(),
             plugin_statuses: std::collections::BTreeMap::new(),
+            plugin_widgets: std::collections::BTreeMap::new(),
+            plugin_commands: Vec::new(),
         }
     }
 

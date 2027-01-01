@@ -225,7 +225,17 @@ async fn turn(
     });
     let needs_manual_recovery = matches!(&work, Recovery::Uncertain(_));
     let result = match work {
-        Recovery::Continue(prompt) => runtime.run_turn(client, prompt, tx, cancel).await,
+        Recovery::Continue(prompt) => match runtime.plugins.on_input(&prompt, "headless").await {
+            crate::agent::plugins::InputOutcome::Handled => {
+                let _ = tx.send(AgentEvent::TurnDone {
+                    status: RunStatus::Completed,
+                });
+                Ok(RunStatus::Completed)
+            }
+            crate::agent::plugins::InputOutcome::Continue(next_prompt) => {
+                runtime.run_turn(client, next_prompt, tx, cancel).await
+            }
+        },
         Recovery::AlreadyAnswered(answer, status) => {
             let _ = tx.send(AgentEvent::TextDelta(answer));
             let _ = tx.send(AgentEvent::StepCommitted);
