@@ -16,7 +16,7 @@
   - `/plugin logs <id>`：在分页器中查看该插件捕获的 `stderr` 日志与最近错误。
   - `/plugin enable <id>` / `/plugin disable <id>`：启用或停用插件（空闲时立即重载生效）。
 
-## 安装 Agent Speech Bridge 示例（v1）
+## 安装 Agent Speech Bridge 示例（v2）
 
 先启动 Windows 托盘。从仓库根目录复制示例：
 
@@ -34,11 +34,26 @@ New-Item -Type Directory -Force "$root\plugins" | Out-Null
 Copy-Item -Recurse .\plugins\agent-speech-bridge "$root\plugins\"
 ```
 
-在 TUI 输入 `/plugin enable agent-speech-bridge`（或 `/plugin` 打开列表回车切换），也可手工编辑 `$root/plugins.json`：
+在 TUI 输入 `/plugin enable agent-speech-bridge`（或 `/plugin` 打开列表回车切换），也可手工编辑 `$root/plugins.json`（可选 `config` 支持 `muted`、`title`、`client`、`bridge`、`windows_user`）：
 
 ```json
-["agent-speech-bridge"]
+{
+  "enabled": ["agent-speech-bridge"],
+  "config": {
+    "agent-speech-bridge": {
+      "muted": false
+    }
+  }
+}
 ```
+
+升级为 Plugin v2（`stdio` 常驻进程）后，提供 `/speech` 斜杠命令控制播放：
+
+- `/speech` 或 `/speech status`：查看静音状态与托盘状态
+- `/speech mute` / `/speech unmute`：本会话静音/取消静音（静音时 HUD 显示 `speech:muted` 徽标）
+- `/speech stop`：立即停止当前朗读
+- `/speech replay`：重播上一条语音摘要
+- `/speech say <text>`：手动朗读一段测试文本（上限 400 字）
 
 语音摘要可能经在线 TTS 发送，敏感会话请关闭；提示词不是脱敏保证。只在模型给出有效摘要时提交，不朗读整篇回复，不重试、不打断播放。成功只表示已接收。
 
@@ -50,7 +65,7 @@ Copy-Item -Recurse .\plugins\agent-speech-bridge "$root\plugins\"
 
 ### v1 一次性钩子（`api_version: 1`）
 
-参考 [plugin.json](agent-speech-bridge/plugin.json)。`id` 与目录同名，字段名全局唯一，均限 1–64 个小写 ASCII 字母、数字或连字符。`event` 为 `turn.completed`。命令是参数数组，首项必须是绝对路径；Windows 可用 `windows_command` 覆盖，支持 `${USERPROFILE}/` 前缀。工作目录为插件目录，不经过 shell。`timeout_ms` 为 1–30000。
+`id` 与目录同名，字段名全局唯一，均限 1–64 个小写 ASCII 字母、数字或连字符。`event` 为 `turn.completed`。命令是参数数组，首项必须是绝对路径；Windows 可用 `windows_command` 覆盖，支持 `${USERPROFILE}/` 前缀。工作目录为插件目录，不经过 shell。`timeout_ms` 为 1–30000。
 
 省略 `output` 时不注入指令，每次成功结束收到空 `output`。声明 `output` 时，`instruction`（最多 2048 字节）会加入模型提示，模型可在正文末尾另起一行输出 `<gap-name>内容</gap-name>`（将 name 替换为字段名）。识别出的尾行不显示、不写入助手正文。空值、缺失、超过 `max_chars`（1–4096）的值不触发该插件。
 

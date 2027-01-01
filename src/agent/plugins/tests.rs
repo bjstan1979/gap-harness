@@ -10,15 +10,25 @@ fn sample_ctx(dir: &Path) -> SessionContext {
     }
 }
 
+const V1_SPEECH_MANIFEST: &str = r#"{
+  "id": "agent-speech-bridge",
+  "api_version": 1,
+  "event": "turn.completed",
+  "command": ["/usr/bin/python3", "-I", "-X", "utf8", "plugin.py"],
+  "windows_command": ["${USERPROFILE}/AppData/Local/Programs/Python/Python311/python.exe", "-I", "-X", "utf8", "plugin.py"],
+  "timeout_ms": 8000,
+  "output": {
+    "name": "speech",
+    "max_chars": 400,
+    "instruction": "Completed tasks only: briefly speak outcome and next step in user's language."
+  }
+}"#;
+
 fn fixture_v1() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("plugins/agent-speech-bridge");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("plugin.json"),
-        include_str!("../../../plugins/agent-speech-bridge/plugin.json"),
-    )
-    .unwrap();
+    fs::write(dir.join("plugin.json"), V1_SPEECH_MANIFEST).unwrap();
     fs::write(
         tmp.path().join("plugins.json"),
         r#"["agent-speech-bridge"]"#,
@@ -106,7 +116,7 @@ async fn live_and_saved_match_across_every_split_and_never_stall_mid_stream() {
     fs::create_dir_all(&title_dir).unwrap();
     fs::write(
         title_dir.join("plugin.json"),
-        include_str!("../../../plugins/agent-speech-bridge/plugin.json")
+        V1_SPEECH_MANIFEST
             .replace("\"agent-speech-bridge\"", "\"title-plugin\"")
             .replace("\"speech\"", "\"title\""),
     )
@@ -476,45 +486,95 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-#[ignore = "requires Python from the sample manifest; mocks playback"]
-async fn plugin_process_round_trip() {
-    let tmp = fixture_v1();
+async fn agent_speech_bridge_v2_round_trip() {
+    let python = Path::new("/usr/bin/python3");
+    if !python.is_file() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let dir = root.join("plugins/agent-speech-bridge");
+    fs::create_dir_all(&dir).unwrap();
     fs::write(
-        dir.join("adapter.py"),
-        include_str!("../../../plugins/agent-speech-bridge/plugin.py"),
+        dir.join("plugin.json"),
+        include_str!("../../../plugins/agent-speech-bridge/plugin.json"),
     )
     .unwrap();
     fs::write(
         dir.join("plugin.py"),
-        r#"import subprocess, runpy, json, sys, io
-from pathlib import Path
-payload = json.load(sys.stdin)
-assert payload['output'] == {'speech':'完成。'}
-sys.stdin = io.StringIO(json.dumps(payload))
-def fake(args, **kwargs):
-    assert args[-6:] == ['speak','--stdin','--title','gap-harness','--client','gap-harness']
-    Path('received').write_bytes(kwargs['input'])
-    return subprocess.CompletedProcess(args,0,b'{"ok":true}')
-subprocess.run = fake
-runpy.run_path('adapter.py',run_name='__main__')
-"#,
+        include_str!("../../../plugins/agent-speech-bridge/plugin.py"),
     )
     .unwrap();
+
+    let log_file = root.join("bridge-log.jsonl");
+    let mock_bridge = root.join("mock_listen_cli.py");
+    fs::write(
+        &mock_bridge,
+        format!(
+            r#"import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+text = sys.stdin.read() if "--stdin" in args else ""
+with open({:?}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"args": args, "text": text}}, ensure_ascii=False) + "\n")
+if args and args[0] == "speak":
+    print(json.dumps({{"ok": True, "message_id": "msg-42"}}))
+elif args and args[0] == "status":
+    print(json.dumps({{"ok": True, "state": "idle"}}))
+else:
+    print(json.dumps({{"ok": True}}))
+"#,
+            log_file.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("plugins.json"),
+        json!({
+            "enabled": ["agent-speech-bridge"],
+            "config": {
+                "agent-speech-bridge": {
+                    "bridge": mock_bridge.display().to_string()
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let statuses = Arc::new(Mutex::new(BTreeMap::<String, Option<String>>::new()));
+    let s_clone = Arc::clone(&statuses);
+    let sink = PluginUiSink::from_fn(move |ev| match ev {
+        PluginUiEvent::Status { key, text } => {
+            s_clone.lock().unwrap().insert(key, text);
+        }
+        PluginUiEvent::Notify {
+            level: UiNotifyLevel::Error | UiNotifyLevel::Warning,
+            message,
+            ..
+        } => panic!("unexpected warning/error notice: {message}"),
+        _ => {}
+    });
 
     let host = PluginHost::with_root(
         Some(root.to_path_buf()),
         PluginMode::Tui,
         PluginOptions::default(),
-        PluginUiSink::from_fn(|ev| {
-            if let PluginUiEvent::Notify { message, .. } = ev {
-                panic!("{message}");
-            }
-        }),
+        sink,
     );
     let ctx = sample_ctx(root);
     host.start_session("startup", &ctx).await;
+
+    let snaps = host.snapshots();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].id, "agent-speech-bridge");
+    assert_eq!(snaps[0].api_version, 2);
+    assert_eq!(snaps[0].state, PluginRuntimeState::Running);
+    assert!(host.find_command("/speech").is_some());
+
+    // Empty outputs -> skipped, no bridge call.
     let turn = uuid::Uuid::new_v4();
     host.dispatch_settled(SettledEvent {
         turn_id: turn,
@@ -524,20 +584,94 @@ runpy.run_path('adapter.py',run_name='__main__')
         outputs: Outputs::new(),
     })
     .await;
-    assert!(!dir.join("received").exists());
-    let outputs = Outputs::from([
-        ("speech".into(), "完成。".into()),
-        ("other".into(), "private".into()),
-    ]);
+    assert!(!log_file.exists());
+
+    // Valid speech output -> calls mock bridge speak.
     host.dispatch_settled(SettledEvent {
         turn_id: turn,
-        session_id: ctx.session_id,
+        session_id: ctx.session_id.clone(),
         status: RunStatus::Completed,
         final_text: "ok".into(),
-        outputs,
+        outputs: Outputs::from([
+            ("speech".into(), "完成。".into()),
+            ("other".into(), "private".into()),
+        ]),
     })
     .await;
-    assert_eq!(fs::read_to_string(dir.join("received")).unwrap(), "完成。");
+
+    // /speech mute -> sets HUD badge and suppresses subsequent speech.
+    let mute_out = host
+        .execute_command("/speech", "mute", &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(mute_out.notice.unwrap().contains("muted"));
+    assert_eq!(
+        statuses.lock().unwrap().get("agent-speech-bridge:mode"),
+        Some(&Some("speech:muted".into()))
+    );
+    host.dispatch_settled(SettledEvent {
+        turn_id: uuid::Uuid::new_v4(),
+        session_id: ctx.session_id.clone(),
+        status: RunStatus::Completed,
+        final_text: "ok".into(),
+        outputs: Outputs::from([("speech".into(), "静音时不应朗读".into())]),
+    })
+    .await;
+
+    // /speech replay, /speech stop, /speech status, /speech unmute
+    let replay_out = host
+        .execute_command("/speech", "replay", &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(replay_out.notice.unwrap().contains("Replaying"));
+    let stop_out = host
+        .execute_command("/speech", "stop", &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stop_out.notice.unwrap().contains("Stopped"));
+    let status_out = host
+        .execute_command("/speech", "status", &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status_out.notice.unwrap().contains("idle"));
+    let unmute_out = host
+        .execute_command("/speech", "unmute", &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(unmute_out.notice.unwrap().contains("unmuted"));
+    assert_eq!(
+        statuses.lock().unwrap().get("agent-speech-bridge:mode"),
+        Some(&None)
+    );
+
+    host.shutdown_session("quit", Duration::from_secs(1)).await;
+
+    let lines: Vec<Value> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        lines[0]["args"],
+        json!([
+            "speak",
+            "--stdin",
+            "--title",
+            "gap-harness",
+            "--client",
+            "gap-harness"
+        ])
+    );
+    assert_eq!(lines[0]["text"], "完成。");
+    assert_eq!(lines[1]["args"], json!(["replay", "msg-42"]));
+    assert_eq!(lines[2]["args"], json!(["stop"]));
+    assert_eq!(lines[3]["args"], json!(["status"]));
 }
 
 #[tokio::test]
