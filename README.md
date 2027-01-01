@@ -2,14 +2,22 @@
 
 [中文指南](README.zh-CN.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [Configuration](docs/configuration.en.md) · [Evidence](docs/evidence.md) · [Evaluation](evals/PLAN.md)
 
-Gap Harness is a minimal, standalone Rust coding-agent harness (~14 MiB single binary, zero C parser dependencies) for the terminal, scripts, and ACP editors.
+Gap Harness is a deterministic, high-signal Rust coding-agent harness (~16 MiB single binary, zero C parser dependencies) built to help capable models complete real engineering tasks faster and more accurately across the terminal, scripts, and ACP editors.
 
 ## Philosophy & Goal
 
-- **Philosophy — Thin Harness, Thick Model**: Don't bury a capable model under rigid workflow graphs, repetitive nudges, noisy background linters, or hidden heuristics. Keep the harness thin, quiet, and deterministic—provide clean primitives and ground-truth observations, and leave judgment, planning, and recovery decisions to the model.
-- **Goal — Help the Agent Complete Tasks Efficiently and Accurately**:
-  - **Efficient**: Zero-fork native workspace navigation (`read`, `glob`, `grep`, `repo_map` backed by lightweight lexical scanners), parallel conflict-free tool waves, surgical `edit` with inline `verify` and journal-backed draft `retry` (correct one field without resending code), auto-yielding long commands (`yield_ms`), Codex WebSocket connection reuse & delta continuation, and in-process concurrent / DAG `subagent` workers with worktree-safe `ContextBroker` preloading.
-  - **Accurate**: Deterministic `ProcessStatus` + Bash `PIPESTATUS` capture (catching masked pipeline failures and exit-code/output conflicts synchronously in the tool reply), hash-verified file views and atomic multi-file `edit` preflight with local `undo`, durable JSONL session journaling and crash recovery, and quiet epistemic evidence tracking that speaks up only when a prior pass loses validity or conflicts with reality.
+Instead of boxing models into rigid workflow graphs or repetitive nudges, Gap Harness puts engineering rigor into deterministic infrastructure—handing the model sharper tools, ground-truth observations, and a dependable execution core while keeping judgment and planning in the model's hands.
+
+- **Efficient — Native Tooling Built for Agent Speed & Recall**:
+  - **Purpose-built `gap-search` engine & high-signal `grep`**: Zero-fork pure Rust search combining linear-time `regex-automata`, linear NFA lookarounds, and a step-budgeted backtracker for backreferences/atomic groups/possessive quantifiers (ReDoS-safe), with explicit multiline matching (`\n` / `(?s)`, CRLF-aware) and comma-separated/`!` negated globs. Output is tailored to save agent turns: `path:N=` enclosing definition headers on matches, fair per-file hit sharing with definition summaries when capped, and `variants` alternative readings on misses (distinguishing unsearched/skipped paths from true misses).
+  - **Surgical edits & low-noise execution**: Two-tier tool face (9 resident + 12 on-demand via `tool_search`) to preserve Turn-1 KV-cache; `edit` with inline `verify` and journal-backed draft `retry` (fix one field without resending code); parallel conflict-free tool waves, auto-yielding long commands (`yield_ms`), Codex WebSocket reuse & delta continuation, and in-process concurrent / DAG `subagent` workers with worktree-safe `ContextBroker` preloading.
+- **Accurate — Synchronous, Ground-Truth Feedback**:
+  - Deterministic `ProcessStatus` + Bash `PIPESTATUS` capture (catching masked pipeline failures and exit-code/output conflicts synchronously in the tool reply);
+  - Hash-verified file views, atomic multi-file `edit` preflight, and in-memory local `undo`;
+  - Quiet epistemic evidence tracking that speaks up only when a prior pass loses validity, conflicts with output, or loops, backed by durable JSONL session journaling, archive paging, and `--supervise` / `--recover` crash recovery.
+- **Restrained Core, Open Extension Boundary**:
+  - Leave judgment to the model: no rigid workflow state machines, no unrequested reasoning-effort downgrades, and no mid-turn history pruning.
+  - Keep the core binary stable and cross-provider (Codex, CodeBuddy, custom OpenAI & Anthropic) across TUI, Headless, and ACP, while extending workflows and integrations out-of-process via Plugin v2 (stdio JSON-RPC 2.0 tools, hooks, commands, declarative UI, session persistence, and async wake-up).
 
 ## Run it
 
@@ -17,7 +25,7 @@ Download a Linux or Windows build from [Releases](https://github.com/bjstan1979/
 
 On Windows, put the GNU or MSVC `.exe` in a writable folder. The first launch creates `.gap-harness` beside the `.exe`, even when started from another directory. Sign in with `/login` or edit `providers.json`. Move the whole folder to keep your settings; share only the `.exe` with colleagues. Set `GAP_HOME` to your profile directory to keep using an existing profile.
 
-**Use a trusted workspace.** Following the thin-harness boundary, the agent can execute commands and access files without interactive approval prompts. Use a restricted account or container for untrusted inputs or unattended runs. Session logs can contain sensitive tool output.
+**Use a trusted workspace.** By design, the agent executes commands and accesses files without interactive approval prompts. Use a restricted account, container, or `--sandbox workspace-write` for untrusted inputs or unattended runs. Session logs can contain sensitive tool output.
 
 On Linux with bubblewrap, run `gap-harness --sandbox workspace-write` to restrict shell, background job and native file tool writes to the working directory (including `-C`). This still allows reads and network access. The existing `GAP_SHELL_WRITE_ROOT` setting now also covers `write`, `edit` and `undo`. See [scope and limitations](docs/configuration.en.md#workspace-writes).
 

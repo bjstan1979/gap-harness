@@ -2,16 +2,22 @@
 
 [English](README.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [目录指南](docs/repository.md) · [配置参考](docs/configuration.md) · [证据模型](docs/evidence.zh-CN.md) · [模型评测](evals/PLAN.md)
 
-独立、轻量的纯 Rust Coding Agent Harness（Linux / Windows 单二进制约 **14 MB**，零 C 解析器依赖），适用于终端交互（TUI）、脚本与无人值守自动化，以及 ACP 编辑器接入。
+为高效、准确完成真实工程任务而设计的纯 Rust Coding Agent Harness（Linux / Windows 单二进制约 **16 MB**，零 C 解析器依赖），适用于终端交互（TUI）、脚本与无人值守自动化，以及 ACP 编辑器接入。
 
 ## 设计理念与目标
 
-- **核心理念：“薄” Harness，“厚”模型**
-  - **把 Harness 做薄**：不堆砌刚性工作流状态机、不用高频提醒打断模型、不塞入脆弱的异步外部 linter（已移除异步 LSP / shadow 后台校验），也不捆绑 10+ MB 的 C 语法解析状态表（零 `tree-sitter` 依赖）。工具面收敛为清晰的两层（9 个常驻 + 12 个按需加载），保持低噪音与高确定性。
-  - **把判断还给厚模型**：固定所选思考档位不擅自降级或震荡；正常回合不对活动历史做局部剪枝；不做强制合约锁或猜测性改写。Harness 只负责把**真实、精确、低延迟的客观事实**送达模型，由模型自主规划、验证与决策何时结束。
-- **核心目标：帮助 Agent 高效、准确地完成任务**
-  - **高效**：零 fork 原生工作区探索（`read` / `glob` / `grep` / `repo_map`，基于轻量词法扫描器）、无冲突并行工具波次、支持内联 `verify` 与草稿 `retry` 的精准 `edit`（出错只改字段，免重传整段代码）、长命令自动转后台（`yield_ms`）、Codex WebSocket 复用与增量续传，以及带 `ContextBroker` 预热的进程内并发 / DAG `subagent`（子代理首轮即可直接编辑预加载文件）。
-  - **准确**：每次检查与管道命令同步返回结构化 `ProcessStatus` + `PIPESTATUS`（直接暴露管道吞错与退出码/输出矛盾）、基于内容哈希的防陈旧写与原子多文件预检、内存级本地 `undo`、静默低打扰的证据时效追踪，以及 JSONL 持久化日志与断点无损恢复。
+`gap-harness` 不靠死板工作流管住模型，而是把复杂性留在确定性的基础设施里，把**更锋利的工具、更真实的反馈和更稳固的执行底座**交给模型，让强模型更快、更准地把任务做完。
+
+- **为 Agent 速度与命中率而生的原生工具链（高效）**
+  - **自研 `gap-search` 检索引擎与高信噪比 `grep`**：纯 Rust 零 fork，标准正则走线性时间自动机、前后瞻走线性 NFA、反向引用 / 原子组 / 占有量词带步数预算防 ReDoS，支持显式跨行匹配（`\n` / `(?s)`，兼容 CRLF）与逗号 / `!` 排除 `glob`。输出专为 Agent 省回合设计：命中行附带 `path:N=` 外层定义头（不读文件也能知道落在哪个函数/类）、超限时按文件公平配额并汇总定义、未命中时返回 `variants` 候选写法并明确区分“未搜索”与“无匹配”。
+  - **精准编辑与低噪音执行**：两层工具面（9 常驻 + 12 按需延迟加载，稳住首轮 KV-cache）；支持内联 `verify` 与草稿 `retry` 的精准 `edit`（出错只改字段，免重传整段代码）；无冲突并行工具波次、长命令自动转后台（`yield_ms`）、Codex WebSocket 复用与增量续传，以及带 `ContextBroker` 预热的进程内并发 / DAG `subagent`（子代理首轮即可直接编辑预加载文件）。
+- **同步、客观、可回溯的现实反馈（准确）**
+  - 每次检查与管道命令同步返回结构化 `ProcessStatus` + `PIPESTATUS`（直接暴露管道吞错与退出码/输出矛盾）；
+  - 基于内容哈希的防陈旧写、原子多文件预检与内存级本地 `undo`；
+  - 静默低打扰的证据时效追踪（仅在先前通过的检查失效、状态矛盾或陷入重复循环时提示），以及 JSONL 持久化日志、归档回查与 `--supervise` / `--recover` 断点无损续跑。
+- **不替模型瞎做决定，核心稳固、外围开放（克制且可扩展）**
+  - **判断权归模型**：不堆砌刚性工作流状态机、不用高频提醒打断模型、不擅自降级思考档位、正常回合不对活动历史做局部剪枝，也不塞入脆弱的异步外部 linter（零 `tree-sitter` 依赖）。
+  - **稳固内核 + Plugin v2 扩展层**：单二进制覆盖 TUI / Headless / ACP 与多厂商协议（Codex / CodeBuddy / OpenAI / Anthropic）；特定工作流与外部集成通过进程外 stdio JSON-RPC 2.0 插件（工具、钩子、斜杠命令、声明式 UI、会话持久化、异步唤醒）自由扩展，不动本体即可持续演进。
 
 ## 核心特性
 
@@ -21,7 +27,7 @@
   - **常驻工具（Turn 1 即在 wire 上）**：`read`、`grep`、`repo_map`、`write`、`edit`、`bash`、`bg_task`、`tool_search`、`subagent`。
   - **按需延迟工具（通过 `tool_search` 挂载，关联成对工具自动同载）**：`glob`、`history_ref`、`web_fetch`、`web_search`、`skill`、`mcp_search`、`mcp_call`、`tool_register`、`script_call`、`update_plan`、`undo`、`schedule`（设 `GAP_ALL_TOOLS_RESIDENT=1` 可首轮全量挂载）。
 - **独立凭据存储**：读写 `~/.gap-harness/auth.json`（可用 `GAP_AUTH_PATH` 指定路径，`0600` 原子写回 + 进程间文件锁 + 5 分钟预刷新），与 Pi 凭据完全隔离，避免单次有效 OAuth refresh token 并发冲突。Codex 模型目录与思考档位缓存仍会只读合并 `~/.pi/agent/`（存在时合并，不存在不影响运行）。
-- **无权限确认（薄框架边界）**：模型可直接读写宿主机文件系统并执行命令，不会弹出逐条审批；**无人值守或执行不可信任务时，请运行在容器或专用受限账户中**。
+- **无交互式权限确认（显式信任边界）**：模型可直接读写宿主机文件系统并执行命令，不会弹出逐条审批；**无人值守或执行不可信任务时，请运行在容器、专用受限账户或 `--sandbox workspace-write` 中**。
 - **内置双 Provider + 自定义端点**：
   - `codebuddy`：Chat Completions SSE、IOA OAuth 轮询、动态请求头、401/403 刷新重试及 HTTP 400/11133 退避。
   - `codex`：Responses API WebSocket（连接复用 + `previous_response_id` 增量续传 + 取消安全槽位释放）与 SSE 回退、PKCE / Device Code 登录、401/403 刷新重试与 429/5xx 退避（区分终态配额错误快速失败）。
@@ -319,7 +325,7 @@ ln -sf "$(pwd)/target/release/gap-harness" ~/.local/bin/gap-harness
 
 ### Windows 使用说明
 
-GNU 和 MSVC 版均可单文件分发（约 14 MB）。将 `.exe` 放在可写目录中运行，程序会在 `.exe` 旁创建 `.gap-harness`，从其他项目目录启动或使用 `-C` 也不会改变配置位置。
+GNU 和 MSVC 版均可单文件分发（约 15–16 MB）。将 `.exe` 放在可写目录中运行，程序会在 `.exe` 旁创建 `.gap-harness`，从其他项目目录启动或使用 `-C` 也不会改变配置位置。
 
 - 首次使用可输入 `/login codex` 或 `/login codebuddy`，也可参考 `providers.example.json` 编辑 `providers.json`。个人偏好写进 `user.md`，未修改的示例不会发送给模型。
 - 更新时替换 `.exe`，自己迁移时移动整个文件夹；发给同事时只发 `.exe`，避免带上凭据和会话。
