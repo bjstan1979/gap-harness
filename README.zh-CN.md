@@ -17,9 +17,9 @@
 
 - **原生 `pi-gap` 认识论纪律**：内建 `<goal>` 长期目标锚定、同步确定性进程事实与低噪音证据追踪，只在先前通过的检查失效、退出状态与输出矛盾或陷入重复循环时提示。
 - **越界留痕**：基于轻量词法扫描自动记录工作目录外的写文件与字面量 Shell 写操作，仅记录不拦截、不篡改工具输出。
-- **两层原生工具面（11 常驻 + 10 按需）**：
-  - **常驻工具（Turn 1 即在 wire 上）**：`read`、`glob`、`grep`、`repo_map`、`write`、`edit`、`bash`、`bg_task`、`tool_search`、`history_ref`、`subagent`。
-  - **按需延迟工具（通过 `tool_search` 挂载，关联成对工具自动同载）**：`web_fetch`、`web_search`、`skill`、`mcp_search`、`mcp_call`、`tool_register`、`script_call`、`update_plan`、`undo`、`schedule`（设 `GAP_ALL_TOOLS_RESIDENT=1` 可首轮全量挂载）。
+- **两层原生工具面（9 常驻 + 12 按需）**：
+  - **常驻工具（Turn 1 即在 wire 上）**：`read`、`grep`、`repo_map`、`write`、`edit`、`bash`、`bg_task`、`tool_search`、`subagent`。
+  - **按需延迟工具（通过 `tool_search` 挂载，关联成对工具自动同载）**：`glob`、`history_ref`、`web_fetch`、`web_search`、`skill`、`mcp_search`、`mcp_call`、`tool_register`、`script_call`、`update_plan`、`undo`、`schedule`（设 `GAP_ALL_TOOLS_RESIDENT=1` 可首轮全量挂载）。
 - **独立凭据存储**：读写 `~/.gap-harness/auth.json`（可用 `GAP_AUTH_PATH` 指定路径，`0600` 原子写回 + 进程间文件锁 + 5 分钟预刷新），与 Pi 凭据完全隔离，避免单次有效 OAuth refresh token 并发冲突。Codex 模型目录与思考档位缓存仍会只读合并 `~/.pi/agent/`（存在时合并，不存在不影响运行）。
 - **无权限确认（薄框架边界）**：模型可直接读写宿主机文件系统并执行命令，不会弹出逐条审批；**无人值守或执行不可信任务时，请运行在容器或专用受限账户中**。
 - **内置双 Provider + 任意 OpenAI 兼容端点**：

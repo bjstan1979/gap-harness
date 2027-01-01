@@ -239,9 +239,7 @@ fn apply_usage(target: &mut Option<Usage>, u: &AnthropicUsage) {
         let base = u.input_tokens.unwrap_or(0);
         let cache_read = u.cache_read_input_tokens.unwrap_or(0);
         let cache_create = u.cache_creation_input_tokens.unwrap_or(0);
-        entry.input_tokens = base
-            .saturating_add(cache_read)
-            .saturating_add(cache_create);
+        entry.input_tokens = base.saturating_add(cache_read).saturating_add(cache_create);
         if u.cache_read_input_tokens.is_some() {
             entry.cached_tokens = cache_read;
             entry.cached_tokens_reported = true;

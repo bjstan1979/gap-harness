@@ -67,21 +67,20 @@ During a turn in TUI:
 
 ## Tools and execution
 
-To keep Turn-1 wire schemas lean and preserve prompt KV-cache stability, built-in tools use a two-tier face: **11 resident tools** on the wire from Turn 1, plus **10 deferred tools** named in the prompt and mounted on demand via `tool_search` (companion pairs auto-load together).
+To keep Turn-1 wire schemas lean and preserve prompt KV-cache stability, built-in tools use a two-tier face: **9 resident tools** on the wire from Turn 1, plus **12 deferred tools** named in the prompt and mounted on demand via `tool_search` (companion pairs auto-load together).
 
 <!-- root-tools -->
 | Purpose | Tools |
 |---|---|
-| Inspect files, images, repo skeleton and symbols | `read`, `glob`, `grep`, `repo_map` |
+| Inspect files, images, repo skeleton and symbols | `read`, `grep`, `repo_map` |
 | Create a file or replace its full contents | `write` |
 | Patch existing files (with optional inline verify and retry) | `edit` |
 | Run commands and manage background jobs | `bash`, `bg_task` |
 | Delegate to in-process subagents | `subagent` |
 | Load deferred tool schemas on demand | `tool_search` |
-| Recover archived output and history | `history_ref` |
 <!-- /root-tools -->
 
-Deferred tools (`web_fetch`, `web_search`, `skill`, `mcp_search`, `mcp_call`, `tool_register`, `script_call`, `update_plan`, `undo`, `schedule`) load their full schemas via `tool_search` (or automatically if invoked directly). Set `GAP_ALL_TOOLS_RESIDENT=1` to mount all built-in schemas from Turn 1. Persistent MCP servers are loaded from `~/.gap-harness/connections.json` (fallback: `~/.mcporter/mcporter.json`; edits apply to the next call, and a broken entry is skipped and named in the tool result; stdio and HTTP `mcpServers` sent by an ACP editor are added for that session), direct-exec script tools live in `~/.gap-harness/tools.json`, and local `SKILL.md` skills are discovered progressively from `.agents/skills` / `~/.agents/skills` and compatible directories.
+Deferred tools (`glob`, `history_ref`, `web_fetch`, `web_search`, `skill`, `mcp_search`, `mcp_call`, `tool_register`, `script_call`, `update_plan`, `undo`, `schedule`) load their full schemas via `tool_search` (or automatically if invoked directly). Set `GAP_ALL_TOOLS_RESIDENT=1` to mount all built-in schemas from Turn 1. Persistent MCP servers are loaded from `~/.gap-harness/connections.json` (fallback: `~/.mcporter/mcporter.json`; edits apply to the next call, and a broken entry is skipped and named in the tool result; stdio and HTTP `mcpServers` sent by an ACP editor are added for that session), direct-exec script tools live in `~/.gap-harness/tools.json`, and local `SKILL.md` skills are discovered progressively from `.agents/skills` / `~/.agents/skills` and compatible directories.
 
 ### Navigation, editing, and verification
 

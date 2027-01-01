@@ -269,11 +269,12 @@ def resident_history(lab):
     ]
     lab.ask("beta/small", sid="resident")
     first, archived, recovered = lab.beta.bodies()
-    assert any(t["function"]["name"] == "history_ref" for t in first["tools"])
-    assert first["tools"] == archived["tools"] == recovered["tools"]
+    assert not any(t["function"]["name"] == "history_ref" for t in first["tools"])
+    assert first["tools"] == archived["tools"]
+    assert any(t["function"]["name"] == "history_ref" for t in recovered["tools"])
     result = next(m for m in recovered["messages"] if m.get("tool_call_id") == "recover")
     assert "hidden-middle" in result["content"]
-    print("PASS resident history_ref preserves tools and recovers truncated edits")
+    print("PASS deferred history_ref auto-mounts and recovers truncated edits")
 
 
 def cache_reports(lab):

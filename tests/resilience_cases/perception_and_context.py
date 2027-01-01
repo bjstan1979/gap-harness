@@ -82,11 +82,12 @@ def truncated_shell_output_can_be_recalled_without_rerunning(lab):
     def recall():
         preview = lab.output()
         assert "MIDDLE-ONLY" not in preview
-        assert "history_ref" in {tool["name"] for tool in lab.bodies[-1]["tools"]}
+        assert "history_ref" not in {tool["name"] for tool in lab.bodies[-1]["tools"]}
         args, _ = json.JSONDecoder().raw_decode(preview.split("history_ref(", 1)[1])
         return [call("history_ref", entryId=args["entryId"], offset=40000), DONE]
 
     lab.run([[bash("cat payload; rm payload"), DONE], recall, OK])
+    assert "history_ref" in {tool["name"] for tool in lab.bodies[-1]["tools"]}
     assert not (lab.wd / "payload").exists()
     assert "MIDDLE-ONLY" in lab.output()
 
@@ -120,13 +121,14 @@ def edit_large_diff_recall_does_not_mark_a_hidden_line_as_read(lab):
     def recall():
         preview = lab.output()
         assert len(preview) < 10000 and "MIDDLE-ONLY" not in preview
-        assert "history_ref" in {tool["name"] for tool in lab.bodies[-1]["tools"]}
+        assert "history_ref" not in {tool["name"] for tool in lab.bodies[-1]["tools"]}
         args, _ = json.JSONDecoder().raw_decode(preview.split("history_ref(", 1)[1])
         assert args["entryId"].startswith("edit-output:")
         return [call("history_ref", entryId=args["entryId"], offset=19000), DONE]
 
     lab.run([[call("edit", path=path.name, edits=[dict(oldText="MARK", newText="NEW")]), DONE],
              recall, [call("edit", path=path.name, edits=[dict(startLine=1, newText="blind")]), DONE], OK])
+    assert "history_ref" in {tool["name"] for tool in lab.bodies[-1]["tools"]}
     assert "MIDDLE-ONLY" in lab.output(-2)
     assert "Unread or truncated" in lab.output(), lab.output()[:200]
     assert path.read_text().endswith("NEW\n")

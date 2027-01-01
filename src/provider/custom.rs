@@ -286,7 +286,9 @@ impl Endpoint {
         );
         let base_url = raw.base_url.trim().trim_end_matches('/');
         let base_url = match raw.protocol {
-            Protocol::OpenAi => base_url.strip_suffix("/chat/completions").unwrap_or(base_url),
+            Protocol::OpenAi => base_url
+                .strip_suffix("/chat/completions")
+                .unwrap_or(base_url),
             Protocol::Anthropic => base_url
                 .strip_suffix("/v1/messages")
                 .or_else(|| base_url.strip_suffix("/messages"))
