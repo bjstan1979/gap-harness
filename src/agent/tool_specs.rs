@@ -9,7 +9,10 @@ pub fn builtin_tool_specs() -> &'static [ToolSpec] {
             .expect("valid built-in tool definitions");
         let shell = crate::agent::shell_launch::name();
         for spec in &mut specs {
-            if spec.name == "edit" && crate::agent::edit::stable::enabled() {
+            if spec.name == "edit" && crate::agent::edit::stable::automatic() {
+                spec.description = "Patch UTF-8. Prefer single-path line edits on one current read: startLine/endLine inclusive or beforeLine/afterLine. Batch changes to that page together; after writes read again for line edits. Unique oldText unless nearLine or replaceAll; keep full indentation. Empty newText deletes. content: new, fully read <=120 lines or session-created <=400; rewrites <=16 KiB. Batch via files. Undo per file.".into();
+            }
+            if spec.name == "edit" && crate::agent::edit::stable::explicit() {
                 spec.description = "Patch UTF-8 on original lines: inclusive startLine/endLine or beforeLine/afterLine. Prefer beforeLine at boundaries. Unique oldText unless nearLine or replaceAll; keep full indentation. Empty newText deletes. content: new, fully read <=120 lines or session-created <=400; rewrites <=16 KiB. Batch via files. Undo per file.".into();
                 spec.parameters["properties"]["view"] = serde_json::json!({"type":"string","description":"Prefer latest read ID for single-path line edits. Complete lines shown there only; expires on change. No oldText/nearLine/replaceAll/content/files."});
             }

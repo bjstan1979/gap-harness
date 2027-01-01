@@ -3,9 +3,24 @@ use anyhow::{Result, ensure};
 use std::path::{Path, PathBuf};
 
 pub(in crate::agent) fn enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> =
+    automatic() || explicit()
+}
+
+pub(in crate::agent) fn automatic() -> bool {
+    static AUTO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("GAP_STABLE_VIEWS").is_some_and(|v| v == "auto")
+    });
+    *AUTO
+}
+
+pub(in crate::agent) fn explicit() -> bool {
+    static EXPLICIT: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("GAP_STABLE_VIEWS").is_some_and(|v| v == "1"));
-    *ENABLED
+    *EXPLICIT
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 33 && id.starts_with('V') && id[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 // Parsing a journal header never recreates the in-memory receipt.
@@ -14,9 +29,7 @@ pub(in crate::agent) fn header(line: &str) -> Option<(&str, &str)> {
     let info = info.strip_suffix(')')?;
     let tags = info
         .rsplit_once(", view ")
-        .filter(|(_, id)| {
-            id.len() == 33 && id.starts_with('V') && id[1..].bytes().all(|b| b.is_ascii_hexdigit())
-        })
+        .filter(|(_, id)| valid_id(id))
         .map_or(info, |(tags, _)| tags);
     Some((path, tags))
 }
@@ -54,10 +67,43 @@ impl FileViewTracker {
         self.receipts.retain(|r| r.key != key);
     }
 
-    pub(in crate::agent) fn publish_views(
+    // Only the outgoing projection loses IDs. Journal entries stay intact for
+    // audit, and even expired IDs must disappear from later model requests.
+    pub(in crate::agent) fn project_views(
         &mut self,
-        messages: &[crate::provider::types::ChatMessage],
+        messages: &mut [crate::provider::types::ChatMessage],
     ) {
+        use crate::provider::types::ChatMessage;
+        self.auto_lines = automatic();
+        if self.auto_lines {
+            for r in &mut self.receipts {
+                r.published = false;
+            }
+        }
+        self.publish_views(messages);
+        if automatic() {
+            for msg in messages {
+                if let ChatMessage::Tool {
+                    tool_name,
+                    content,
+                    is_error: false,
+                    ..
+                } = msg
+                    && tool_name == "read"
+                    && let Some((line, _)) = content.split_once('\n')
+                    && let Some((head, id)) = line
+                        .strip_suffix(')')
+                        .and_then(|s| s.rsplit_once(", view "))
+                    && head.starts_with("File: ")
+                    && valid_id(id)
+                {
+                    content.replace_range(head.len()..line.len() - 1, "");
+                }
+            }
+        }
+    }
+
+    fn publish_views(&mut self, messages: &[crate::provider::types::ChatMessage]) {
         use crate::provider::types::ChatMessage;
         let mut pending: std::collections::HashMap<_, _> = self
             .receipts
@@ -127,37 +173,42 @@ impl FileViewTracker {
         format!(", view {id}")
     }
 
-    pub(in crate::agent) fn checked_view(
+    pub(in crate::agent) fn bind_lines(
         &self,
         path: &Path,
         raw: &str,
-        id: &str,
+        id: Option<&str>,
         ops: &[EditOp],
     ) -> Result<FileView> {
         let key = file_key(path);
         let Some((r, current)) = self
             .receipts
             .iter()
-            .find(|r| r.published && r.id == id && r.raw == raw && r.key == key)
+            .rev()
+            .find(|r| {
+                r.published
+                    && id.is_none_or(|id| r.id == id)
+                    && r.raw == raw
+                    && r.key == key
+                    && (id.is_some() || ops.iter().all(|op| r.covers(op)))
+            })
             .zip(self.views.get(&key))
             .filter(|(r, v)| r.hash == v.hash)
         else {
+            if id.is_none() {
+                anyhow::bail!(
+                    "No current read covers these lines. Read the range together and send a fresh edit."
+                );
+            }
             anyhow::bail!(
                 "Unknown, expired or mismatched view. Read the target and send a fresh edit."
             );
         };
         for op in ops {
-            let (start, end) = match (op.start_line, op.end_line, op.before_line, op.after_line) {
-                (Some(n), end, None, None) => (n, end.unwrap_or(n)),
-                (None, None, Some(n), None) => (n, n),
-                (None, None, None, Some(n)) => (n.max(1), n.max(1)),
-                _ => anyhow::bail!("Use one line locator per view edit"),
+            let Some((start, end)) = line_range(op) else {
+                anyhow::bail!("Use one line locator per view edit")
             };
-            let seen = if r.empty {
-                op.after_line == Some(0)
-            } else {
-                start > 0 && start <= end && r.ranges.iter().any(|&(a, b)| a <= start && end <= b)
-            };
+            let seen = r.covers(op);
             ensure!(
                 seen && current.covers(start, end),
                 "Outside this view's complete lines. Read the target range and send a fresh edit."
@@ -165,6 +216,28 @@ impl FileViewTracker {
         }
         // Preserve the aggregate tracker for post-commit coverage propagation.
         Ok(current.clone())
+    }
+}
+
+fn line_range(op: &EditOp) -> Option<(usize, usize)> {
+    match (op.start_line, op.end_line, op.before_line, op.after_line) {
+        (Some(n), end, None, None) => Some((n, end.unwrap_or(n))),
+        (None, None, Some(n), None) => Some((n, n)),
+        (None, None, None, Some(n)) => Some((n.max(1), n.max(1))),
+        _ => None,
+    }
+}
+
+impl Receipt {
+    fn covers(&self, op: &EditOp) -> bool {
+        let Some((start, end)) = line_range(op) else {
+            return false;
+        };
+        if self.empty {
+            op.after_line == Some(0)
+        } else {
+            start > 0 && start <= end && self.ranges.iter().any(|&(a, b)| a <= start && end <= b)
+        }
     }
 }
 
@@ -186,7 +259,7 @@ mod tests {
             return;
         }
         let id = tag.strip_prefix(", view ").unwrap();
-        let valid = |t: &FileViewTracker| t.checked_view(path, "a", id, &[]).is_ok();
+        let valid = |t: &FileViewTracker| t.bind_lines(path, "a", Some(id), &[]).is_ok();
         let msg = |tag: &str, body: &str| ChatMessage::Tool {
             process: None,
             tool_name: "read".into(),

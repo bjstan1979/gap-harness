@@ -83,6 +83,34 @@ def main(lab):
     cancelled(lab, 'mixed', False, b'one\r\ntwo\nthree\n')
 
 
+def automatic(lab):
+    lab.env['GAP_STABLE_VIEWS'] = 'auto'
+    path = lab.wd / 'a'
+    path.write_text('alpha\nbeta\ntarget\ndelta\n')
+    change = dict(path='a', edits=[dict(startLine=3, newText='NEW')])
+    check(lab, 'automatic', [
+        call('read', 'part1', path='a', limit=2),
+        call('read', 'part2', path='a', offset=3),
+        call('edit', 'joined', path='a', edits=[dict(startLine=2, endLine=3, newText='bad')]),
+        call('edit', 'inject', **change, view='fake'),
+        call('edit', 'insert', path='a', edits=[dict(beforeLine=2, newText='inserted')]),
+        call('edit', 'stale', **change),
+        call('read', 'fresh', path='a'),
+        call('edit', 'preview', path='a', edits=[dict(startLine=4, newText='NEW')], dryRun=True),
+        call('edit', 'apply', retry='preview', dryRun=False, verify='true'),
+    ], [False, False, True, True, False, True, False, False, False])
+    assert path.read_text() == 'alpha\ninserted\nbeta\nNEW\ndelta\n'
+    body = lab.alpha.bodies()[-1]
+    assert 'view' not in next(t['function']['parameters']['properties'] for t in body['tools'] if t['function']['name'] == 'edit')
+    reads = [m['content'] for m in body['messages'] if m.get('tool_call_id') in ('part1', 'part2', 'fresh')]
+    assert len(reads) == 3 and all(', view ' not in text for text in reads), reads
+    check(lab, 'samewave', [[tool('read', call_id='r', path='a'),
+                             tool('edit', index=1, call_id='e', **change), delta('tool_calls')]], [False, True])
+    assert path.read_text() == 'alpha\ninserted\nbeta\nNEW\ndelta\n'
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as root:
-        main(Lab(root))
+        lab = Lab(root)
+        main(lab)
+        automatic(lab)

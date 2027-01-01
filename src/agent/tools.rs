@@ -820,7 +820,7 @@ fn exec_edit(
         .context("edit requires an argument object")?;
     let receipt = if let Some(value) = fields.get("view") {
         anyhow::ensure!(
-            super::edit::stable::enabled(),
+            super::edit::stable::explicit(),
             "Stable views disabled. Read the file and send a fresh edit."
         );
         anyhow::ensure!(
@@ -920,9 +920,17 @@ fn exec_edit(
     let path = resolve_path(cwd, raw_path);
     let undo = (!dry_run).then(|| undo.lock().unwrap_or_else(|e| e.into_inner()).clone());
     let file = (!dry_run).then(|| lock_file(&path)).transpose()?;
-    let view = {
+    let (view, bound) = {
         let guard = views.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = receipt {
+        let line_op = |op: &EditOp| op.old_text.as_deref().is_none_or(str::is_empty);
+        let auto = guard.auto_lines && edits.iter().any(line_op);
+        if auto {
+            anyhow::ensure!(
+                edits.iter().all(line_op),
+                "Use line edits or oldText separately"
+            );
+        }
+        if receipt.is_some() {
             for op in edits_val.as_array().unwrap() {
                 anyhow::ensure!(
                     [
@@ -938,9 +946,14 @@ fn exec_edit(
                     "view cannot accompany oldText, replaceAll or nearLine"
                 );
             }
-            Some(guard.checked_view(&path, raw_path, id, &edits)?)
+        }
+        if auto || receipt.is_some() {
+            (
+                Some(guard.bind_lines(&path, raw_path, receipt, &edits)?),
+                true,
+            )
         } else {
-            guard.snapshot(&path)
+            (guard.snapshot(&path), false)
         }
     };
     let mut prepared = match plan_checked(
@@ -950,10 +963,10 @@ fn exec_edit(
         view,
         super::edit::format::edition(args, cwd, &path),
         Some(views),
-        receipt.is_some(),
+        bound,
     )
     .map_err(|e| {
-        if receipt.is_some() {
+        if bound {
             e
         } else {
             EditPreflight::problem(1, &path, e).into()

@@ -35,6 +35,8 @@ pub struct FileViewTracker {
     // Dormant until a real read authenticates both the canonical path and bytes.
     resumed: Vec<String>,
     receipts: std::collections::VecDeque<stable::Receipt>,
+    // Only a projected model request establishes automatic line coordinates.
+    pub(super) auto_lines: bool,
 }
 
 const MAX_LINE_STAMPS: usize = 64;

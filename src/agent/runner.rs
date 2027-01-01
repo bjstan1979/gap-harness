@@ -1763,18 +1763,19 @@ impl AgentRuntime {
             first_event_us: None,
             events: event_tx,
         });
+        let mut req = req;
+        // Bind receipts before projecting the request and before speculative reads.
+        if crate::agent::edit::stable::enabled() {
+            self.views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .project_views(&mut req.messages);
+        }
         let probe = self
             .cache_trace
             .as_ref()
             .map(|_| Probe::new(&req, provider.kind(), TraceKind::Step(reduction_level)));
         let mut retries = 0;
-        // Publish only intact receipts included in this request, before speculative reads.
-        if crate::agent::edit::stable::enabled() {
-            self.views
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .publish_views(&req.messages);
-        }
         let stream_fut = provider.stream_chat(req, stream_tx, probe.as_ref(), allow_empty);
         tokio::pin!(stream_fut);
         let mut out = StepOutput::default();
