@@ -675,6 +675,14 @@ impl AgentRuntime {
         })
     }
 
+    pub(crate) fn flush_plugin_entries(&mut self) -> Result<()> {
+        let pending = self.plugins.drain_pending_entries();
+        if !pending.is_empty() {
+            self.session.append_all(pending)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn plugin_session_context(&self, provider: &str) -> super::plugins::SessionContext {
         super::plugins::SessionContext {
             cwd: self.cwd.clone(),
@@ -763,15 +771,18 @@ impl AgentRuntime {
         let mut user_input = user_input;
         if self.subagent_mode == SubagentMode::Root && !self.plugins.is_disabled() {
             let pctx = self.plugin_session_context(provider.kind().as_str());
+            let mut extra_messages = self.plugins.take_next_turn_messages();
             let additions = self
                 .plugins
                 .on_before_turn(self.session.turn_id, &pctx, &user_input)
                 .await;
             self.plugin_turn_sections = additions.prompt_sections;
-            if !additions.messages.is_empty() {
+            extra_messages.extend(additions.messages);
+            if !extra_messages.is_empty() {
                 user_input.push_str("\n\n[Plugin context]\n");
-                user_input.push_str(&additions.messages.join("\n\n"));
+                user_input.push_str(&extra_messages.join("\n\n"));
             }
+            let _ = self.flush_plugin_entries();
         }
         let journal_start = self.session.entries.len();
         let result = self
@@ -835,12 +846,14 @@ impl AgentRuntime {
                 }
                 summary
             });
-        let saved = self.record_run_with_details(
-            provider.kind(),
-            status,
-            run_error,
-            telemetry_summary.clone(),
-        );
+        let saved = self.flush_plugin_entries().and_then(|()| {
+            self.record_run_with_details(
+                provider.kind(),
+                status,
+                run_error,
+                telemetry_summary.clone(),
+            )
+        });
         if let Some(err) = result.as_ref().err().or(saved.as_ref().err()) {
             let kind = if matches!(status, RunStatus::Interrupted) {
                 ErrorKind::Connection
@@ -930,6 +943,7 @@ impl AgentRuntime {
         let mut aborted = false;
         // Whether the last answer was a forced report rather than a free choice.
         let mut cut_short = false;
+        let mut plugin_continuations: u8 = 0;
         'turn: loop {
             if *cancel_rx.borrow() {
                 aborted = true;
@@ -1091,6 +1105,14 @@ impl AgentRuntime {
                 est_ctx += estimate_message_tokens(&draft) + estimate_message_tokens(&check);
                 messages.extend([draft, check]);
             }
+
+            let messages = if self.subagent_mode == SubagentMode::Root
+                && self.plugins.has_context_transform_hook()
+            {
+                self.plugins.on_context_transform(messages).await
+            } else {
+                messages
+            };
 
             let req = ChatRequest {
                 session_id: self.session.session_id.clone(),
@@ -1459,6 +1481,7 @@ impl AgentRuntime {
             if pending_workers && output.tool_calls.is_empty() {
                 self.snapshot_worker_collection(&mut batch, false);
             }
+            batch.extend(self.plugins.drain_pending_entries());
             let started = Instant::now();
             let saved = self.session.append_all(batch);
             let _ = event_tx.send(AgentEvent::ExecutionTiming {
@@ -1482,6 +1505,47 @@ impl AgentRuntime {
                     budget = self.reload_turn_budget(None)?;
                     turn = self.begin_user_request(next_msg, &event_tx, true)?;
                     continue;
+                }
+                if self.subagent_mode == SubagentMode::Root
+                    && !final_only
+                    && !budget.requests_exhausted()
+                    && self.plugins.has_before_settle_hook()
+                    && plugin_continuations < super::plugins::MAX_PLUGIN_CONTINUATIONS
+                {
+                    let last_answer = self
+                        .session
+                        .entries
+                        .iter()
+                        .rev()
+                        .find_map(|entry| match &entry.payload {
+                            SessionPayload::Message {
+                                message: ChatMessage::Assistant { content, .. },
+                            } if !content.trim().is_empty() => Some(content.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("");
+                    let pctx = self.plugin_session_context(provider.kind().as_str());
+                    let decision = self
+                        .plugins
+                        .on_turn_before_settle(
+                            self.session.turn_id,
+                            &pctx,
+                            last_answer,
+                            plugin_continuations,
+                        )
+                        .await;
+                    let _ = self.flush_plugin_entries();
+                    if decision.continue_turn {
+                        plugin_continuations = plugin_continuations.saturating_add(1);
+                        let note = decision.message.unwrap_or_else(|| {
+                            "[Plugin review] Continue and double-check your work before finishing."
+                                .into()
+                        });
+                        self.session.append(SessionPayload::Message {
+                            message: ChatMessage::user(note),
+                        })?;
+                        continue;
+                    }
                 }
                 self.plugin_outputs = outputs;
                 break;

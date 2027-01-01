@@ -1,7 +1,7 @@
 //! Long-lived stdio JSON-RPC 2.0 (LF-delimited JSONL) client for Plugin v2.
 use super::{
-    PluginDialogKind, PluginDialogRequest, PluginDialogResponse, PluginUiEvent, PluginUiSink,
-    UiCapabilities, UiNotifyLevel,
+    DeliveryMode, PluginCapabilities, PluginDialogKind, PluginDialogRequest, PluginDialogResponse,
+    PluginEntryStore, PluginSendMessage, PluginUiEvent, PluginUiSink, UiNotifyLevel,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
@@ -24,6 +24,8 @@ const MAX_WIDGET_LINES: usize = 6;
 const MAX_WIDGET_LINE_CHARS: usize = 200;
 const MAX_DIALOG_ITEMS: usize = 64;
 const MAX_DIALOG_TEXT_CHARS: usize = 1_024;
+const MAX_ENTRY_DATA_BYTES: usize = 64 * 1024;
+const MAX_SEND_MESSAGE_CHARS: usize = 8_192;
 
 #[derive(Default)]
 pub(super) struct LogBuffer {
@@ -66,8 +68,9 @@ pub(super) struct SpawnConfig<'a> {
     pub dir: &'a Path,
     pub env_overrides: &'a BTreeMap<String, String>,
     pub has_ui: bool,
-    pub ui_caps: UiCapabilities,
+    pub caps: PluginCapabilities,
     pub ui_sink: PluginUiSink,
+    pub entry_store: Arc<PluginEntryStore>,
     pub status_keys: Arc<Mutex<BTreeSet<String>>>,
     pub widget_keys: Arc<Mutex<BTreeSet<String>>>,
     pub logs: Arc<Mutex<LogBuffer>>,
@@ -79,8 +82,9 @@ struct IncomingCtx {
     pending: PendingMap,
     progress: ProgressMap,
     tx_reply: mpsc::UnboundedSender<String>,
-    ui_caps: UiCapabilities,
+    caps: PluginCapabilities,
     ui_sink: PluginUiSink,
+    entry_store: Arc<PluginEntryStore>,
     status_keys: Arc<Mutex<BTreeSet<String>>>,
     widget_keys: Arc<Mutex<BTreeSet<String>>>,
     logs: Arc<Mutex<LogBuffer>>,
@@ -108,8 +112,9 @@ impl RpcPluginClient {
             dir,
             env_overrides,
             has_ui,
-            ui_caps,
+            caps,
             ui_sink,
+            entry_store,
             status_keys,
             widget_keys,
             logs,
@@ -164,8 +169,9 @@ impl RpcPluginClient {
             pending: Arc::clone(&pending),
             progress: Arc::clone(&progress),
             tx_reply: tx.clone(),
-            ui_caps,
+            caps,
             ui_sink,
+            entry_store,
             status_keys,
             widget_keys,
             logs: Arc::clone(&logs),
@@ -460,7 +466,7 @@ fn handle_incoming(val: Value, ctx: &IncomingCtx) {
     let plugin_id = ctx.plugin_id.as_str();
     let pending = &ctx.pending;
     let tx_reply = &ctx.tx_reply;
-    let ui_caps = ctx.ui_caps;
+    let ui_caps = ctx.caps.ui;
     let ui_sink = &ctx.ui_sink;
     let status_keys = &ctx.status_keys;
     let widget_keys = &ctx.widget_keys;
@@ -792,6 +798,107 @@ fn handle_incoming(val: Value, ctx: &IncomingCtx) {
                     .to_string(),
                 );
             });
+        }
+        "session/append_entry" => {
+            if !ctx.caps.session_entries {
+                if let Ok(mut g) = logs.lock() {
+                    g.push(
+                        "[host] rejected session/append_entry (missing capabilities.session_entries)"
+                            .into(),
+                    );
+                }
+                reply_err(-32003, "session_entries capability not declared");
+                return;
+            }
+            let kind = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !valid_slot_key(kind) {
+                reply_err(-32602, "invalid entry kind (use 1..32 chars [a-z0-9_-])");
+                return;
+            }
+            let data = params.get("data").cloned().unwrap_or(Value::Null);
+            let encoded_len = serde_json::to_string(&data).map(|s| s.len()).unwrap_or(usize::MAX);
+            if encoded_len > MAX_ENTRY_DATA_BYTES {
+                reply_err(-32602, "entry data exceeds 64 KiB limit");
+                return;
+            }
+            let entry = ctx
+                .entry_store
+                .append(plugin_id.to_owned(), kind.to_owned(), data);
+            reply_ok(json!({
+                "ok": true,
+                "id": entry.id,
+                "timestamp": entry.timestamp,
+            }));
+        }
+        "session/get_entries" => {
+            if !ctx.caps.session_entries {
+                if let Ok(mut g) = logs.lock() {
+                    g.push(
+                        "[host] rejected session/get_entries (missing capabilities.session_entries)"
+                            .into(),
+                    );
+                }
+                reply_err(-32003, "session_entries capability not declared");
+                return;
+            }
+            let kind = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1, 500))
+                .unwrap_or(200);
+            let entries = ctx.entry_store.query(plugin_id, kind, limit);
+            reply_ok(json!({ "entries": entries }));
+        }
+        "agent/send_message" => {
+            if !ctx.caps.send_message {
+                if let Ok(mut g) = logs.lock() {
+                    g.push(
+                        "[host] rejected agent/send_message (missing capabilities.send_message)"
+                            .into(),
+                    );
+                }
+                reply_err(-32003, "send_message capability not declared");
+                return;
+            }
+            let content = params
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if content.is_empty() {
+                reply_err(-32602, "missing non-empty content");
+                return;
+            }
+            let content: String = content.chars().take(MAX_SEND_MESSAGE_CHARS).collect();
+            let deliver_as = match params.get("deliver_as").and_then(Value::as_str) {
+                Some("steer") => DeliveryMode::Steer,
+                Some("next_turn" | "nextTurn") => DeliveryMode::NextTurn,
+                _ => DeliveryMode::FollowUp,
+            };
+            let trigger_turn = params
+                .get("trigger_turn")
+                .and_then(Value::as_bool)
+                .unwrap_or(deliver_as != DeliveryMode::NextTurn);
+            if deliver_as == DeliveryMode::NextTurn {
+                ctx.entry_store.push_next_turn(content);
+            } else {
+                ui_sink.emit(PluginUiEvent::SendMessage(PluginSendMessage {
+                    plugin_id: plugin_id.to_owned(),
+                    content,
+                    deliver_as,
+                    trigger_turn,
+                }));
+            }
+            reply_ok(json!({ "ok": true }));
         }
         other => {
             if let Ok(mut g) = logs.lock() {

@@ -86,6 +86,66 @@ impl AgentRuntime {
             to_summarize,
             self.session.latest_compaction_summary().is_some(),
         );
+        // Find entry index in full session.entries corresponding to first kept message
+        let first_kept_id = active[split_at].0.as_str();
+        let kept_from_index = self
+            .session
+            .entries
+            .iter()
+            .position(|e| e.id == first_kept_id)
+            .unwrap_or(self.session.entries.len());
+
+        let reason = if custom_instructions.is_some() {
+            "manual"
+        } else {
+            "auto"
+        };
+        if self.subagent_mode == super::SubagentMode::Root && self.plugins.has_before_compact_hook() {
+            match self
+                .plugins
+                .on_session_before_compact(
+                    reason,
+                    to_summarize.len(),
+                    active.len(),
+                    custom_instructions,
+                    first_id,
+                    last_id,
+                )
+                .await
+            {
+                crate::agent::plugins::CompactBeforeOutcome::Cancel { reason } => {
+                    bail!("Compaction cancelled by plugin: {reason}");
+                }
+                crate::agent::plugins::CompactBeforeOutcome::CustomSummary { plugin_id, summary } => {
+                    let kept_paths =
+                        kept_tail_file_paths(&self.cwd, &self.session.entries, kept_from_index);
+                    let _ = self.flush_plugin_entries();
+                    self.session.append(SessionPayload::Compaction {
+                        summary: summary.clone(),
+                        kept_from_index,
+                        source_map: format!("{first_id}..{last_id}"),
+                    })?;
+                    provider.on_session_compacted(&self.session.session_id);
+                    if let Some(trace) = &mut self.cache_trace {
+                        trace.compacted = true;
+                    }
+                    self.views
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain_after_compaction(&kept_paths);
+                    self.last_observed_ctx = None;
+                    self.plugins
+                        .on_session_compacted(reason, &summary, kept_from_index, true)
+                        .await;
+                    return Ok(format!(
+                        "Compacted {} messages ({first_id}..{last_id}) with plugin {plugin_id}; kept {} recent messages.",
+                        span_len,
+                        active.len() - split_at
+                    ));
+                }
+                crate::agent::plugins::CompactBeforeOutcome::Default => {}
+            }
+        }
 
         let focus_block = custom_instructions
             .map(str::trim)
@@ -140,15 +200,6 @@ impl AgentRuntime {
                 history_refs.join("\n")
             )
         };
-        // Find entry index in full session.entries corresponding to first kept message
-        let first_kept_id = active[split_at].0.as_str();
-        let kept_from_index = self
-            .session
-            .entries
-            .iter()
-            .position(|e| e.id == first_kept_id)
-            .unwrap_or(self.session.entries.len());
-
         let kept_paths = kept_tail_file_paths(&self.cwd, &self.session.entries, kept_from_index);
         let invalidated = self
             .views
@@ -184,8 +235,9 @@ impl AgentRuntime {
             final_summary.push_str(&history);
         }
 
+        let _ = self.flush_plugin_entries();
         self.session.append(SessionPayload::Compaction {
-            summary: final_summary,
+            summary: final_summary.clone(),
             kept_from_index,
             source_map: format!("{first_id}..{last_id}"),
         })?;
@@ -200,6 +252,11 @@ impl AgentRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .retain_after_compaction(&kept_paths);
         self.last_observed_ctx = None;
+        if self.subagent_mode == super::SubagentMode::Root {
+            self.plugins
+                .on_session_compacted(reason, &final_summary, kept_from_index, false)
+                .await;
+        }
 
         Ok(format!(
             "Compacted {} messages ({first_id}..{last_id}) with {model}; kept {} recent messages.",

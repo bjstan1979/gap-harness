@@ -116,6 +116,12 @@ pub enum SessionPayload {
     Escalation {
         escalation: crate::gap::evidence::BoundaryEscalation,
     },
+    /// Plugin-persisted metadata/state; never enters LLM context, survives compaction and resume.
+    PluginEntry {
+        plugin_id: String,
+        kind: String,
+        data: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

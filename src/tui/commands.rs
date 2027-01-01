@@ -121,6 +121,11 @@ impl Frontend {
         };
         match self.plugins.execute_command(cmd, arg, &pctx).await {
             Some(Ok(outcome)) => {
+                if !self.app.runtime_busy()
+                    && let Ok(mut rt) = self.runtime.try_lock()
+                {
+                    let _ = rt.flush_plugin_entries();
+                }
                 if let Some(notice) = outcome.notice {
                     self.app.push_system(notice);
                 }
@@ -400,6 +405,7 @@ impl Frontend {
                 app.attach(&fresh);
                 {
                     let mut old = runtime.lock().await;
+                    let _ = old.flush_plugin_entries();
                     let cancels = old.alarm_cancels.clone();
                     let _ = cancels.apply(&mut old.session);
                     *old = fresh;
@@ -409,6 +415,7 @@ impl Frontend {
                     .await;
                 app.plugin_statuses.clear();
                 app.plugin_widgets.clear();
+                plugins.hydrate_session_entries(&[]);
                 plugins.start_session("new", &pctx).await;
                 app.plugin_commands = plugins.commands();
                 app.session_id = sid;
@@ -465,6 +472,7 @@ impl Frontend {
         self.app.plugin_widgets.clear();
         let pctx = {
             let rt = self.runtime.lock().await;
+            self.plugins.hydrate_session_entries(&rt.session.entries);
             rt.plugin_session_context(self.provider.kind().as_str())
         };
         self.plugins.start_session("resume", &pctx).await;
@@ -765,6 +773,9 @@ impl Frontend {
         model: &str,
         window: usize,
     ) -> anyhow::Result<()> {
+        let prev_provider = self.app.provider.as_str().to_owned();
+        let prev_model = self.app.model.clone();
+        let prev_effort = self.app.effort.clone();
         let mut models = ModelSettings::load(kind, model, self.app.saved_model.as_ref(), None);
         models.context_window = window;
         if kind != self.app.provider {
@@ -776,8 +787,21 @@ impl Frontend {
             // Choices for this session outlive a change of the main model.
             models.subagents = self.app.subagent_models.clone();
         }
+        let next_effort = models.effort.clone();
         self.app.show_settings(models.clone());
         self.configure(move |rt| rt.apply_models(models)).await;
+        if prev_provider != kind.as_str() || prev_model != model {
+            self.plugins.notify_model_changed(
+                kind.as_str(),
+                model,
+                Some(&prev_provider),
+                Some(&prev_model),
+            );
+        }
+        if prev_effort != next_effort {
+            self.plugins
+                .notify_effort_changed(next_effort.as_deref(), prev_effort.as_deref());
+        }
         Ok(())
     }
 
@@ -1641,9 +1665,15 @@ impl Frontend {
             arg,
             true,
         );
+        let prev_effort = self.app.effort.clone();
         if let Some(next) = outcome.current_effort {
             self.app.effort = next.clone();
+            let next_notify = next.clone();
             self.configure(move |rt| rt.reasoning_effort = next).await;
+            if prev_effort != next_notify {
+                self.plugins
+                    .notify_effort_changed(next_notify.as_deref(), prev_effort.as_deref());
+            }
         }
         self.app.push_system(outcome.message);
     }
@@ -1715,6 +1745,7 @@ async fn switch_to_session_path(
                 app.push_system(text);
             }
             let mut old = runtime.lock().await;
+            let _ = old.flush_plugin_entries();
             let cancels = old.alarm_cancels.clone();
             let _ = cancels.apply(&mut old.session);
             *old = next_rt;

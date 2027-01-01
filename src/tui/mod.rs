@@ -62,6 +62,7 @@ enum UiAsyncMsg {
     },
     PluginDialog(crate::agent::plugins::PluginDialogRequest),
     PluginCommands(Vec<crate::agent::plugins::PluginCommandDef>),
+    PluginMessage(crate::agent::plugins::PluginSendMessage),
     Compacted {
         result: Result<(String, usize), String>,
         cancelled: bool,
@@ -278,12 +279,16 @@ pub async fn run_tui(
         crate::agent::plugins::PluginUiEvent::CommandsChanged(cmds) => {
             let _ = plugin_ui_tx.send(UiAsyncMsg::PluginCommands(cmds));
         }
+        crate::agent::plugins::PluginUiEvent::SendMessage(msg) => {
+            let _ = plugin_ui_tx.send(UiAsyncMsg::PluginMessage(msg));
+        }
     });
     let plugins = Arc::new(crate::agent::plugins::PluginHost::new(
         crate::agent::plugins::PluginMode::Tui,
         plugin_options,
         plugin_sink,
     ));
+    plugins.hydrate_session_entries(&rt_instance.session.entries);
     let pctx = rt_instance.plugin_session_context(provider.kind().as_str());
     plugins
         .start_session(if resumed { "resume" } else { "startup" }, &pctx)
@@ -466,6 +471,7 @@ pub async fn run_tui(
     let patience = Duration::from_millis(if flow == Flow::QuitNow { 0 } else { 3000 });
     let exit_has_entries = match tokio::time::timeout(patience, ui.runtime.lock()).await {
         Ok(mut rt) => {
+            let _ = rt.flush_plugin_entries();
             let cancels = rt.alarm_cancels.clone();
             let _ = cancels.apply(&mut rt.session);
             !rt.session.entries.is_empty()
@@ -1571,6 +1577,34 @@ impl Frontend {
             }
             UiAsyncMsg::PluginCommands(cmds) => {
                 self.app.plugin_commands = cmds;
+                true
+            }
+            UiAsyncMsg::PluginMessage(msg) => {
+                if self.app.runtime_busy() {
+                    match msg.deliver_as {
+                        crate::agent::plugins::DeliveryMode::Steer => {
+                            let delivered = self
+                                .steer_tx
+                                .as_ref()
+                                .is_some_and(|tx| tx.send(msg.content.clone()).is_ok());
+                            if !delivered {
+                                self.app.follow_up_queue.push_back(msg.content);
+                            }
+                        }
+                        crate::agent::plugins::DeliveryMode::FollowUp => {
+                            self.app.follow_up_queue.push_back(msg.content);
+                        }
+                        crate::agent::plugins::DeliveryMode::NextTurn => {
+                            self.plugins.enqueue_next_turn(msg.content);
+                        }
+                    }
+                } else if msg.trigger_turn {
+                    self.app
+                        .push_system(format!("[{}] triggered turn", msg.plugin_id));
+                    self.launch(msg.content, true);
+                } else {
+                    self.plugins.enqueue_next_turn(msg.content);
+                }
                 true
             }
             UiAsyncMsg::LoginCompleted(s) => {

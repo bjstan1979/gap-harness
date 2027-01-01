@@ -1,6 +1,6 @@
 # Gap Harness Plugin System v2 RFC
 
-Status: **Phase 1 & Phase 2 Implemented** (v1 backwards compatible; Phase 3 specified for incremental delivery)
+Status: **Phase 1–3 Implemented** (v1 backwards compatible)
 
 ## 1. Goals and Non-Goals
 
@@ -276,9 +276,19 @@ Requires `capabilities.ui` to include `"status"`.
 - **Slash Commands**: `initialize` returns `commands: [{ name, description, usage, takes_arg?, requires_arg?, subcommands }]` (colliding names auto-suffixed like `/cmd:2` to protect built-ins); host invokes `command/execute` returning `{ notice?, prompt? }`.
 - **Declarative UI**: `ui/widget` (lines above editor, auto-cleared on reload/shutdown/crash), blocking `ui/confirm` / `ui/select` / `ui/input` (with optional `timeout_ms`, returning `{ cancelled: true }` when `has_ui == false`).
 
-### 5.4 Phase 3 Planned Methods (Persistence, Async Wake-up, Compaction/Context)
+### 5.4 Phase 3 Methods (Implemented — Persistence, Async Wake-up, Compaction/Context, SDK)
 
-- **Session Persistence**: `SessionPayload::PluginEntry { plugin_id, kind, data }` via `session/append_entry` & `session/get_entries` (branch-safe, excluded from LLM context).
-- **Async Wake-up**: `agent/send_message` (`deliver_as: "steer" | "follow_up" | "next_turn"`, `trigger_turn: bool`) wired into TUI `steer_tx` / headless wake loop.
-- **Actionable Settle & Context**: `event/turn_before_settle` (`{ continue, message }` with hard loop cap), `event/session_before_compact`, `event/session_compacted`, `event/context_transform`, `event/model_changed`, `event/effort_changed`.
-- **SDK & Trust**: Single-file zero-dep `gap_plugin.py` / `gap_plugin.ts` SDK helpers; optional project-local `.gap-harness/plugins/` gated by explicit `trust.json`.
+- **Session Persistence** (`capabilities.session_entries: true`):
+  - `session/append_entry` (`{ kind, data }`, data ≤ 64 KiB) → persists `SessionPayload::PluginEntry { plugin_id, kind, data }` to the session JSONL (never enters LLM context, survives compaction & resume).
+  - `session/get_entries` (`{ kind?, limit? }`) → returns plugin-owned entries from the active session (rehydrated automatically on startup and session switch).
+- **Async Wake-up** (`capabilities.send_message: true`):
+  - `agent/send_message` (`{ content, deliver_as: "steer" | "follow_up" | "next_turn", trigger_turn?: bool }`):
+    - `"next_turn"` queues into the next user turn's `[Plugin context]` without interrupting or triggering.
+    - `"steer"` / `"follow_up"` wires into TUI `steer_tx` / `follow_up_queue` / idle `launch`, and wakes Headless `--stay` immediately when `trigger_turn: true`.
+- **Actionable Settle & Context / Compaction / Model Events**:
+  - `event/turn_before_settle`: `{ turn_id, session_id, cwd, model, provider, final_text, continuation_count, continue, message }` → `{ continue?: bool, message?: string }` (hard capped at 3 continuations per turn).
+  - `event/session_before_compact`: `{ reason, messages_to_summarize, total_active_messages, custom_instructions, first_id, last_id }` → `{ cancel: true, reason? }` or `{ summary: "..." }` (skips built-in summarizer LLM).
+  - `event/session_compacted`: notification `{ reason, summary, kept_from_index, from_plugin }`.
+  - `event/context_transform`: `{ messages }` → `{ messages }` (non-destructive projection right before provider request; system prompt and tool declarations stay owned by harness).
+  - `event/model_changed` & `event/effort_changed`: notifications on model / reasoning effort changes.
+- **Zero-Dependency SDKs**: Single-file helpers shipped at `plugins/sdk/gap_plugin.py` (Python 3 stdlib) and `plugins/sdk/gap_plugin.mjs` (Node.js ESM).

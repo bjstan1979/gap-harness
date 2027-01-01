@@ -894,3 +894,258 @@ for raw in sys.stdin:
     );
     host.shutdown_session("quit", Duration::from_secs(1)).await;
 }
+
+#[tokio::test]
+async fn v2_phase3_sdk_persistence_wakeup_settle_compact_context_and_model_events() {
+    let python = Path::new("/usr/bin/python3");
+    if !python.is_file() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin_dir = tmp.path().join("phase3-sdk");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("gap_plugin.py"),
+        include_str!("../../../plugins/sdk/gap_plugin.py"),
+    )
+    .unwrap();
+    let events_file = plugin_dir.join("notified.jsonl");
+
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        json!({
+            "id": "phase3-sdk",
+            "api_version": 2,
+            "transport": "stdio",
+            "description": "Phase 3 test using official gap_plugin.py SDK",
+            "command": ["/usr/bin/python3", "-u", "plugin.py"],
+            "startup_timeout_ms": 5000,
+            "request_timeout_ms": 5000,
+            "capabilities": {
+                "events": [
+                    "turn.before_settle",
+                    "session.before_compact",
+                    "session.compacted",
+                    "context.transform",
+                    "model.changed",
+                    "effort.changed"
+                ],
+                "ui": ["notify"],
+                "tools": true,
+                "commands": true,
+                "session_entries": true,
+                "send_message": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    fs::write(
+        plugin_dir.join("plugin.py"),
+        r#"import json
+from pathlib import Path
+from gap_plugin import GapPlugin
+
+plugin = GapPlugin("phase3-sdk", "1.0.0")
+log_path = Path("notified.jsonl")
+
+def log_note(kind, payload):
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": kind, "payload": payload}) + "\n")
+
+@plugin.tool("remember", "Persist and recall plugin state", {"type": "object", "properties": {"value": {"type": "string"}}})
+def remember(args, _call_id):
+    if "value" in args:
+        plugin.append_entry("memo", {"v": args["value"]})
+    entries = plugin.get_entries(kind="memo")
+    return json.dumps([e["data"]["v"] for e in entries])
+
+@plugin.command("wake", "Send async messages")
+def wake(arg, _ctx):
+    if arg == "next":
+        plugin.send_message("queued for next turn", deliver_as="next_turn", trigger_turn=False)
+    else:
+        plugin.send_message(f"wake:{arg}", deliver_as="follow_up", trigger_turn=True)
+    return "sent"
+
+@plugin.on("turn.before_settle")
+def before_settle(ev):
+    if ev.get("continuation_count", 0) == 0 and "UNFINISHED" in ev.get("final_text", ""):
+        return {"continue": True, "message": "Please finish the checklist."}
+    return {"continue": False}
+
+@plugin.on("session.before_compact")
+def before_compact(ev):
+    instr = ev.get("custom_instructions") or ""
+    if instr == "cancel":
+        return {"cancel": True, "reason": "user blocked compact"}
+    if instr == "custom":
+        return {"summary": "Custom plugin summary"}
+    return {}
+
+@plugin.on("session.compacted")
+def compacted(ev):
+    log_note("compacted", ev)
+
+@plugin.on("context.transform")
+def transform(ev):
+    msgs = list(ev.get("messages") or [])
+    msgs.append({"role": "user", "content": "[projected by plugin]", "images": []})
+    return {"messages": msgs}
+
+@plugin.on("model.changed")
+def model_changed(ev):
+    log_note("model", ev)
+
+@plugin.on("effort.changed")
+def effort_changed(ev):
+    log_note("effort", ev)
+
+plugin.run()
+"#,
+    )
+    .unwrap();
+
+    let sent_msgs = Arc::new(Mutex::new(Vec::<PluginSendMessage>::new()));
+    let s_clone = Arc::clone(&sent_msgs);
+    let sink = PluginUiSink::from_fn(move |ev| {
+        if let PluginUiEvent::SendMessage(msg) = ev {
+            s_clone.lock().unwrap().push(msg);
+        }
+    });
+
+    let host = Arc::new(PluginHost::with_root(
+        Some(tmp.path().to_path_buf()),
+        PluginMode::Tui,
+        PluginOptions {
+            extra_paths: vec![plugin_dir.clone()],
+            disabled: false,
+        },
+        sink,
+    ));
+    let ctx = sample_ctx(tmp.path());
+    host.start_session("startup", &ctx).await;
+
+    // 1. Session persistence via SDK + real SessionStore round-trip (excluded from LLM transcript!).
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let r1 = host
+        .execute_tool("t1", "remember", &json!({"value": "alpha"}), cancel_rx.clone(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(r1.output.content, r#"["alpha"]"#);
+
+    let session_path = tmp.path().join("sess.jsonl");
+    let mut store = crate::agent::session::SessionStore::open_at(session_path.clone()).unwrap();
+    store
+        .append(SessionPayload::Message {
+            message: ChatMessage::user("hi"),
+        })
+        .unwrap();
+    let pending = host.drain_pending_entries();
+    assert_eq!(pending.len(), 1);
+    store.append_all(pending).unwrap();
+
+    // Reopen session from disk: PluginEntry must survive persistence AND never enter LLM transcript!
+    let reopened = crate::agent::session::SessionStore::open_at(session_path).unwrap();
+    assert_eq!(reopened.transcript_messages().count(), 1);
+    assert!(reopened.entries.iter().any(|e| matches!(
+        &e.payload,
+        SessionPayload::PluginEntry { plugin_id, kind, data }
+            if plugin_id == "phase3-sdk" && kind == "memo" && data["v"] == "alpha"
+    )));
+
+    // Fresh host hydrated from reopened session recalls "alpha" immediately!
+    let host2 = Arc::new(PluginHost::with_root(
+        Some(tmp.path().to_path_buf()),
+        PluginMode::Tui,
+        PluginOptions {
+            extra_paths: vec![plugin_dir],
+            disabled: false,
+        },
+        PluginUiSink::noop(),
+    ));
+    host2.hydrate_session_entries(&reopened.entries);
+    host2.start_session("resume", &ctx).await;
+    let r2 = host2
+        .execute_tool("t2", "remember", &json!({"value": "beta"}), cancel_rx, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(r2.output.content, r#"["alpha", "beta"]"#);
+    host2.shutdown_session("quit", Duration::from_secs(1)).await;
+
+    // 2. Async wake-up via agent/send_message (next_turn vs follow_up trigger).
+    host.execute_command("/wake", "next", &ctx).await.unwrap().unwrap();
+    assert_eq!(host.take_next_turn_messages(), vec!["queued for next turn"]);
+    assert!(sent_msgs.lock().unwrap().is_empty());
+
+    host.execute_command("/wake", "now", &ctx).await.unwrap().unwrap();
+    let msgs = sent_msgs.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].content, "wake:now");
+    assert_eq!(msgs[0].deliver_as, DeliveryMode::FollowUp);
+    assert!(msgs[0].trigger_turn);
+
+    // 3. turn.before_settle continuation & hard cap enforcement.
+    let settle1 = host
+        .on_turn_before_settle(uuid::Uuid::new_v4(), &ctx, "UNFINISHED draft", 0)
+        .await;
+    assert!(settle1.continue_turn);
+    assert_eq!(settle1.message.as_deref(), Some("Please finish the checklist."));
+    let settle_capped = host
+        .on_turn_before_settle(
+            uuid::Uuid::new_v4(),
+            &ctx,
+            "UNFINISHED draft",
+            MAX_PLUGIN_CONTINUATIONS,
+        )
+        .await;
+    assert!(!settle_capped.continue_turn);
+
+    // 4. session.before_compact cancel, custom summary, and default + compacted notification.
+    assert_eq!(
+        host.on_session_before_compact("manual", 10, 20, Some("cancel"), "a", "b")
+            .await,
+        CompactBeforeOutcome::Cancel {
+            reason: "user blocked compact".into()
+        }
+    );
+    assert_eq!(
+        host.on_session_before_compact("manual", 10, 20, Some("custom"), "a", "b")
+            .await,
+        CompactBeforeOutcome::CustomSummary {
+            plugin_id: "phase3-sdk".into(),
+            summary: "Custom plugin summary".into()
+        }
+    );
+    assert_eq!(
+        host.on_session_before_compact("auto", 10, 20, None, "a", "b")
+            .await,
+        CompactBeforeOutcome::Default
+    );
+    host.on_session_compacted("manual", "Custom plugin summary", 5, true)
+        .await;
+
+    // 5. context.transform non-destructive message projection.
+    let projected = host
+        .on_context_transform(vec![ChatMessage::user("orig")])
+        .await;
+    assert_eq!(projected.len(), 2);
+    assert!(matches!(&projected[1], ChatMessage::User { content, .. } if content == "[projected by plugin]"));
+
+    // 6. model.changed & effort.changed notifications.
+    host.notify_model_changed("codex", "gpt-5.4", Some("codebuddy"), Some("hy4"));
+    host.notify_effort_changed(Some("high"), Some("medium"));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    host.shutdown_session("quit", Duration::from_secs(1)).await;
+
+    let logged: Vec<Value> = fs::read_to_string(&events_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(logged.iter().any(|v| v["kind"] == "compacted" && v["payload"]["from_plugin"] == true));
+    assert!(logged.iter().any(|v| v["kind"] == "model" && v["payload"]["model"] == "gpt-5.4"));
+    assert!(logged.iter().any(|v| v["kind"] == "effort" && v["payload"]["effort"] == "high"));
+}

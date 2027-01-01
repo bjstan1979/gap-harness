@@ -3,10 +3,10 @@
 mod rpc;
 
 use self::rpc::{LogBuffer, RpcPluginClient};
-use crate::agent::session::RunStatus;
+use crate::agent::session::{RunStatus, SessionEntry, SessionPayload};
 use crate::agent::tool::{Tool, ToolTier};
 use crate::agent::tools::ToolOutput;
-use crate::provider::types::ToolSpec;
+use crate::provider::types::{ChatMessage, ToolSpec};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,6 +34,9 @@ const MAX_PROMPT_SECTION_BYTES: usize = 8_192;
 const MAX_TURN_MESSAGE_BYTES: usize = 8_192;
 const MAX_V1_REPLY_BYTES: usize = 8_192;
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_COMPACT_SUMMARY_BYTES: usize = 64 * 1024;
+const MAX_PENDING_NEXT_TURN: usize = 16;
+pub const MAX_PLUGIN_CONTINUATIONS: u8 = 3;
 const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 10_000;
 const MAX_REQUEST_TIMEOUT_MS: u64 = 300_000;
@@ -108,6 +111,123 @@ impl PluginDialogRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryMode {
+    Steer,
+    FollowUp,
+    NextTurn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSendMessage {
+    pub plugin_id: String,
+    pub content: String,
+    pub deliver_as: DeliveryMode,
+    pub trigger_turn: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StoredPluginEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub plugin_id: String,
+    pub kind: String,
+    pub data: Value,
+}
+
+#[derive(Default)]
+pub(super) struct PluginEntryStore {
+    entries: Mutex<Vec<StoredPluginEntry>>,
+    pending_flush: Mutex<Vec<(String, String, Value)>>,
+    next_turn: Mutex<Vec<String>>,
+}
+
+impl PluginEntryStore {
+    pub(super) fn hydrate(&self, session_entries: &[SessionEntry]) {
+        let mut loaded = Vec::new();
+        for e in session_entries {
+            if let SessionPayload::PluginEntry {
+                plugin_id,
+                kind,
+                data,
+            } = &e.payload
+            {
+                loaded.push(StoredPluginEntry {
+                    id: e.id.clone(),
+                    timestamp: e.timestamp.clone(),
+                    plugin_id: plugin_id.clone(),
+                    kind: kind.clone(),
+                    data: data.clone(),
+                });
+            }
+        }
+        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+        self.pending_flush
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(super) fn append(&self, plugin_id: String, kind: String, data: Value) -> StoredPluginEntry {
+        let entry = StoredPluginEntry {
+            id: uuid::Uuid::now_v7().to_string(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            plugin_id: plugin_id.clone(),
+            kind: kind.clone(),
+            data: data.clone(),
+        };
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(entry.clone());
+        self.pending_flush
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((plugin_id, kind, data));
+        entry
+    }
+
+    pub(super) fn query(
+        &self,
+        plugin_id: &str,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Vec<StoredPluginEntry> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let matching: Vec<StoredPluginEntry> = guard
+            .iter()
+            .filter(|e| e.plugin_id == plugin_id && kind.is_none_or(|k| e.kind == k))
+            .cloned()
+            .collect();
+        let skip = matching.len().saturating_sub(limit);
+        matching.into_iter().skip(skip).collect()
+    }
+
+    pub(super) fn drain_pending(&self) -> Vec<SessionPayload> {
+        let mut guard = self.pending_flush.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .drain(..)
+            .map(|(plugin_id, kind, data)| SessionPayload::PluginEntry {
+                plugin_id,
+                kind,
+                data,
+            })
+            .collect()
+    }
+
+    pub(super) fn push_next_turn(&self, content: String) {
+        let mut guard = self.next_turn.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_PENDING_NEXT_TURN {
+            guard.remove(0);
+        }
+        guard.push(content);
+    }
+
+    pub(super) fn take_next_turn(&self) -> Vec<String> {
+        std::mem::take(&mut *self.next_turn.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 #[derive(Clone)]
 pub enum PluginUiEvent {
     Notify {
@@ -125,6 +245,7 @@ pub enum PluginUiEvent {
     },
     Dialog(PluginDialogRequest),
     CommandsChanged(Vec<PluginCommandDef>),
+    SendMessage(PluginSendMessage),
 }
 
 #[derive(Clone)]
@@ -233,6 +354,19 @@ pub struct CommandOutcome {
     pub prompt: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettleDecision {
+    pub continue_turn: bool,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactBeforeOutcome {
+    Default,
+    Cancel { reason: String },
+    CustomSummary { plugin_id: String, summary: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginToolDef {
     pub plugin_id: String,
@@ -312,6 +446,13 @@ pub(super) struct UiCapabilities {
     pub status: bool,
     pub widget: bool,
     pub dialog: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PluginCapabilities {
+    pub ui: UiCapabilities,
+    pub session_entries: bool,
+    pub send_message: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -410,7 +551,7 @@ struct PluginSpec {
     startup_timeout_ms: u64,
     request_timeout_ms: u64,
     events: EventFilterMap,
-    ui_caps: UiCapabilities,
+    caps: PluginCapabilities,
     allow_tools: bool,
     allow_commands: bool,
     output: Option<Field>,
@@ -717,7 +858,7 @@ fn load_manifest(
         startup_timeout_ms,
         request_timeout_ms,
         events,
-        ui_caps,
+        caps,
         allow_tools,
         allow_commands,
     ) = match raw.api_version {
@@ -747,7 +888,7 @@ fn load_manifest(
                 DEFAULT_STARTUP_TIMEOUT_MS,
                 timeout,
                 events,
-                UiCapabilities::default(),
+                PluginCapabilities::default(),
                 false,
                 false,
             )
@@ -776,9 +917,9 @@ fn load_manifest(
             let modes = raw
                 .modes
                 .unwrap_or_else(|| vec![PluginMode::Tui, PluginMode::Headless, PluginMode::Acp]);
-            let caps = raw.capabilities.unwrap_or_default();
+            let raw_caps = raw.capabilities.unwrap_or_default();
             let mut events = EventFilterMap::new();
-            for sub in &caps.events {
+            for sub in &raw_caps.events {
                 match sub {
                     RawEventSub::Name(name) => {
                         ensure!(
@@ -808,7 +949,7 @@ fn load_manifest(
                 events.insert("agent.settled".into(), None);
             }
             let mut ui_caps = UiCapabilities::default();
-            for cap in &caps.ui {
+            for cap in &raw_caps.ui {
                 match cap.as_str() {
                     "notify" => ui_caps.notify = true,
                     "status" => ui_caps.status = true,
@@ -817,16 +958,20 @@ fn load_manifest(
                     other => bail!("unknown ui capability '{other}' in plugin {}", raw.id),
                 }
             }
-            let _ = (caps.session_entries, caps.send_message);
+            let plugin_caps = PluginCapabilities {
+                ui: ui_caps,
+                session_entries: raw_caps.session_entries,
+                send_message: raw_caps.send_message,
+            };
             (
                 transport,
                 modes,
                 startup,
                 request,
                 events,
-                ui_caps,
-                caps.tools,
-                caps.commands,
+                plugin_caps,
+                raw_caps.tools,
+                raw_caps.commands,
             )
         }
         v => bail!("unsupported api_version {v} in plugin {}", raw.id),
@@ -865,7 +1010,7 @@ fn load_manifest(
         startup_timeout_ms,
         request_timeout_ms,
         events,
-        ui_caps,
+        caps,
         allow_tools,
         allow_commands,
         output: raw.output,
@@ -1111,6 +1256,12 @@ pub struct PluginHost {
     after_result_filters: Mutex<Vec<Option<BTreeSet<String>>>>,
     /// Fast sync flag for whether any active plugin subscribes to `input`.
     has_input_hook: AtomicBool,
+    /// Fast sync flags for Phase 3 hooks (zero IPC on hot paths when unsubscribed).
+    has_before_settle: AtomicBool,
+    has_before_compact: AtomicBool,
+    has_context_transform: AtomicBool,
+    /// Thread-safe session plugin-entry & next-turn message store.
+    entry_store: Arc<PluginEntryStore>,
     /// Active plugins and v2 daemon handles.
     inner: AsyncMutex<HostInner>,
     /// Background `agent_settled` tasks drained on `shutdown_session`.
@@ -1160,6 +1311,10 @@ impl PluginHost {
             before_call_filters: Mutex::new(Vec::new()),
             after_result_filters: Mutex::new(Vec::new()),
             has_input_hook: AtomicBool::new(false),
+            has_before_settle: AtomicBool::new(false),
+            has_before_compact: AtomicBool::new(false),
+            has_context_transform: AtomicBool::new(false),
+            entry_store: Arc::new(PluginEntryStore::default()),
             inner: AsyncMutex::new(HostInner {
                 plugins: Vec::new(),
                 active_status_keys: Arc::new(Mutex::new(BTreeSet::new())),
@@ -1238,6 +1393,34 @@ impl PluginHost {
             .clone()
     }
 
+    pub fn hydrate_session_entries(&self, session_entries: &[SessionEntry]) {
+        self.entry_store.hydrate(session_entries);
+    }
+
+    pub fn drain_pending_entries(&self) -> Vec<SessionPayload> {
+        self.entry_store.drain_pending()
+    }
+
+    pub fn enqueue_next_turn(&self, content: String) {
+        self.entry_store.push_next_turn(content);
+    }
+
+    pub fn take_next_turn_messages(&self) -> Vec<String> {
+        self.entry_store.take_next_turn()
+    }
+
+    pub fn has_before_settle_hook(&self) -> bool {
+        !self.options.disabled && self.has_before_settle.load(Ordering::Relaxed)
+    }
+
+    pub fn has_before_compact_hook(&self) -> bool {
+        !self.options.disabled && self.has_before_compact.load(Ordering::Relaxed)
+    }
+
+    pub fn has_context_transform_hook(&self) -> bool {
+        !self.options.disabled && self.has_context_transform.load(Ordering::Relaxed)
+    }
+
     pub fn find_command(&self, invoked_name: &str) -> Option<PluginCommandDef> {
         self.commands
             .lock()
@@ -1264,6 +1447,9 @@ impl PluginHost {
         let mut before_filters = Vec::new();
         let mut after_filters = Vec::new();
         let mut any_input = false;
+        let mut any_before_settle = false;
+        let mut any_before_compact = false;
+        let mut any_context_transform = false;
 
         for p in &inner.plugins {
             let active = matches!(
@@ -1285,6 +1471,15 @@ impl PluginHost {
                     }
                     if p.subscribed_events.contains_key("input") {
                         any_input = true;
+                    }
+                    if p.subscribed_events.contains_key("turn.before_settle") {
+                        any_before_settle = true;
+                    }
+                    if p.subscribed_events.contains_key("session.before_compact") {
+                        any_before_compact = true;
+                    }
+                    if p.subscribed_events.contains_key("context.transform") {
+                        any_context_transform = true;
                     }
                 }
             }
@@ -1319,6 +1514,12 @@ impl PluginHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = after_filters;
         self.has_input_hook.store(any_input, Ordering::SeqCst);
+        self.has_before_settle
+            .store(any_before_settle, Ordering::SeqCst);
+        self.has_before_compact
+            .store(any_before_compact, Ordering::SeqCst);
+        self.has_context_transform
+            .store(any_context_transform, Ordering::SeqCst);
         self.ui_sink.emit(PluginUiEvent::CommandsChanged(commands));
     }
 
@@ -1486,8 +1687,9 @@ impl PluginHost {
                         dir: &spec.dir,
                         env_overrides: &env_resolved,
                         has_ui: self.mode.has_ui(),
-                        ui_caps: spec.ui_caps,
+                        caps: spec.caps,
                         ui_sink: sink,
+                        entry_store: Arc::clone(&self.entry_store),
                         status_keys: Arc::clone(&inner.active_status_keys),
                         widget_keys: Arc::clone(&inner.active_widget_keys),
                         logs: Arc::clone(&logs),
@@ -1884,7 +2086,7 @@ impl PluginHost {
                 .filter_map(|p| {
                     p.client.as_ref().map(|c| {
                         let base_ms = p.spec.request_timeout_ms;
-                        let effective_ms = if p.spec.ui_caps.dialog {
+                        let effective_ms = if p.spec.caps.ui.dialog {
                             base_ms.max(60_000)
                         } else {
                             base_ms
@@ -2069,7 +2271,7 @@ impl PluginHost {
                 }
                 p.client.as_ref().map(|c| {
                     let base_ms = p.spec.request_timeout_ms;
-                    let effective_ms = if p.spec.ui_caps.dialog {
+                    let effective_ms = if p.spec.caps.ui.dialog {
                         base_ms.max(60_000)
                     } else {
                         base_ms.max(30_000)
@@ -2161,7 +2363,7 @@ impl PluginHost {
                     .clone();
                 let c = p.client.as_ref()?;
                 let base_ms = p.spec.request_timeout_ms;
-                let effective_ms = if p.spec.ui_caps.dialog {
+                let effective_ms = if p.spec.caps.ui.dialog {
                     base_ms.max(60_000)
                 } else {
                     base_ms
@@ -2447,6 +2649,368 @@ impl PluginHost {
         });
     }
 
+    /// Actionable final settle boundary (`turn.before_settle`). Chained across
+    /// subscribed plugins; guarded by `MAX_PLUGIN_CONTINUATIONS` in the runner.
+    pub async fn on_turn_before_settle(
+        &self,
+        turn_id: uuid::Uuid,
+        ctx: &SessionContext,
+        final_text: &str,
+        continuation_count: u8,
+    ) -> SettleDecision {
+        let mut decision = SettleDecision::default();
+        if !self.has_before_settle_hook() || continuation_count >= MAX_PLUGIN_CONTINUATIONS {
+            return decision;
+        }
+        let targets: Vec<RpcTarget> = {
+            let inner = self.inner.lock().await;
+            inner
+                .plugins
+                .iter()
+                .filter(|p| p.subscribed_events.contains_key("turn.before_settle"))
+                .filter_map(|p| {
+                    p.client.as_ref().map(|c| RpcTarget {
+                        id: p.spec.id.clone(),
+                        client: Arc::clone(c),
+                        timeout: Duration::from_millis(p.spec.request_timeout_ms),
+                        logs: Arc::clone(&p.logs),
+                    })
+                })
+                .collect()
+        };
+
+        let mut dead = Vec::new();
+        for target in targets {
+            let params = json!({
+                "turn_id": turn_id.to_string(),
+                "session_id": ctx.session_id,
+                "cwd": ctx.cwd.display().to_string(),
+                "model": ctx.model,
+                "provider": ctx.provider,
+                "final_text": final_text,
+                "continuation_count": continuation_count,
+                "continue": decision.continue_turn,
+                "message": decision.message,
+            });
+            match target
+                .client
+                .call("event/turn_before_settle", params, target.timeout)
+                .await
+            {
+                Ok(val) => {
+                    if let Some(cont) = val.get("continue").and_then(Value::as_bool) {
+                        decision.continue_turn = cont;
+                    }
+                    if let Some(msg) = val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        decision.message = Some(clip_bytes(msg, MAX_TURN_MESSAGE_BYTES));
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("turn.before_settle failed: {err:#}");
+                    if let Ok(mut g) = target.logs.lock() {
+                        g.push(format!("[host] {msg}"));
+                    }
+                    self.emit_notice(
+                        &target.id,
+                        UiNotifyLevel::Warning,
+                        format!("Plugin {}: {msg}", target.id),
+                    );
+                    if !target.client.is_alive() {
+                        dead.push((target.id, msg));
+                    }
+                }
+            }
+        }
+        if !dead.is_empty() {
+            self.mark_dead(dead).await;
+        }
+        decision
+    }
+
+    /// Compaction pre-hook (`session.before_compact`). First plugin that cancels or
+    /// provides a custom summary wins.
+    pub async fn on_session_before_compact(
+        &self,
+        reason: &str,
+        messages_to_summarize: usize,
+        total_active_messages: usize,
+        custom_instructions: Option<&str>,
+        first_id: &str,
+        last_id: &str,
+    ) -> CompactBeforeOutcome {
+        if !self.has_before_compact_hook() {
+            return CompactBeforeOutcome::Default;
+        }
+        let targets: Vec<RpcTarget> = {
+            let inner = self.inner.lock().await;
+            inner
+                .plugins
+                .iter()
+                .filter(|p| p.subscribed_events.contains_key("session.before_compact"))
+                .filter_map(|p| {
+                    p.client.as_ref().map(|c| RpcTarget {
+                        id: p.spec.id.clone(),
+                        client: Arc::clone(c),
+                        timeout: Duration::from_millis(p.spec.request_timeout_ms.max(30_000)),
+                        logs: Arc::clone(&p.logs),
+                    })
+                })
+                .collect()
+        };
+
+        let params = json!({
+            "reason": reason,
+            "messages_to_summarize": messages_to_summarize,
+            "total_active_messages": total_active_messages,
+            "custom_instructions": custom_instructions,
+            "first_id": first_id,
+            "last_id": last_id,
+        });
+
+        let mut dead = Vec::new();
+        for target in targets {
+            match target
+                .client
+                .call("event/session_before_compact", params.clone(), target.timeout)
+                .await
+            {
+                Ok(val) => {
+                    if val.get("cancel").and_then(Value::as_bool) == Some(true) {
+                        let reason = val
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("cancelled by plugin")
+                            .to_owned();
+                        if !dead.is_empty() {
+                            self.mark_dead(dead).await;
+                        }
+                        return CompactBeforeOutcome::Cancel { reason };
+                    }
+                    if let Some(summary) = val
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !dead.is_empty() {
+                            self.mark_dead(dead).await;
+                        }
+                        return CompactBeforeOutcome::CustomSummary {
+                            plugin_id: target.id,
+                            summary: clip_bytes(summary, MAX_COMPACT_SUMMARY_BYTES),
+                        };
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("session.before_compact failed: {err:#}");
+                    if let Ok(mut g) = target.logs.lock() {
+                        g.push(format!("[host] {msg}"));
+                    }
+                    self.emit_notice(
+                        &target.id,
+                        UiNotifyLevel::Warning,
+                        format!("Plugin {}: {msg}", target.id),
+                    );
+                    if !target.client.is_alive() {
+                        dead.push((target.id, msg));
+                    }
+                }
+            }
+        }
+        if !dead.is_empty() {
+            self.mark_dead(dead).await;
+        }
+        CompactBeforeOutcome::Default
+    }
+
+    /// Compaction post-notification (`session.compacted`).
+    pub async fn on_session_compacted(
+        &self,
+        reason: &str,
+        summary: &str,
+        kept_from_index: usize,
+        from_plugin: bool,
+    ) {
+        if self.options.disabled {
+            return;
+        }
+        let targets: Vec<RpcTarget> = {
+            let inner = self.inner.lock().await;
+            inner
+                .plugins
+                .iter()
+                .filter(|p| p.subscribed_events.contains_key("session.compacted"))
+                .filter_map(|p| {
+                    p.client.as_ref().map(|c| RpcTarget {
+                        id: p.spec.id.clone(),
+                        client: Arc::clone(c),
+                        timeout: Duration::from_millis(p.spec.request_timeout_ms),
+                        logs: Arc::clone(&p.logs),
+                    })
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let params = json!({
+            "reason": reason,
+            "summary": summary,
+            "kept_from_index": kept_from_index,
+            "from_plugin": from_plugin,
+        });
+        for target in targets {
+            let _ = target.client.notify("event/session_compacted", params.clone());
+        }
+    }
+
+    /// Non-destructive message projection (`context.transform`) right before a provider
+    /// request. System prompt and tool declarations stay owned by the harness.
+    pub async fn on_context_transform(&self, mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+        if !self.has_context_transform_hook() {
+            return messages;
+        }
+        let targets: Vec<RpcTarget> = {
+            let inner = self.inner.lock().await;
+            inner
+                .plugins
+                .iter()
+                .filter(|p| p.subscribed_events.contains_key("context.transform"))
+                .filter_map(|p| {
+                    p.client.as_ref().map(|c| RpcTarget {
+                        id: p.spec.id.clone(),
+                        client: Arc::clone(c),
+                        timeout: Duration::from_millis(p.spec.request_timeout_ms),
+                        logs: Arc::clone(&p.logs),
+                    })
+                })
+                .collect()
+        };
+        let mut dead = Vec::new();
+        for target in targets {
+            let Ok(encoded) = serde_json::to_value(&messages) else {
+                break;
+            };
+            match target
+                .client
+                .call(
+                    "event/context_transform",
+                    json!({ "messages": encoded }),
+                    target.timeout,
+                )
+                .await
+            {
+                Ok(val) => {
+                    if let Some(arr) = val.get("messages")
+                        && !arr.is_null()
+                    {
+                        match serde_json::from_value::<Vec<ChatMessage>>(arr.clone()) {
+                            Ok(next) if !next.is_empty() => {
+                                messages = next;
+                            }
+                            Ok(_) => {
+                                if let Ok(mut g) = target.logs.lock() {
+                                    g.push(
+                                        "[host] context.transform returned empty messages; ignored"
+                                            .into(),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut g) = target.logs.lock() {
+                                    g.push(format!(
+                                        "[host] context.transform invalid messages: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("context.transform failed: {err:#}");
+                    if let Ok(mut g) = target.logs.lock() {
+                        g.push(format!("[host] {msg}"));
+                    }
+                    self.emit_notice(
+                        &target.id,
+                        UiNotifyLevel::Warning,
+                        format!("Plugin {}: {msg}", target.id),
+                    );
+                    if !target.client.is_alive() {
+                        dead.push((target.id, msg));
+                    }
+                }
+            }
+        }
+        if !dead.is_empty() {
+            self.mark_dead(dead).await;
+        }
+        messages
+    }
+
+    /// Best-effort notification when the active provider/model changes.
+    pub fn notify_model_changed(
+        self: &Arc<Self>,
+        provider: &str,
+        model: &str,
+        previous_provider: Option<&str>,
+        previous_model: Option<&str>,
+    ) {
+        if self.options.disabled {
+            return;
+        }
+        let host = Arc::clone(self);
+        let params = json!({
+            "provider": provider,
+            "model": model,
+            "previous_provider": previous_provider,
+            "previous_model": previous_model,
+        });
+        tokio::spawn(async move {
+            let inner = host.inner.lock().await;
+            for p in &inner.plugins {
+                if p.subscribed_events.contains_key("model.changed")
+                    && let Some(ref client) = p.client
+                {
+                    let _ = client.notify("event/model_changed", params.clone());
+                }
+            }
+        });
+    }
+
+    /// Best-effort notification when reasoning effort changes.
+    pub fn notify_effort_changed(
+        self: &Arc<Self>,
+        effort: Option<&str>,
+        previous_effort: Option<&str>,
+    ) {
+        if self.options.disabled {
+            return;
+        }
+        let host = Arc::clone(self);
+        let params = json!({
+            "effort": effort,
+            "previous_effort": previous_effort,
+        });
+        tokio::spawn(async move {
+            let inner = host.inner.lock().await;
+            for p in &inner.plugins {
+                if p.subscribed_events.contains_key("effort.changed")
+                    && let Some(ref client) = p.client
+                {
+                    let _ = client.notify("event/effort_changed", params.clone());
+                }
+            }
+        });
+    }
+
     async fn mark_dead(&self, dead: Vec<(String, String)>) {
         let mut inner = self.inner.lock().await;
         for (id, reason) in dead {
@@ -2603,7 +3167,7 @@ fn errored_placeholder(id: String, from_cli: bool, msg: String) -> ManagedPlugin
             startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
             events: EventFilterMap::new(),
-            ui_caps: UiCapabilities::default(),
+            caps: PluginCapabilities::default(),
             allow_tools: false,
             allow_commands: false,
             output: None,

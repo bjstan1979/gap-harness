@@ -362,6 +362,7 @@ pub async fn run_acp_server(
                             plugin_options.clone(),
                             crate::agent::plugins::PluginUiSink::stderr(),
                         ));
+                        plugins.hydrate_session_entries(&rt.session.entries);
                         let pctx = rt.plugin_session_context(settings.provider.kind().as_str());
                         plugins.start_session("startup", &pctx).await;
                         rt.plugins = plugins;
@@ -421,6 +422,7 @@ pub async fn run_acp_server(
                             plugin_options.clone(),
                             crate::agent::plugins::PluginUiSink::stderr(),
                         ));
+                        plugins.hydrate_session_entries(&rt.session.entries);
                         let pctx = rt.plugin_session_context(settings.provider.kind().as_str());
                         plugins.start_session("resume", &pctx).await;
                         rt.plugins = plugins;
@@ -772,7 +774,11 @@ pub async fn run_acp_server(
                         if let Some(ctx) = entry.cancel_tx {
                             let _ = ctx.send(true);
                         }
-                        let plugins = Arc::clone(&entry.runtime.lock().await.plugins);
+                        let plugins = {
+                            let mut rt = entry.runtime.lock().await;
+                            let _ = rt.flush_plugin_entries();
+                            Arc::clone(&rt.plugins)
+                        };
                         plugins
                             .shutdown_session("quit", std::time::Duration::from_millis(1_500))
                             .await;
@@ -821,7 +827,11 @@ pub async fn run_acp_server(
         .map(|(_, s)| s.runtime)
         .collect();
     for rt in remaining {
-        let plugins = Arc::clone(&rt.lock().await.plugins);
+        let plugins = {
+            let mut rt = rt.lock().await;
+            let _ = rt.flush_plugin_entries();
+            Arc::clone(&rt.plugins)
+        };
         plugins
             .shutdown_session("quit", std::time::Duration::from_millis(1_500))
             .await;

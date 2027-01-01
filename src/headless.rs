@@ -45,38 +45,65 @@ pub async fn run(
     if let Some(text) = runtime.session.torn_notice() {
         note(&format!("[session] {text}"));
     }
+    let (wake_tx, wake_rx) = mpsc::unbounded_channel::<String>();
+    let sink = crate::agent::plugins::PluginUiSink::from_fn(move |ev| match ev {
+        crate::agent::plugins::PluginUiEvent::Notify {
+            plugin_id,
+            level,
+            message,
+        } => {
+            let tag = match level {
+                crate::agent::plugins::UiNotifyLevel::Info => "info",
+                crate::agent::plugins::UiNotifyLevel::Warning => "warn",
+                crate::agent::plugins::UiNotifyLevel::Error => "error",
+            };
+            note(&format!("[plugin:{plugin_id}:{tag}] {message}"));
+        }
+        crate::agent::plugins::PluginUiEvent::Dialog(req) => {
+            req.respond(crate::agent::plugins::PluginDialogResponse::Cancelled);
+        }
+        crate::agent::plugins::PluginUiEvent::SendMessage(msg) if msg.trigger_turn => {
+            let _ = wake_tx.send(msg.content);
+        }
+        _ => {}
+    });
     let plugins = Arc::new(crate::agent::plugins::PluginHost::new(
         crate::agent::plugins::PluginMode::Headless,
         options.plugins,
-        crate::agent::plugins::PluginUiSink::stderr(),
+        sink,
     ));
+    plugins.hydrate_session_entries(&runtime.session.entries);
     let ctx = runtime.plugin_session_context(client.kind().as_str());
     plugins.start_session("startup", &ctx).await;
     runtime.plugins = Arc::clone(&plugins);
     let code = run_inner(
-        runtime,
+        &mut runtime,
         client,
         start,
         options.json_mode,
         options.result_only,
         options.stay,
         options.timeout_secs,
+        wake_rx,
     )
     .await;
+    let _ = runtime.flush_plugin_entries();
     plugins
         .shutdown_session("quit", Duration::from_secs(5))
         .await;
     code
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inner(
-    mut runtime: AgentRuntime,
+    runtime: &mut AgentRuntime,
     client: &ProviderClient,
     start: Start,
     json_mode: bool,
     result_only: bool,
     stay: bool,
     timeout_secs: Option<u64>,
+    mut plugin_wake_rx: mpsc::UnboundedReceiver<String>,
 ) -> Result<i32> {
     if stay {
         schedule::process_will_wake();
@@ -129,7 +156,7 @@ async fn run_inner(
     loop {
         if let Some(work) = work.take() {
             let code = turn(
-                &mut runtime,
+                runtime,
                 client,
                 work,
                 json_mode,
@@ -144,7 +171,7 @@ async fn run_inner(
                 return Ok(code);
             }
         }
-        match next_wake(&mut runtime, &mut cancel).await {
+        match next_wake(runtime, &mut cancel, &mut plugin_wake_rx).await {
             Wait::Ring(prompt) => work = Some(Recovery::Continue(prompt)),
             Wait::NothingLeft => return Ok(0),
             Wait::Stopped => {
@@ -166,11 +193,19 @@ enum Wait {
     Stopped,
 }
 
-async fn next_wake(runtime: &mut AgentRuntime, cancel: &mut watch::Receiver<bool>) -> Wait {
+async fn next_wake(
+    runtime: &mut AgentRuntime,
+    cancel: &mut watch::Receiver<bool>,
+    plugin_wake_rx: &mut mpsc::UnboundedReceiver<String>,
+) -> Wait {
     let mut announced = None;
     loop {
         if *cancel.borrow() {
             return Wait::Stopped;
+        }
+        if let Ok(prompt) = plugin_wake_rx.try_recv() {
+            note(&format!("\n[plugin] {prompt}"));
+            return Wait::Ring(prompt);
         }
         if let Some(prompt) = runtime.take_alarm() {
             note(&format!("\n{prompt}"));
@@ -200,6 +235,10 @@ async fn next_wake(runtime: &mut AgentRuntime, cancel: &mut watch::Receiver<bool
         // The clock is read again each time: it may be set, or have slept.
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            Some(prompt) = plugin_wake_rx.recv() => {
+                note(&format!("\n[plugin] {prompt}"));
+                return Wait::Ring(prompt);
+            }
             _ = cancelled(cancel) => return Wait::Stopped,
         }
     }
