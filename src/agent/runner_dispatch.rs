@@ -2536,7 +2536,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_edit_diffs_and_errors_are_previewed_and_archived_with_resident_recall() {
+    async fn large_edit_diffs_and_errors_are_previewed_and_archived_with_deferred_recall() {
         use crate::agent::shell::output::{EDIT_PREFIX, read_page};
 
         let long_line = format!("{}MIDDLE_SENTINEL{}", "界".repeat(3200), "文".repeat(3200));
@@ -2554,7 +2554,7 @@ mod tests {
             let session_path = dir.path().join("session.jsonl");
             let session = SessionStore::open_at(session_path.clone()).unwrap();
             let mut rt = AgentRuntime::assemble_isolated(ws, "test-model".into(), session).unwrap();
-            assert!(rt.tool_face.is_on_wire("history_ref"));
+            assert!(!rt.tool_face.is_on_wire("history_ref"));
             let turn = Turn::new("test edit recall".into());
             let mut budget = TurnBudget::load(&rt.session, None).unwrap();
             let (event_tx, mut events) = mpsc::unbounded_channel();
@@ -2580,6 +2580,8 @@ mod tests {
                 .await
                 .unwrap()
             );
+            assert!(!rt.tool_face.is_on_wire("history_ref"));
+            assert!(rt.tool_face.mount("history_ref"));
             assert!(rt.tool_face.is_on_wire("history_ref"));
             let reopened = SessionStore::open_at(session_path.clone()).unwrap();
             let preview = reopened

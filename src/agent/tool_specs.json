@@ -7,12 +7,7 @@
       "properties": {
         "path": {"type": "string", "description": "File or directory"},
         "offset": {"type": "integer", "description": "1-based start line (default 1)"},
-        "limit": {"type": "integer", "description": "Max lines to read (default 250, max 2000)"},
-        "mode": {
-          "type": "string",
-          "enum": ["lines", "outline"],
-          "description": "'outline': declarations with lines in file or directory"
-        }
+        "limit": {"type": "integer", "description": "Max lines to read (default 250, max 2000)"}
       },
       "required": ["path"]
     }
@@ -39,7 +34,7 @@
         "pattern": {"type": "string", "description": "Regex or literal"},
         "path": {"type": "string", "description": "File or directory to search (default cwd)"},
         "glob": {"type": "string", "description": "Optional filename glob filter, e.g. '*.rs'"},
-        "mode": {"type": "string", "enum": ["matches", "files", "count", "symbols"], "description": "Default matches; symbols finds declarations by name (^run$), 512 KiB/file, 32 MiB total"},
+        "mode": {"type": "string", "enum": ["matches", "files", "count"], "description": "Default matches"},
         "case_insensitive": {"type": "boolean"},
         "literal": {"type": "boolean"},
         "context": {"type": "integer", "description": "Context lines around matches (0..5)"},
@@ -66,7 +61,7 @@
   },
   {
     "name": "tool_search",
-    "description": "Search and load full schemas for deferred tools (such as web_fetch, web_search, skill, mcp_search, mcp_call, tool_register, script_call, update_plan, undo, schedule). Paired tools (web_search+web_fetch, mcp_search+mcp_call, tool_register+script_call) auto-load together in one call. Matched tools are mounted onto the next turn's schema and summarized immediately.",
+    "description": "Search and load full schemas for deferred tools (such as glob, history_ref, web_fetch, web_search, skill, mcp_search, mcp_call, tool_register, script_call, update_plan, undo, schedule). Paired tools (web_search+web_fetch, mcp_search+mcp_call, tool_register+script_call) auto-load together in one call. Matched tools are mounted onto the next turn's schema and summarized immediately.",
     "parameters": {
       "type": "object",
       "properties": {

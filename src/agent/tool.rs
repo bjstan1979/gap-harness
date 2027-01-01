@@ -93,7 +93,7 @@ use ToolTier::{Deferred, Resident};
 tools! {
     Read = "read" {
         tier: Resident,
-        capability: "read a text file (with line numbers or outline), image or directory summary",
+        capability: "read a text file (with line numbers), image or directory summary",
         companion: None,
         effect: Observe,
         on_cancel: StopWaiting,
@@ -104,7 +104,7 @@ tools! {
         acp_kind: "read",
     }
     Glob = "glob" {
-        tier: Resident,
+        tier: Deferred,
         capability: "find workspace files by glob pattern",
         companion: None,
         effect: Observe,
@@ -117,7 +117,7 @@ tools! {
     }
     Grep = "grep" {
         tier: Resident,
-        capability: "search text or declaration names by regex or literal text",
+        capability: "search text by regex or literal text",
         companion: None,
         effect: Observe,
         on_cancel: StopWaiting,
@@ -200,7 +200,7 @@ tools! {
         acp_kind: "other",
     }
     HistoryRef = "history_ref" {
-        tier: Resident,
+        tier: Deferred,
         capability: "recover historical text or archived shell and edit output",
         companion: None,
         effect: Observe,
