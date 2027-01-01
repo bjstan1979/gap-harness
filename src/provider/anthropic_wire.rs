@@ -9,34 +9,99 @@ use anyhow::Result;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use tokio::sync::mpsc;
 
 pub(super) const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 pub(super) const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 8_192;
+
+pub(super) fn anthropic_prefix_hash(
+    system: Option<&Value>,
+    tools: Option<&Value>,
+    messages: &[Value],
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [system, tools] {
+        if let Some(v) = part {
+            hasher.update(serde_json::to_string(v).unwrap_or_default().as_bytes());
+        }
+        hasher.update([0]);
+    }
+    hasher.update(
+        serde_json::to_string(messages)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn strip_thinking_blocks(messages: &mut [Value]) {
+    for msg in messages {
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let before = blocks.len();
+        blocks.retain(|b| {
+            !matches!(
+                b.get("type").and_then(Value::as_str),
+                Some("thinking" | "redacted_thinking")
+            )
+        });
+        if blocks.len() != before && blocks.is_empty() {
+            blocks.push(json!({ "type": "text", "text": "" }));
+        }
+    }
+}
+
+fn push_blocks(messages: &mut Vec<Value>, role: &str, mut blocks: Vec<Value>) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some(last) = messages.last_mut()
+        && last.get("role").and_then(Value::as_str) == Some(role)
+        && let Some(existing) = last.get_mut("content").and_then(Value::as_array_mut)
+    {
+        existing.append(&mut blocks);
+        return;
+    }
+    messages.push(json!({
+        "role": role,
+        "content": blocks,
+    }));
+}
 
 pub(super) fn build_anthropic_messages_body(
     req: &ChatRequest,
     max_tokens: u32,
     replay_reasoning: bool,
 ) -> Value {
+    let system_val = (!req.system_prompt.is_empty()).then(|| json!(req.system_prompt));
+    let tools_val = (!req.tools.is_empty()).then(|| {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                })
+            })
+            .collect();
+        json!(tools)
+    });
+
     let mut messages: Vec<Value> = Vec::new();
-    let mut push_blocks = |role: &str, mut blocks: Vec<Value>| {
-        if blocks.is_empty() {
-            return;
-        }
-        if let Some(last) = messages.last_mut()
-            && last.get("role").and_then(Value::as_str) == Some(role)
-            && let Some(existing) = last.get_mut("content").and_then(Value::as_array_mut)
-        {
-            existing.append(&mut blocks);
-            return;
-        }
-        messages.push(json!({
-            "role": role,
-            "content": blocks,
-        }));
-    };
 
     let turn = req
         .messages
@@ -47,7 +112,11 @@ pub(super) fn build_anthropic_messages_body(
         match msg {
             ChatMessage::Harness { content } => {
                 if !content.is_empty() {
-                    push_blocks("user", vec![json!({ "type": "text", "text": content })]);
+                    push_blocks(
+                        &mut messages,
+                        "user",
+                        vec![json!({ "type": "text", "text": content })],
+                    );
                 }
             }
             ChatMessage::User { content, images } => {
@@ -56,7 +125,7 @@ pub(super) fn build_anthropic_messages_body(
                     blocks.push(json!({ "type": "text", "text": content }));
                 }
                 blocks.extend(images.iter().map(anthropic_image_block));
-                push_blocks("user", blocks);
+                push_blocks(&mut messages, "user", blocks);
             }
             ChatMessage::Assistant {
                 content,
@@ -65,11 +134,23 @@ pub(super) fn build_anthropic_messages_body(
                 ..
             } => {
                 let mut blocks = Vec::new();
-                // A tool loop must keep all signed blocks even with history replay off.
-                // Never manufacture unsigned thinking from legacy display strings.
-                let native = anthropic
+                // A tool loop must keep all signed blocks whose wire prefix still
+                // matches, even with history replay off. If a prefix changed
+                // (e.g. tool_search, compaction, --recover), drop that block and
+                // every thinking block before it so upstream signature checks pass.
+                let eligible = anthropic
                     .as_ref()
                     .filter(|r| r.route == req.model && (replay_reasoning || idx >= turn));
+                let native = eligible.and_then(|r| {
+                    let current =
+                        anthropic_prefix_hash(system_val.as_ref(), tools_val.as_ref(), &messages);
+                    if r.prefix_hash.as_deref() == Some(current.as_str()) {
+                        Some(r)
+                    } else {
+                        strip_thinking_blocks(&mut messages);
+                        None
+                    }
+                });
                 if !content.is_empty() {
                     blocks.push(json!({ "type": "text", "text": content }));
                 }
@@ -114,7 +195,7 @@ pub(super) fn build_anthropic_messages_body(
                     ordered.extend(tools);
                     blocks = ordered;
                 }
-                push_blocks("assistant", blocks);
+                push_blocks(&mut messages, "assistant", blocks);
             }
             ChatMessage::Tool {
                 tool_call_id,
@@ -146,7 +227,7 @@ pub(super) fn build_anthropic_messages_body(
                 if *is_error {
                     block["is_error"] = json!(true);
                 }
-                push_blocks("user", vec![block]);
+                push_blocks(&mut messages, "user", vec![block]);
             }
         }
     }
@@ -157,22 +238,11 @@ pub(super) fn build_anthropic_messages_body(
         "messages": messages,
         "stream": true,
     });
-    if !req.system_prompt.is_empty() {
-        body["system"] = json!(req.system_prompt);
+    if let Some(system) = system_val {
+        body["system"] = system;
     }
-    if !req.tools.is_empty() {
-        let tools: Vec<Value> = req
-            .tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "input_schema": t.parameters,
-                })
-            })
-            .collect();
-        body["tools"] = json!(tools);
+    if let Some(tools) = tools_val {
+        body["tools"] = tools;
         body["tool_choice"] = match req.tool_choice {
             ToolChoice::Auto => json!({ "type": "auto" }),
             ToolChoice::None => json!({ "type": "none" }),
@@ -295,6 +365,7 @@ fn apply_usage(target: &mut Option<Usage>, u: &AnthropicUsage) {
 pub(super) async fn parse_anthropic_sse_stream(
     resp: reqwest::Response,
     route: String,
+    prefix_hash: Option<String>,
     tx: mpsc::UnboundedSender<StreamEvent>,
     source: &str,
 ) -> Result<()> {
@@ -530,6 +601,7 @@ pub(super) async fn parse_anthropic_sse_stream(
         let _ = tx.send(StreamEvent::AnthropicReplay(AnthropicReplay {
             route,
             blocks: native.into_values().collect(),
+            prefix_hash,
         }));
     }
     for tc in completed {
@@ -653,6 +725,155 @@ mod tests {
         let body = build_anthropic_messages_body(&sample_req(), 4096, true);
         let assistant_blocks = body["messages"][1]["content"].as_array().unwrap();
         assert_eq!(assistant_blocks[0]["type"], "text");
+    }
+
+    #[test]
+    fn prefix_hash_keeps_valid_chain_and_drops_mismatched_and_earlier_thinking() {
+        let req0 = ChatRequest {
+            session_id: "s1".into(),
+            prompt_cache_key: None,
+            model: "a/opus".into(),
+            system_prompt: "sys-v1".into(),
+            messages: vec![ChatMessage::user("start")],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "Read".into(),
+                parameters: json!({"type": "object"}),
+            }],
+            tool_choice: ToolChoice::Auto,
+            max_tokens: None,
+            reasoning_effort: None,
+        };
+        let b0 = build_anthropic_messages_body(&req0, 4096, false);
+        let h1 = anthropic_prefix_hash(
+            b0.get("system"),
+            b0.get("tools"),
+            b0["messages"].as_array().unwrap(),
+        );
+        let a1 = ChatMessage::Assistant {
+            content: "step1".into(),
+            thinking: "t1".into(),
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "read".into(),
+                arguments: "{}".into(),
+            }],
+            anthropic: Some(AnthropicReplay {
+                route: "a/opus".into(),
+                blocks: vec![
+                    json!({"type": "thinking", "thinking": "t1", "signature": "sig-1"}),
+                    json!({"type": "text", "bytes": 5}),
+                    json!({"type": "tool_use"}),
+                ],
+                prefix_hash: Some(h1),
+            }),
+            responses: None,
+        };
+        let t1 = ChatMessage::Tool {
+            process: None,
+            tool_call_id: "c1".into(),
+            tool_name: "read".into(),
+            content: "ok".into(),
+            is_error: false,
+            images: Vec::new(),
+        };
+
+        // Same prefix -> keeps a1 thinking and produces h2.
+        let mut req1 = req0.clone();
+        req1.messages.extend([a1.clone(), t1.clone()]);
+        let b1 = build_anthropic_messages_body(&req1, 4096, false);
+        assert_eq!(b1["messages"][1]["content"][0]["signature"], "sig-1");
+        let h2 = anthropic_prefix_hash(
+            b1.get("system"),
+            b1.get("tools"),
+            b1["messages"].as_array().unwrap(),
+        );
+
+        // Changing tools (tool_search) invalidates a1; a new assistant generated after
+        // stripping a1 hashes against the new tools + stripped a1 and stays valid.
+        let mut req_expanded = req1.clone();
+        req_expanded.tools.push(ToolSpec {
+            name: "glob".into(),
+            description: "Glob".into(),
+            parameters: json!({"type": "object"}),
+        });
+        let b_expanded = build_anthropic_messages_body(&req_expanded, 4096, false);
+        assert!(
+            !b_expanded["messages"][1]["content"]
+                .to_string()
+                .contains("sig-1")
+        );
+        let h2_after_strip = anthropic_prefix_hash(
+            b_expanded.get("system"),
+            b_expanded.get("tools"),
+            b_expanded["messages"].as_array().unwrap(),
+        );
+        let a2_after_strip = ChatMessage::Assistant {
+            content: "step2".into(),
+            thinking: "t2".into(),
+            tool_calls: vec![],
+            anthropic: Some(AnthropicReplay {
+                route: "a/opus".into(),
+                blocks: vec![
+                    json!({"type": "thinking", "thinking": "t2", "signature": "sig-2"}),
+                    json!({"type": "text", "bytes": 5}),
+                ],
+                prefix_hash: Some(h2_after_strip),
+            }),
+            responses: None,
+        };
+        req_expanded.messages.push(a2_after_strip);
+        let b_next = build_anthropic_messages_body(&req_expanded, 4096, false);
+        assert!(
+            !b_next["messages"][1]["content"]
+                .to_string()
+                .contains("sig-1")
+        );
+        assert_eq!(b_next["messages"][3]["content"][0]["signature"], "sig-2");
+
+        // Mid-chain mutation (t1 changes after a1 matched) invalidates a2 AND strips earlier a1.
+        let a2_orig = ChatMessage::Assistant {
+            content: "step2".into(),
+            thinking: "t2".into(),
+            tool_calls: vec![],
+            anthropic: Some(AnthropicReplay {
+                route: "a/opus".into(),
+                blocks: vec![
+                    json!({"type": "thinking", "thinking": "t2", "signature": "sig-2-orig"}),
+                    json!({"type": "text", "bytes": 5}),
+                ],
+                prefix_hash: Some(h2),
+            }),
+            responses: None,
+        };
+        let mut req_mutated = req0.clone();
+        req_mutated.messages.extend([
+            a1,
+            ChatMessage::Tool {
+                process: None,
+                tool_call_id: "c1".into(),
+                tool_name: "read".into(),
+                content: "truncated".into(),
+                is_error: false,
+                images: Vec::new(),
+            },
+            a2_orig,
+        ]);
+        let b_mutated = build_anthropic_messages_body(&req_mutated, 4096, false);
+        let rendered = b_mutated["messages"].to_string();
+        assert!(
+            !rendered.contains("sig-1") && !rendered.contains("sig-2-orig"),
+            "{rendered}"
+        );
+
+        // Final-only Harness message does NOT start a new turn, so valid thinking survives.
+        let mut req_final = req1;
+        req_final.tool_choice = ToolChoice::None;
+        req_final.messages.push(ChatMessage::Harness {
+            content: "[Harness] Turn tool or time limit reached.".into(),
+        });
+        let b_final = build_anthropic_messages_body(&req_final, 4096, false);
+        assert_eq!(b_final["messages"][1]["content"][0]["signature"], "sig-1");
     }
 
     #[test]

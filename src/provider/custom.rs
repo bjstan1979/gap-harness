@@ -5,8 +5,8 @@
 //! takes effect without a restart.
 use crate::model_default::{THINKING_LEVELS, clamp_to};
 use crate::provider::anthropic_wire::{
-    DEFAULT_ANTHROPIC_MAX_TOKENS, DEFAULT_ANTHROPIC_VERSION, build_anthropic_messages_body,
-    parse_anthropic_sse_stream,
+    DEFAULT_ANTHROPIC_MAX_TOKENS, DEFAULT_ANTHROPIC_VERSION, anthropic_prefix_hash,
+    build_anthropic_messages_body, parse_anthropic_sse_stream,
 };
 use crate::provider::chat_wire::{build_openai_completions_body, parse_openai_sse_stream};
 use crate::provider::types::{ChatMessage, ChatRequest, ModelInfo, ProviderKind, StreamEvent};
@@ -112,30 +112,38 @@ enum ThinkingMode {
 struct AnthropicProfile {
     adaptive: bool,
     xhigh: bool,
+    allow_off: bool,
     output: u32,
 }
 
 fn anthropic_profile(id: &str) -> AnthropicProfile {
     let normalized = id.to_ascii_lowercase().replace('.', "-");
     let name = normalized.rsplit('/').next().unwrap_or("");
-    let mut parts = name.split('-');
-    let claude = parts.next() == Some("claude");
-    let family = parts.next().unwrap_or("");
-    let major = parts
-        .next()
+    let tokens: Vec<&str> = name.split('-').collect();
+    let (recognized, family, rest) = match tokens.as_slice() {
+        ["claude", family, rest @ ..] => (true, *family, rest),
+        [family @ ("opus" | "sonnet" | "haiku" | "fable"), rest @ ..] => (true, *family, rest),
+        _ => (false, "", &[][..]),
+    };
+    let major = rest
+        .first()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
-    let minor = parts
-        .next()
+    let minor = rest
+        .get(1)
         .filter(|v| v.len() <= 2)
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
-    let modern = claude && (major >= 5 || (major == 4 && minor >= 7));
+    let modern = recognized && (major >= 5 || (major == 4 && minor >= 7));
     let adaptive =
-        modern || (claude && matches!(family, "opus" | "sonnet") && (major, minor) == (4, 6));
+        modern || (recognized && matches!(family, "opus" | "sonnet") && (major, minor) == (4, 6));
+    let v5_no_off = recognized
+        && major >= 5
+        && (family == "fable"
+            || (matches!(family, "opus" | "sonnet") && (major > 5 || minor >= 5)));
     let output = if adaptive {
         32_768
-    } else if claude && major == 4 {
+    } else if recognized && major == 4 {
         16_384
     } else {
         DEFAULT_ANTHROPIC_MAX_TOKENS
@@ -143,6 +151,7 @@ fn anthropic_profile(id: &str) -> AnthropicProfile {
     AnthropicProfile {
         adaptive,
         xhigh: modern,
+        allow_off: !v5_no_off,
         output,
     }
 }
@@ -205,9 +214,14 @@ fn effort_fields(level: &str) -> Fields {
     Fields::from_iter([("reasoning_effort".into(), json!(level))])
 }
 
-fn anthropic_effort_fields(level: &str, adaptive: bool, xhigh: bool) -> Fields {
-    if adaptive && level != "off" {
-        let effort = match level {
+fn anthropic_effort_fields(level: &str, adaptive: bool, xhigh: bool, allow_off: bool) -> Fields {
+    let effective = if level == "off" && !allow_off {
+        "low"
+    } else {
+        level
+    };
+    if adaptive && effective != "off" {
+        let effort = match effective {
             "minimal" => "low",
             "xhigh" if !xhigh => "high",
             v => v,
@@ -220,7 +234,7 @@ fn anthropic_effort_fields(level: &str, adaptive: bool, xhigh: bool) -> Fields {
             ("output_config".into(), json!({"effort":effort})),
         ]);
     }
-    let thinking = match level {
+    let thinking = match effective {
         "off" => json!({ "type": "disabled" }),
         "minimal" | "low" => json!({ "type": "enabled", "budget_tokens": 2048 }),
         "medium" => json!({ "type": "enabled", "budget_tokens": 8192 }),
@@ -545,8 +559,9 @@ impl Route<'_> {
                     .copied()
                     .filter(|l| {
                         !(anthropic
-                            && adaptive
-                            && (*l == "minimal" || (*l == "xhigh" && !profile.xhigh)))
+                            && ((*l == "off" && !profile.allow_off)
+                                || (adaptive
+                                    && (*l == "minimal" || (*l == "xhigh" && !profile.xhigh)))))
                     })
                     .map(|l| (l.to_owned(), Effort::Level(l.to_owned())))
                     .collect()
@@ -557,7 +572,7 @@ impl Route<'_> {
                 let fields = match e {
                     Effort::Patch(p) => p,
                     Effort::Level(v) if anthropic => {
-                        anthropic_effort_fields(&v, adaptive, profile.xhigh)
+                        anthropic_effort_fields(&v, adaptive, profile.xhigh, profile.allow_off)
                     }
                     Effort::Level(v) => effort_fields(&v),
                 };
@@ -841,6 +856,16 @@ impl CustomProvider {
         crate::agent::secrets::refresh();
         let headers = route.endpoint.request_headers(route.name)?;
         let body = route.body(req)?;
+        let prefix_hash = (route.endpoint.protocol == Protocol::Anthropic).then(|| {
+            anthropic_prefix_hash(
+                body.get("system"),
+                body.get("tools"),
+                body["messages"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+            )
+        });
         if let Some(probe) = probe {
             probe.observe(&body);
         }
@@ -878,7 +903,7 @@ impl CustomProvider {
         match route.endpoint.protocol {
             Protocol::OpenAi => parse_openai_sse_stream(resp, tx, route.name).await,
             Protocol::Anthropic => {
-                parse_anthropic_sse_stream(resp, model.clone(), tx, route.name).await
+                parse_anthropic_sse_stream(resp, model.clone(), prefix_hash, tx, route.name).await
             }
         }
     }

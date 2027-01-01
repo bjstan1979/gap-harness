@@ -439,3 +439,45 @@ fn anthropic_capabilities_and_overrides() {
             .is_err()
     );
 }
+
+#[test]
+fn v5_opus_sonnet_and_fable_hide_off_and_clamp_off_to_low() {
+    let c = config(json!({
+        "a": {
+            "protocol": "anthropic",
+            "base_url": "https://api.anthropic.com",
+            "models": [
+                "claude-opus-5-5",
+                "claude-opus-5-6",
+                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
+                "claude-fable-5-2",
+                "fable-5.2",
+                "claude-opus-4-7",
+            ]
+        }
+    }))
+    .unwrap();
+    for model in [
+        "a/claude-opus-5-5",
+        "a/claude-opus-5-6",
+        "a/claude-sonnet-5-5",
+        "a/claude-sonnet-5-6",
+        "a/claude-fable-5-2",
+        "a/fable-5.2",
+    ] {
+        let levels = c.route(model).unwrap().levels();
+        assert!(!levels.contains(&"off".to_string()), "{model}: {levels:?}");
+        assert!(levels.contains(&"low".to_string()), "{model}: {levels:?}");
+        let req_off = body(&c, model, Some("off"));
+        assert_eq!(req_off["thinking"], json!({"type": "adaptive"}), "{model}");
+        assert_eq!(req_off["output_config"]["effort"], "low", "{model}");
+    }
+    // Earlier models still expose off and map it to disabled when requested.
+    let older = c.route("a/claude-opus-4-7").unwrap().levels();
+    assert!(older.contains(&"off".to_string()), "{older:?}");
+    assert_eq!(
+        body(&c, "a/claude-opus-4-7", Some("off"))["thinking"],
+        json!({"type": "disabled"})
+    );
+}

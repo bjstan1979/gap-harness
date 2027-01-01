@@ -9,9 +9,40 @@ use std::{
 };
 
 /// Minimum byte length for substring redaction in tool outputs and logs.
-/// Shorter placeholders (e.g. `"r"`, `"fake"`, `"none"`) would corrupt ordinary
-/// text and JSON replies; env stripping and credential file blocking still apply.
+/// Shorter placeholders (e.g. `"r"`, `"ollama"`, `"EMPTY"`, `"none"`) and common
+/// dummy values would corrupt ordinary text and JSON replies; env stripping and
+/// credential file blocking still apply.
 const MIN_REDACT_LEN: usize = 8;
+
+fn is_placeholder(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.len() < MIN_REDACT_LEN
+        || matches!(
+            lower.as_str(),
+            "placeholder"
+                | "not-needed"
+                | "not_needed"
+                | "not-required"
+                | "not_required"
+                | "no-api-key"
+                | "no_api_key"
+                | "sk-no-key"
+                | "dummy-key"
+                | "dummy_key"
+                | "fake-key"
+                | "fake_key"
+                | "test-key"
+                | "test_key"
+                | "your-api-key"
+                | "your_api_key"
+                | "lm-studio"
+                | "lmstudio"
+                | "ollama-local"
+                | "changeme"
+                | "replace-me"
+                | "replace_me"
+        )
+}
 
 #[derive(Default, Clone)]
 struct Secrets {
@@ -37,7 +68,7 @@ fn collect_tokens(json: &serde_json::Value, out: &mut Vec<String>) {
 }
 
 fn normalize_values(values: &mut Vec<String>) {
-    values.retain(|s| s.len() >= MIN_REDACT_LEN);
+    values.retain(|s| !is_placeholder(s));
     values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
     values.dedup();
 }
@@ -135,12 +166,15 @@ pub fn check_read(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn redact(text: &mut String) {
+pub fn redact(text: &mut String) -> bool {
+    let mut changed = false;
     for v in &current().values {
         if text.contains(v) {
             *text = text.replace(v, "[REDACTED]");
+            changed = true;
         }
     }
+    changed
 }
 
 /// Only hold back a suffix that could be the beginning of a credential.
@@ -210,8 +244,15 @@ mod tests {
         let mut values = vec![
             String::new(),
             "r".into(),
+            "ollama".into(),
+            "EMPTY".into(),
+            "none".into(),
             "fake".into(),
             "1234567".into(),
+            "not-needed".into(),
+            "LM-Studio".into(),
+            "placeholder".into(),
+            "your-api-key".into(),
             "sk-12345".into(),
             "sk-1234567890".into(),
             "sk-12345".into(),

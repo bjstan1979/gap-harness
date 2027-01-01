@@ -456,9 +456,31 @@ fn is_executable(path: &Path) -> bool {
     meta.is_file()
 }
 
+fn read_agents_section(dir: &Path, path: &Path, remaining: &mut usize, sections: &mut Vec<String>) {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let read =
+        fs::File::open(path).and_then(|f| f.take((*remaining + 1) as u64).read_to_end(&mut bytes));
+    let truncated = bytes.len() > *remaining;
+    bytes.truncate(*remaining);
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if read.is_err() || truncated || !text.is_empty() {
+        let mut section = format!("Scope: {}\n", dir.display());
+        if read.is_ok() {
+            section.push_str(text);
+            *remaining -= bytes.len();
+        }
+        if truncated || read.is_err() {
+            section.push_str("\n[Incomplete AGENTS.md. Read the remaining instructions before working in this scope.]");
+        }
+        sections.push(section);
+    }
+}
+
 /// Snapshot project guidance once per runtime. Only walk above cwd inside a Git worktree.
 pub fn project_instructions(cwd: &Path) -> String {
-    use std::io::Read;
+    use std::collections::HashSet;
     const LIMIT: usize = 16 * 1024;
     let Ok(cwd) = cwd.canonicalize() else {
         return String::new();
@@ -469,27 +491,36 @@ pub fn project_instructions(cwd: &Path) -> String {
         .unwrap_or(&cwd);
     let mut remaining = LIMIT;
     let mut sections = Vec::new();
+    let mut seen_files = HashSet::new();
     // Reserve space for the closest scope first, render outer scopes first.
     for dir in cwd.ancestors() {
         let path = dir.join("AGENTS.md");
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            let mut bytes = Vec::new();
-            let read = fs::File::open(&path)
-                .and_then(|f| f.take((remaining + 1) as u64).read_to_end(&mut bytes));
-            let truncated = bytes.len() > remaining;
-            bytes.truncate(remaining);
-            let text = String::from_utf8_lossy(&bytes);
-            let text = text.trim_start_matches('\u{feff}').trim();
-            if read.is_err() || truncated || !text.is_empty() {
-                let mut section = format!("Scope: {}\n", dir.display());
-                if read.is_ok() {
-                    section.push_str(text);
-                    remaining -= bytes.len();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_file() {
+                if path
+                    .canonicalize()
+                    .map_or(true, |canon| seen_files.insert(canon))
+                {
+                    read_agents_section(dir, &path, &mut remaining, &mut sections);
                 }
-                if truncated || read.is_err() {
-                    section.push_str("\n[Incomplete AGENTS.md. Read the remaining instructions before working in this scope.]");
+            } else if meta.file_type().is_symlink() {
+                match fs::canonicalize(&path) {
+                    Ok(target)
+                        if target.is_file()
+                            && target.starts_with(root)
+                            && crate::agent::secrets::check_read(&target).is_ok() =>
+                    {
+                        if seen_files.insert(target.clone()) {
+                            read_agents_section(dir, &target, &mut remaining, &mut sections);
+                        }
+                    }
+                    _ => {
+                        sections.push(format!(
+                            "Scope: {}\n[Skipped AGENTS.md symlink: target must be a readable file inside the repository root.]",
+                            dir.display()
+                        ));
+                    }
                 }
-                sections.push(section);
             }
         }
         if dir == root {
@@ -577,10 +608,20 @@ mod tests {
         assert!(s.contains("Incomplete") && s.contains("inner") && s.len() < 18000);
         #[cfg(unix)]
         {
+            // Symlink inside the repository (e.g. AGENTS.md -> CLAUDE.md) is followed and deduplicated.
+            fs::remove_file(sub.join("AGENTS.md")).unwrap();
+            fs::write(sub.join("CLAUDE.md"), "claude rules").unwrap();
+            std::os::unix::fs::symlink(sub.join("CLAUDE.md"), sub.join("AGENTS.md")).unwrap();
+            let s = project_instructions(&sub);
+            assert!(s.contains("claude rules"), "{s}");
+
+            // Symlink pointing outside the repository root is skipped with a notice and never leaks content.
             fs::remove_file(sub.join("AGENTS.md")).unwrap();
             std::os::unix::fs::symlink(root.join("AGENTS.md"), sub.join("AGENTS.md")).unwrap();
             fs::write(sub.join(".git"), "gitdir: elsewhere").unwrap();
-            assert!(project_instructions(&sub).is_empty());
+            let outside = project_instructions(&sub);
+            assert!(outside.contains("Skipped AGENTS.md symlink"), "{outside}");
+            assert!(!outside.contains("界"), "{outside}");
         }
     }
 

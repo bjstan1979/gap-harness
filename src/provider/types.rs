@@ -112,6 +112,9 @@ pub struct AnthropicReplay {
     pub route: String,
     /// Signed blocks and text boundaries in stream order. Tool inputs live on ToolCall.
     pub blocks: Vec<Value>,
+    /// SHA-256 hex digest of the wire `(system, tools, prior_messages)` prefix that produced `blocks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

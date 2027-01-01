@@ -29,7 +29,7 @@ Individual path overrides take precedence over `GAP_HOME`, then platform default
 
 ## Project instructions
 
-At runtime creation, including for in-process subagents, Gap reads regular `AGENTS.md` files from the nearest Git root through the working directory. Outside Git it checks only the working directory. Closer guidance takes precedence and gets first use of the shared 16 KiB input budget. Symlink files are skipped. Incomplete reads include a notice. Restart the runtime to pick up changes. Content is included in the system prompt sent to the selected provider. Review unfamiliar repositories first.
+At runtime creation, including for in-process subagents, Gap reads `AGENTS.md` files from the nearest Git root through the working directory. Outside Git it checks only the working directory. Closer guidance takes precedence and gets first use of the shared 16 KiB input budget. Symlinks pointing inside the repository root (such as `AGENTS.md -> CLAUDE.md`) are followed and deduplicated; external or broken symlinks are skipped with a notice. Incomplete reads include a notice. Restart the runtime to pick up changes. Content is included in the system prompt sent to the selected provider. Review unfamiliar repositories first.
 
 ## Paths and providers
 

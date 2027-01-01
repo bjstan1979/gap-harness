@@ -908,9 +908,9 @@ impl AgentRuntime {
             // and tool-call parsers stay active; forbid tool use via tool_choice
             // and a transient tail instruction.
             if final_only {
-                messages.push(ChatMessage::user(
-                    "[Harness] Turn tool or time limit reached. No more tools are available. Give a final report with remaining uncertainty without calling any tools.",
-                ));
+                messages.push(ChatMessage::Harness {
+                    content: "[Harness] Turn tool or time limit reached. No more tools are available. Give a final report with remaining uncertainty without calling any tools.".into(),
+                });
             }
             // Commit the exact frame with the reply, not while preparing a retry.
             let call_budget = (!final_only).then(|| budget.call_budget()).flatten();

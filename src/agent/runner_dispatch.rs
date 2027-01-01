@@ -575,6 +575,28 @@ impl PreparedCall {
     }
 }
 
+const REDACTED_EDIT_HINT: &str = "\n[Harness] This file or error output matched a configured provider credential and was redacted as [REDACTED]. Do not match [REDACTED] in oldText; use line-based edits or edit outside the redacted lines.";
+
+fn value_contains_redacted(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains("[REDACTED]"),
+        Value::Array(items) => items.iter().any(value_contains_redacted),
+        Value::Object(map) => map.values().any(value_contains_redacted),
+        _ => false,
+    }
+}
+
+fn redact_tool_output(tool_name: &str, args: Option<&Value>, out: &mut ToolOutput) {
+    let redacted = crate::agent::secrets::redact(&mut out.content);
+    if tool_name == Tool::Edit.name()
+        && out.is_error
+        && (redacted || args.is_some_and(value_contains_redacted))
+        && !out.content.contains("was redacted as [REDACTED]")
+    {
+        out.content.push_str(REDACTED_EDIT_HINT);
+    }
+}
+
 struct AdmittedWave {
     decisions: Vec<Option<ToolAdmission>>,
     claimed: Vec<Option<EarlyTask>>,
@@ -1244,7 +1266,7 @@ impl AgentRuntime {
                                 )
                                 .await;
                             }
-                            crate::agent::secrets::redact(&mut out.content);
+                            redact_tool_output(&item.tc.name, item.parsed.as_ref().ok(), &mut out);
                             (idx, out)
                         }
                     })
@@ -1533,7 +1555,7 @@ impl AgentRuntime {
             ToolAdmission::Block { reason } => (blocked_tool_output(&reason), Vec::new()),
         };
 
-        crate::agent::secrets::redact(&mut out.content);
+        redact_tool_output(&item.tc.name, Some(&args), &mut out);
         let verify =
             item.tc.name == Tool::Edit.name() && !out.is_error && args["verify"].is_string();
         if item.tc.name == Tool::Edit.name() {
@@ -1625,7 +1647,7 @@ impl AgentRuntime {
             );
         }
         let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
-        crate::agent::secrets::redact(&mut out.content);
+        redact_tool_output(&item.tc.name, Some(&args), &mut out);
         emit_tool_end(event_tx, &self.telemetry, &item.tc, &out);
         if item.tc.name == Tool::Schedule.name() && !out.is_error {
             let _ = event_tx.send(AgentEvent::Alarms(self.alarms()));
