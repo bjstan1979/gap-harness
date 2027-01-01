@@ -1,0 +1,29 @@
+{
+  "id": "herdr-agent-state",
+  "api_version": 2,
+  "transport": "stdio",
+  "description": "Report gap-harness working/blocked/idle state and session ref to Herdr",
+  "modes": ["tui"],
+  "command": ["/usr/bin/node", "plugin.mjs"],
+  "windows_command": ["C:/Program Files/nodejs/node.exe", "plugin.mjs"],
+  "startup_timeout_ms": 5000,
+  "request_timeout_ms": 5000,
+  "env": {
+    "HERDR_ENV": "${ENV?:HERDR_ENV}",
+    "HERDR_SOCKET_PATH": "${ENV?:HERDR_SOCKET_PATH}",
+    "HERDR_PANE_ID": "${ENV?:HERDR_PANE_ID}"
+  },
+  "capabilities": {
+    "events": [
+      "session.start",
+      "before_turn",
+      "agent.settled",
+      "ui_prompt.start",
+      "ui_prompt.end",
+      "session.shutdown"
+    ],
+    "ui": [],
+    "tools": false,
+    "commands": false
+  }
+}

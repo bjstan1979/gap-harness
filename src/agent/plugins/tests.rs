@@ -1351,3 +1351,126 @@ plugin.run()
             .any(|v| v["kind"] == "effort" && v["payload"]["effort"] == "high")
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn herdr_agent_state_v2_round_trip() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let node = Path::new("/usr/bin/node");
+    if !node.is_file() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let dir = root.join("plugins/herdr-agent-state");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("plugin.json"),
+        include_str!("../../../plugins/herdr-agent-state/plugin.json"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("plugin.mjs"),
+        include_str!("../../../plugins/herdr-agent-state/plugin.mjs"),
+    )
+    .unwrap();
+
+    let sock_path = root.join("herdr.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let rx_log = Arc::clone(&received);
+    let server_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let rx_log = Arc::clone(&rx_log);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) > 0
+                    && let Ok(val) = serde_json::from_str::<Value>(line.trim())
+                {
+                    let id = val.get("id").cloned().unwrap_or(Value::Null);
+                    rx_log.lock().unwrap().push(val);
+                    let resp = json!({ "id": id, "result": { "ok": true } }).to_string() + "\n";
+                    let _ = w.write_all(resp.as_bytes()).await;
+                    let _ = w.flush().await;
+                }
+            });
+        }
+    });
+
+    fs::write(
+        root.join("plugins.json"),
+        json!({
+            "enabled": ["herdr-agent-state"],
+            "config": {
+                "herdr-agent-state": {
+                    "herdr_env": "1",
+                    "socket_path": sock_path.display().to_string(),
+                    "pane_id": "pane-99"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let host = Arc::new(PluginHost::with_root(
+        Some(root.to_path_buf()),
+        PluginMode::Tui,
+        PluginOptions::default(),
+        PluginUiSink::noop(),
+    ));
+    let ctx = sample_ctx(root);
+    host.start_session("startup", &ctx).await;
+    let snaps = host.snapshots();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].id, "herdr-agent-state");
+    assert_eq!(snaps[0].state, PluginRuntimeState::Running);
+
+    let turn = uuid::Uuid::new_v4();
+    let _ = host.on_before_turn(turn, &ctx, "hello").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    host.notify_ui_prompt_start("confirm", "Approve deploy?");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    host.notify_ui_prompt_end();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    host.dispatch_settled(SettledEvent {
+        turn_id: turn,
+        session_id: ctx.session_id.clone(),
+        status: RunStatus::Completed,
+        final_text: "done".into(),
+        outputs: Outputs::new(),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    host.shutdown_session("quit", Duration::from_secs(1)).await;
+    server_task.abort();
+
+    let events = received.lock().unwrap().clone();
+    assert!(events.iter().any(|e| {
+        e["method"] == "pane.report_agent_session"
+            && e["params"]["pane_id"] == "pane-99"
+            && e["params"]["agent"] == "gap-harness"
+            && e["params"]["session_start_source"] == "startup"
+            && e["params"]["resume_argv"] == json!(["gap-harness", "--session", "sess-test-1"])
+    }));
+    let states: Vec<&str> = events
+        .iter()
+        .filter(|e| e["method"] == "pane.report_agent")
+        .filter_map(|e| e["params"]["state"].as_str())
+        .collect();
+    assert!(states.contains(&"idle"), "states={states:?}");
+    assert!(states.contains(&"working"), "states={states:?}");
+    assert!(states.contains(&"blocked"), "states={states:?}");
+    assert_eq!(states.last().copied(), Some("idle"), "states={states:?}");
+    assert!(events.iter().any(|e| {
+        e["method"] == "pane.report_agent"
+            && e["params"]["state"] == "blocked"
+            && e["params"]["message"] == "Approve deploy?"
+            && e["params"]["resume_argv"] == json!(["gap-harness", "--session", "sess-test-1"])
+    }));
+}

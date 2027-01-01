@@ -61,6 +61,18 @@ Copy-Item -Recurse .\plugins\agent-speech-bridge "$root\plugins\"
 - Windows 使用用户目录下的 Python 3.11。解释器位置不同可修改已安装清单中的 `command` 或 `windows_command`。两端均调用 Windows 用户目录下的 `Tools/listen-hotkey/dist/listen_cli.py`。
 - 独立 Linux 无法直接访问 Windows 命名管道。可设置 `GAP_SPEECH_BRIDGE` 为本机兼容程序的绝对路径，支持 `speak --stdin --title gap-harness --client gap-harness`，读取 UTF-8，成功退出并返回 `{"ok":true}`。
 
+## 安装 Herdr Agent State 插件（v2）
+
+用于在 [Herdr](https://github.com/dnzzl/herdr) 终端中实时上报 `gap-harness` 会话引用、`resume_argv`（支持 Herdr 重启后自动 `gap-harness --session <id>` 恢复会话）与 `working` / `blocked` / `idle` 状态（非 Herdr 环境下自动静默跳过）：
+
+```bash
+root="${GAP_HOME:-$HOME}/.gap-harness"
+mkdir -p "$root/plugins"
+cp -R plugins/herdr-agent-state "$root/plugins/"
+```
+
+然后在 TUI 中运行 `/plugin enable herdr-agent-state`（或在 `$root/plugins.json` 的启用列表中加入 `"herdr-agent-state"`）。Linux/WSL 使用 `/usr/bin/node`，Windows 使用 `C:/Program Files/nodejs/node.exe` 并自动连接 `\\.\pipe\<HERDR_SOCKET_PATH>`。
+
 ## 开发插件
 
 ### v1 一次性钩子（`api_version: 1`）
