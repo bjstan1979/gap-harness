@@ -46,4 +46,35 @@ mod tests {
         let json = write.parameters["properties"].to_string();
         assert!(json.find("\"path\"").unwrap() < json.find("\"content\"").unwrap());
     }
+
+    #[test]
+    fn subagent_max_calls_schema_documents_live_defaults_and_batch_counting() {
+        use crate::agent::subagent::{
+            DEFAULT_EXPLORE_MAX_CALLS, DEFAULT_WORKER_MAX_CALLS, MAX_SUBAGENT_CALLS,
+        };
+        let specs = builtin_tool_specs();
+        let subagent = specs.iter().find(|t| t.name == "subagent").unwrap();
+        let top_desc = subagent.parameters["properties"]["max_calls"]["description"]
+            .as_str()
+            .expect("top-level subagent max_calls must have description");
+        let task_desc = subagent.parameters["properties"]["tasks"]["items"]["properties"]
+            ["max_calls"]["description"]
+            .as_str()
+            .expect("task-level subagent max_calls must have description");
+        for desc in [top_desc, task_desc] {
+            assert!(
+                desc.contains(&format!("explore {DEFAULT_EXPLORE_MAX_CALLS}")),
+                "{desc}"
+            );
+            assert!(
+                desc.contains(&format!("worker {DEFAULT_WORKER_MAX_CALLS}")),
+                "{desc}"
+            );
+            assert!(
+                desc.contains(&format!("max {MAX_SUBAGENT_CALLS}")),
+                "{desc}"
+            );
+            assert!(desc.to_ascii_lowercase().contains("batch"), "{desc}");
+        }
+    }
 }

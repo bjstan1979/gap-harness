@@ -43,9 +43,9 @@ mod worktree_cache;
 #[path = "worktree_merge.rs"]
 mod worktree_merge;
 
-const DEFAULT_EXPLORE_MAX_CALLS: u64 = 24;
-const DEFAULT_WORKER_MAX_CALLS: u64 = 60;
-const MAX_SUBAGENT_CALLS: u64 = 120;
+pub(crate) const DEFAULT_EXPLORE_MAX_CALLS: u64 = 80;
+pub(crate) const DEFAULT_WORKER_MAX_CALLS: u64 = 120;
+pub(crate) const MAX_SUBAGENT_CALLS: u64 = 300;
 const MAX_OUTLINE_FILES: usize = 8;
 const MAX_OUTLINE_TOTAL_CHARS: usize = 3_200;
 
@@ -227,6 +227,7 @@ struct SharedTaskDefaults {
     auto_merge: Option<bool>,
     context_files: Vec<String>,
     auto_context: Option<bool>,
+    max_calls: Option<u64>,
 }
 
 fn parse_one_spec(v: &Value, index: usize, shared: &SharedTaskDefaults) -> Result<SubagentSpec> {
@@ -334,6 +335,7 @@ fn parse_one_spec(v: &Value, index: usize, shared: &SharedTaskDefaults) -> Resul
         .or_else(|| v.get("maxCalls"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0)
+        .or(shared.max_calls)
         .unwrap_or(default_calls)
         .min(MAX_SUBAGENT_CALLS);
 
@@ -384,6 +386,11 @@ fn parse_batch(args: &Value) -> Result<ParsedBatch> {
         auto_merge: args.get("auto_merge").and_then(Value::as_bool),
         context_files: parse_string_list(args.get("context_files")),
         auto_context: args.get("auto_context").and_then(Value::as_bool),
+        max_calls: args
+            .get("max_calls")
+            .or_else(|| args.get("maxCalls"))
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0),
     };
     let specs = if let Some(arr) = args.get("tasks").and_then(Value::as_array) {
         ensure!(!arr.is_empty(), "subagent 'tasks' array cannot be empty");
@@ -1493,6 +1500,7 @@ async fn run_one_subagent(
         "elapsed_s": elapsed_s,
         "requests": requests,
         "tool_calls": tool_calls,
+        "max_calls": spec.max_calls,
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
         "cached_tokens": usage.cached_tokens,
@@ -2444,6 +2452,39 @@ mod tests {
         .specs;
         assert!(!specs[0].auto_context);
         assert!(specs[1].auto_context);
+    }
+
+    #[test]
+    fn max_calls_uses_role_defaults_inherits_top_level_and_clamps_to_ceiling() {
+        let explore = parse_batch(&json!({"prompt": "scan repo"})).unwrap().specs;
+        assert_eq!(explore[0].max_calls, DEFAULT_EXPLORE_MAX_CALLS);
+        assert_eq!(explore[0].max_calls, 80);
+
+        let worker = parse_batch(&json!({"prompt": "edit file", "mode": "worker"}))
+            .unwrap()
+            .specs;
+        assert_eq!(worker[0].max_calls, DEFAULT_WORKER_MAX_CALLS);
+        assert_eq!(worker[0].max_calls, 120);
+
+        let clamped = parse_batch(&json!({"prompt": "deep audit", "max_calls": 999}))
+            .unwrap()
+            .specs;
+        assert_eq!(clamped[0].max_calls, MAX_SUBAGENT_CALLS);
+        assert_eq!(clamped[0].max_calls, 300);
+
+        let batch = parse_batch(&json!({
+            "max_calls": 160,
+            "tasks": [
+                {"name": "inherit", "prompt": "a"},
+                {"name": "override", "prompt": "b", "max_calls": 45},
+                {"name": "clamped", "prompt": "c", "max_calls": 500}
+            ]
+        }))
+        .unwrap()
+        .specs;
+        assert_eq!(batch[0].max_calls, 160);
+        assert_eq!(batch[1].max_calls, 45);
+        assert_eq!(batch[2].max_calls, MAX_SUBAGENT_CALLS);
     }
 
     #[test]

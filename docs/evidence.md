@@ -35,6 +35,8 @@ Pending notices refer to check records by sequence. Rendering selects records st
 
 Headless time limits use a separate `[budget]` line. Gap reports the initial limit, changes of whole-minute bucket and changes of remaining seconds in the last 30 seconds. Clock updates alone do not repeat evidence. The cancellation deadline is independent of these notices.
 
+Bounded tool-call budgets (used by in-process subagents and `GAP_MAX_TURN_TOOL_CALLS`) also use `[budget]` lines in `<channels>`. Gap announces the initial cap (noting that each batched call counts), reports 50% and 25% crossings, and updates on every remaining-call decrease once the low-budget threshold is reached so the agent can prioritize critical work and wrap up before hitting the limit.
+
 ## Edit replies and file views
 
 The model can continue editing a file it just created or fully read and successfully edited. An external change, a formatter run by verification, or loss of the current view can require a fresh read for line edits. Unique `oldText` can locate text without an initial read. The editor still checks for stale views.

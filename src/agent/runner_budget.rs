@@ -73,6 +73,13 @@ impl TurnBudget {
         }
     }
 
+    pub(super) fn call_budget(&self) -> Option<crate::agent::channels::CallBudget> {
+        (self.max_calls > 0).then(|| crate::agent::channels::CallBudget {
+            remaining: self.remaining_calls(),
+            limit: self.max_calls,
+        })
+    }
+
     pub(super) fn spent(&self) -> bool {
         (self.max_calls > 0 && self.calls >= self.max_calls)
             || (self.deadline > 0 && chrono::Utc::now().timestamp() >= self.deadline)

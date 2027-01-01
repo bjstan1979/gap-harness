@@ -599,3 +599,40 @@ def scoped_constraints_reach_only_the_matching_agent(lab):
             assert ("EXPLORE_ONLY" in data) == (i == 1 and mode == "explore")
             styles = [s for s in ("GLOBAL_STYLE", "TEMP_STYLE", "WORKER_STYLE", "ROOT_STYLE") if s in data]
             assert styles == [expected if i == 1 else "ROOT_STYLE"], (mode, i, styles)
+
+
+@case
+def subagent_sees_remaining_call_budget_and_inherits_top_level_max_calls(lab):
+    (lab.wd / "a.txt").write_text("alpha\n")
+    (lab.wd / "b.txt").write_text("beta\n")
+    (lab.wd / "c.txt").write_text("gamma\n")
+    child_inputs = []
+
+    def reply():
+        body = lab.request.body
+        if parent_request(lab):
+            outputs = [m for m in body["input"] if m.get("type") == "function_call_output"]
+            if not outputs:
+                return [call("subagent", max_calls=5, tasks=[
+                    dict(name="audit", mode="explore", prompt="Read key files"),
+                ]), DONE]
+            return OK
+        child_inputs.append(body["input"])
+        step = len(child_inputs)
+        if step == 1:
+            return [call("read", path="a.txt"), call("read", path="b.txt"), DONE]
+        if step == 2:
+            return [call("read", path="c.txt"), DONE]
+        return [text("complete audit within budget"), DONE]
+
+    lab.run([reply] * 6, sid="subagent-budget")
+    assert len(child_inputs) == 3, len(child_inputs)
+    # Request 1 announces full budget; request 2 warns low (3/5 <= 4); request 3 updates low (2/5).
+    assert "Tool call budget: 5/5 remaining (each call in a batch counts)." in str(child_inputs[0])
+    assert "Tool call budget low: 3/5 remaining" in str(child_inputs[1])
+    assert "Tool call budget low: 2/5 remaining" in str(child_inputs[2])
+    # System/developer prefix stays identical across all child turns (cache safe).
+    assert child_inputs[0][0] == child_inputs[1][0] == child_inputs[2][0]
+    outcome = json.loads(lab.output())
+    assert outcome["status"] == "completed", outcome
+    assert outcome["max_calls"] == 5 and outcome["tool_calls"] == 3, outcome
