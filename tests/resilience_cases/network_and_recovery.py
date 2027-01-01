@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import base64
+import hashlib
 import json
 import os
 import re
@@ -14,6 +15,43 @@ import time
 from .harness import BINARY, DONE, OK, bash, call, case, text, wait_for
 
 # --- Network -----------------------------------------------------------------
+
+@case
+def codex_verbosity_catalog_and_override(lab):
+    model = 'gpt-6.2-sol'
+    extra = ['-m', model]
+    lab.run([OK], extra=extra)
+    assert lab.bodies[0]['text'] == {'verbosity': 'low'}
+    key = hashlib.sha256((lab.env['CODEX_BASE_URL'] + '\0acct_test').encode()).digest()
+    suffix = base64.urlsafe_b64encode(key).decode().rstrip('=')
+    cache = lab.home / '.gap-harness' / f'codex-verbosity-{suffix}.json'
+    cache.write_text(json.dumps({model: 'high', 'gpt-6.1-sol': None}))
+    lab.run([[call('subagent', prompt='look', mode='explore'), DONE], OK, OK], sid='child', extra=extra)
+    assert [b.get('text') for b in lab.bodies] == [{'verbosity': 'high'}] * 3
+    for i, (name, setting, expected) in enumerate([
+        (model, 'off', None), (model, 'medium', 'medium'), ('gpt-6.1-sol', '', None), ('unknown-model', '', None),
+    ]):
+        lab.run([OK], sid=f'override{i}', extra=['-m', name], GAP_VERBOSITY=setting)
+        assert lab.bodies[0].get('text') == ({'verbosity': expected} if expected else None)
+
+
+@case
+def codex_verbosity_rejection_before_output_only(lab):
+    error = {'type': 'error', 'error': {'type': 'invalid_request_error', 'param': 'text.verbosity',
+                                      'code': 'unsupported_parameter', 'message': 'Unsupported parameter'}}
+    for i, reject in enumerate([(400, json.dumps(error)), [error]]):
+        lab.run([reject, [bash('echo fine'), DONE], OK], sid=f'reject{i}', GAP_VERBOSITY='low')
+        assert ['text' in b for b in lab.bodies] == [True, False, False]
+    child = call('subagent', prompt='look', mode='explore', model='gpt-6.1-sol')
+    lab.run([[error], [child, DONE], OK, OK], sid='switch', extra=['-m', 'gpt-6.2-sol'])
+    assert [(b['model'], 'text' in b) for b in lab.bodies] == [
+        ('gpt-6.2-sol', True), ('gpt-6.2-sol', False), ('gpt-6.1-sol', True), ('gpt-6.2-sol', False),
+    ]
+    unrelated = {'error': {'type': 'invalid_request_error', 'message': 'Invalid verbosity report'}}
+    for i, reject in enumerate([(400, json.dumps(unrelated)), [text('partial'), error]]):
+        lab.run([reject], sid=f'stop{i}', expected=1, GAP_VERBOSITY='low')
+        assert len(lab.bodies) == 1
+
 
 @case
 def overloaded_and_gateway_statuses_are_retried(lab):

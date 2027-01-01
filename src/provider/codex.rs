@@ -198,12 +198,53 @@ pub fn parse_codex_quota(body: &Value) -> Option<AccountQuota> {
     })
 }
 
+#[derive(Debug)]
+struct VerbosityRefused;
+
+impl std::fmt::Display for VerbosityRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex rejected text.verbosity")
+    }
+}
+
+fn verbosity_refused(event: &Value) -> bool {
+    let error = event.pointer("/response/error").unwrap_or(&event["error"]);
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let unsupported = matches!(
+        error["code"].as_str(),
+        Some("unsupported_parameter" | "unknown_parameter")
+    );
+    let named = match error["param"].as_str() {
+        Some(param) => param == "text.verbosity",
+        None => message.contains("'text.verbosity'") || message.contains("\"text.verbosity\""),
+    };
+    named
+        && (unsupported
+            || (error["type"] == "invalid_request_error"
+                && (message.contains("unsupported parameter")
+                    || message.contains("not supported")
+                    || message.contains("unknown parameter"))))
+}
+
+fn extract_account(c: &OAuthEntry) -> Result<String> {
+    extract_chatgpt_account_id(&c.access)
+        .or_else(|| c.extra.get("accountId")?.as_str().map(str::to_owned))
+        .ok_or_else(|| anyhow!("Failed to extract chatgpt_account_id from Codex JWT"))
+}
+
+type Refusals = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(String, String)>>>;
+
 #[derive(Clone)]
 pub struct CodexProvider {
     base_url: String,
     pub(super) auth_store: AuthStore,
     http: reqwest::Client,
     ws_pool: CodexWsPool,
+    // Endpoint is fixed per provider; isolate by account and model within it.
+    refused_verbosity: Refusals,
 }
 
 impl CodexProvider {
@@ -224,6 +265,7 @@ impl CodexProvider {
             auth_store,
             http,
             ws_pool: CodexWsPool::new(),
+            refused_verbosity: Refusals::default(),
         })
     }
 
@@ -615,8 +657,42 @@ impl CodexProvider {
         tx: mpsc::UnboundedSender<StreamEvent>,
         probe: Option<&crate::provider::cache_trace::Probe>,
     ) -> Result<()> {
-        let (cred_key, mut cred) = self.ensure_fresh_cred().await?;
+        let auth = self.ensure_fresh_cred().await?;
+        let key = (extract_account(&auth.1)?, req.model.clone());
+        let refused = || {
+            self.refused_verbosity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
         let mut body = build_codex_responses_body(&req);
+        // Compaction has no tools and should not get a shorter summary.
+        let level = if req.tools.is_empty() || refused().contains(&key) {
+            None
+        } else {
+            efforts::verbosity(&self.base_url, &key.0, &key.1)
+        };
+        if let Some(level) = &level {
+            body["text"] = json!({"verbosity":level});
+        }
+        let result = self.stream_once(&req, auth, body, tx.clone(), probe).await;
+        if level.is_some() && result.as_ref().is_err_and(|e| e.is::<VerbosityRefused>()) {
+            refused().insert(key);
+            let auth = self.ensure_fresh_cred().await?;
+            return self
+                .stream_once(&req, auth, build_codex_responses_body(&req), tx, probe)
+                .await;
+        }
+        result
+    }
+
+    async fn stream_once(
+        &self,
+        req: &ChatRequest,
+        (cred_key, mut cred): (String, OAuthEntry),
+        mut body: Value,
+        tx: mpsc::UnboundedSender<StreamEvent>,
+        probe: Option<&crate::provider::cache_trace::Probe>,
+    ) -> Result<()> {
         if let Some(probe) = probe {
             probe.observe(&body);
         }
@@ -628,17 +704,6 @@ impl CodexProvider {
         let ws_pool_key = clamp_prompt_cache_key(&req.session_id);
         let cache_route_id = clamp_prompt_cache_key(req.effective_prompt_cache_key());
         let user_agent = codex_user_agent();
-
-        let extract_account = |c: &OAuthEntry| -> Result<String> {
-            extract_chatgpt_account_id(&c.access)
-                .or_else(|| {
-                    c.extra
-                        .get("accountId")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
-                .ok_or_else(|| anyhow!("Failed to extract chatgpt_account_id from Codex JWT"))
-        };
 
         let build_headers = |c: &OAuthEntry, client_request_id: &str| -> Result<HeaderMap> {
             let account_id = extract_account(c)?;
@@ -760,6 +825,14 @@ impl CodexProvider {
                 .await?;
         }
 
+        if resp.status().as_u16() == 400 && body.pointer("/text/verbosity").is_some() {
+            let text = resp.text().await.unwrap_or_default();
+            let err = anyhow!("HTTP 400 Bad Request: {text}");
+            if serde_json::from_str::<Value>(&text).is_ok_and(|v| verbosity_refused(&v)) {
+                return Err(err.context(VerbosityRefused));
+            }
+            return Err(err);
+        }
         let resp = super::check_status(resp).await?;
         let _ = tx.send(StreamEvent::Transport {
             name: "sse",

@@ -1,4 +1,4 @@
-// The live model list is account-specific. Persist only the ordered level names.
+// Persist only account-specific reasoning levels and output verbosity.
 use super::{AuthStore, DEFAULT_CODEX_BASE_URL, extract_chatgpt_account_id};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -6,13 +6,13 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 type Levels = BTreeMap<String, Vec<String>>;
 
-fn path(base: &str, account: &str) -> Option<PathBuf> {
+fn path(kind: &str, base: &str, account: &str) -> Option<PathBuf> {
     let key = Sha256::digest(format!("{}\0{account}", base.trim_end_matches('/')));
     let key = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, key);
     Some(
         crate::agent::home_dir()?
             .join(".gap-harness")
-            .join(format!("codex-efforts-{key}.json")),
+            .join(format!("codex-{kind}-{key}.json")),
     )
 }
 
@@ -23,7 +23,11 @@ fn current_path() -> Option<PathBuf> {
     let base = std::env::var("CODEX_BASE_URL")
         .ok()
         .filter(|v| !v.trim().is_empty());
-    path(base.as_deref().unwrap_or(DEFAULT_CODEX_BASE_URL), &id)
+    path(
+        "efforts",
+        base.as_deref().unwrap_or(DEFAULT_CODEX_BASE_URL),
+        &id,
+    )
 }
 
 pub(super) fn fresh() -> bool {
@@ -73,13 +77,68 @@ fn parse(items: &[Value]) -> Levels {
 }
 
 pub(super) fn save(base: &str, account: &str, items: &[Value]) {
+    let verbosity: BTreeMap<_, _> = items
+        .iter()
+        .filter_map(|item| {
+            let id = item
+                .get("slug")
+                .or_else(|| item.get("id"))?
+                .as_str()?
+                .trim();
+            let supported = item["support_verbosity"].as_bool()?;
+            let level = item["default_verbosity"]
+                .as_str()
+                .filter(|s| supported && valid_level(s));
+            Some((id, level))
+        })
+        .collect();
+    if let Some(p) = path("verbosity", base, account)
+        && let Ok(data) = serde_json::to_vec(&verbosity)
+    {
+        let _ = crate::agent::edit::atomic_write_checked(&p, &data, || Ok(()));
+    }
     let map = parse(items);
     if !map.is_empty()
-        && let Some(path) = path(base, account)
+        && let Some(path) = path("efforts", base, account)
         && let Ok(data) = serde_json::to_vec(&map)
     {
         let _ = crate::agent::edit::atomic_write_checked(&path, &data, || Ok(()));
     }
+}
+
+fn valid_level(s: &str) -> bool {
+    matches!(s, "low" | "medium" | "high")
+}
+
+pub(super) fn verbosity(base: &str, account: &str, model: &str) -> Option<String> {
+    if let Ok(value) = std::env::var("GAP_VERBOSITY") {
+        let value = value.trim().to_ascii_lowercase();
+        if value == "off" || valid_level(&value) {
+            return (value != "off").then_some(value);
+        }
+    }
+    let model = model.trim();
+    if let Some(p) = path("verbosity", base, account)
+        && let Ok(data) = std::fs::read(p)
+        && let Ok(mut levels) = serde_json::from_slice::<BTreeMap<String, Option<String>>>(&data)
+        && let Some(level) = levels.remove(model)
+    {
+        return level.filter(|s| valid_level(s));
+    }
+    // Only models confirmed by the Codex 0.180.0 catalog.
+    matches!(
+        model,
+        "gpt-6.3-astra"
+            | "gpt-6.2-astra"
+            | "gpt-6.2-sol"
+            | "gpt-6.1-terra"
+            | "gpt-6.1-sol"
+            | "gpt-6-astra"
+            | "gpt-6-sol"
+            | "gpt-6-luna"
+            | "gpt-5.6-luna"
+    )
+    .then(|| "low".into())
 }
 
 pub fn thinking_levels(model: &str) -> Vec<String> {

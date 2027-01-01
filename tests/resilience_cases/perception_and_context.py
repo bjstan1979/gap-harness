@@ -230,7 +230,8 @@ def upgraded_catalog_window_and_explicit_threshold(lab):
 def request_survives_compaction_verbatim(lab):
     prompt = "Audit the parser. " + "detail " * 2000 + "MIDDLE-RULE" + "detail " * 2000 + "FINAL-CONSTRAINT: never touch vendor/"
     plan = [[bash(f"echo step{i}"), DONE] for i in range(4)] + [[text("SUMMARY"), DONE], OK]
-    lab.run(plan, prompt=prompt, GAP_AUTO_COMPACT_TOKENS="1")
+    lab.run(plan, prompt=prompt, GAP_AUTO_COMPACT_TOKENS="1", GAP_VERBOSITY="low")
+    assert "text" not in lab.bodies[-2] and lab.bodies[-1]["text"] == {"verbosity": "low"}
     assert "SUMMARY" in str(lab.bodies[-1]["input"])
     for body in lab.bodies[-2:]:
         assert prompt in str(body["input"]), "original request shortened before or after compaction"

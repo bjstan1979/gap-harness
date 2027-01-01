@@ -252,6 +252,7 @@ pub(super) struct CodexStreamState {
     complete: bool,
     emitted_thinking: bool,
     tool_delta_seen: bool,
+    started: bool,
 }
 
 impl CodexStreamState {
@@ -268,6 +269,7 @@ impl CodexStreamState {
             complete: false,
             emitted_thinking: false,
             tool_delta_seen: false,
+            started: false,
         }
     }
 
@@ -279,6 +281,14 @@ impl CodexStreamState {
         tx: &mpsc::UnboundedSender<StreamEvent>,
     ) -> Result<bool> {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+        // Only a rejection before any output may restart the request.
+        if !self.started
+            && matches!(kind, "error" | "response.failed")
+            && super::verbosity_refused(v)
+        {
+            return Err(classify_codex_sse_error(v).context(super::VerbosityRefused));
+        }
+        self.started |= !matches!(kind, "response.created" | "response.in_progress");
         match kind {
             "response.created" | "response.in_progress" => {
                 if let Some(id) = v

@@ -179,6 +179,7 @@ Worker 专属设置中的 `parent`（不区分大小写）直接使用父模型�
 
 | 变量 | 默认值 | 作用 |
 | --- | --- | --- |
+| `GAP_VERBOSITY` | 跟随模型目录 | Codex 工具请求的 `text.verbosity`：`low`、`medium`、`high` 强制指定，`off` 不发送。默认按服务端和账号读取模型目录；缺失时仅对已核实的内置模型回退到 `low`。不影响压缩摘要。输出前明确拒绝该参数时去掉它重试一次，同一提供商实例为该账号和模型记住拒绝。 |
 | `GAP_CODEX_TRANSPORT` | auto | sse 或 http 选择 SSE，ws、websocket 或 websocket-cached 选择 WebSocket，其他值自动选择 |
 | `CODEX_BASE_URL` | https://chatgpt.com/backend-api | Codex 服务根地址，仅使用可信端点 |
 | `GAP_OAUTH_CALLBACK_HOST` | 127.0.0.1 | Codex 登录回调主机，未设置时尝试 PI_OAUTH_CALLBACK_HOST |
