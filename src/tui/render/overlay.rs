@@ -1090,11 +1090,22 @@ fn draw_plugin_dialog(
                 return;
             }
             let count_label = Some(format!("{}/{}", visible.len(), items.len()));
-            let body = draw_search(frame, inner, filter, "Filter options…", count_label, false, t);
+            let body = draw_search(
+                frame,
+                inner,
+                filter,
+                "Filter options…",
+                count_label,
+                false,
+                t,
+            );
             if visible.is_empty() {
                 frame.render_widget(
-                    Paragraph::new(Span::styled("  Nothing matches.", Style::default().fg(t.muted)))
-                        .style(Style::default().bg(t.overlay_bg)),
+                    Paragraph::new(Span::styled(
+                        "  Nothing matches.",
+                        Style::default().fg(t.muted),
+                    ))
+                    .style(Style::default().bg(t.overlay_bg)),
                     body,
                 );
                 return;
@@ -1155,14 +1166,18 @@ fn draw_plugin_dialog(
             }
             let display = if value.is_empty() {
                 Span::styled(
-                    format!("  {}", if placeholder.is_empty() { "Type response…" } else { placeholder }),
+                    format!(
+                        "  {}",
+                        if placeholder.is_empty() {
+                            "Type response…"
+                        } else {
+                            placeholder
+                        }
+                    ),
                     Style::default().fg(t.muted),
                 )
             } else {
-                Span::styled(
-                    format!("  {value}▏"),
-                    Style::default().fg(t.text_bright),
-                )
+                Span::styled(format!("  {value}▏"), Style::default().fg(t.text_bright))
             };
             frame.render_widget(
                 Paragraph::new(Line::from(display)).style(Style::default().bg(t.overlay_bg)),

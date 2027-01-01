@@ -769,9 +769,7 @@ fn handle_incoming(val: Value, ctx: &IncomingCtx) {
                         .ok()
                         .and_then(Result::ok)
                         .unwrap_or(PluginDialogResponse::Cancelled),
-                    None => reply_rx
-                        .await
-                        .unwrap_or(PluginDialogResponse::Cancelled),
+                    None => reply_rx.await.unwrap_or(PluginDialogResponse::Cancelled),
                 };
                 let result = match (method_owned.as_str(), response) {
                     ("ui/confirm", PluginDialogResponse::Confirmed(ok)) => {
@@ -820,7 +818,9 @@ fn handle_incoming(val: Value, ctx: &IncomingCtx) {
                 return;
             }
             let data = params.get("data").cloned().unwrap_or(Value::Null);
-            let encoded_len = serde_json::to_string(&data).map(|s| s.len()).unwrap_or(usize::MAX);
+            let encoded_len = serde_json::to_string(&data)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX);
             if encoded_len > MAX_ENTRY_DATA_BYTES {
                 reply_err(-32602, "entry data exceeds 64 KiB limit");
                 return;

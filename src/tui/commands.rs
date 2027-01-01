@@ -1435,8 +1435,9 @@ impl Frontend {
                     return Ok(());
                 }
                 if self.app.runtime_busy() {
-                    self.app
-                        .push_system("Cannot reload plugins while a turn is running; try again when idle.");
+                    self.app.push_system(
+                        "Cannot reload plugins while a turn is running; try again when idle.",
+                    );
                     return Ok(());
                 }
                 let pctx = {
@@ -1507,7 +1508,8 @@ impl Frontend {
                     self.app.plugin_widgets.clear();
                     self.plugins.reload(&pctx).await;
                     self.app.plugin_commands = self.plugins.commands();
-                    self.app.push_system(format!("Plugin {id} {op}d · active now"));
+                    self.app
+                        .push_system(format!("Plugin {id} {op}d · active now"));
                 } else {
                     self.app
                         .push_system(format!("Plugin {id} {op}d · run /plugin reload when idle"));

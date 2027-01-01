@@ -283,7 +283,12 @@ fn draw_plugin_widgets_strip(frame: &mut Frame, area: Rect, app: &AppState, t: &
         }
     }
     let title = if app.plugin_widgets.len() == 1 {
-        let key = app.plugin_widgets.keys().next().map(String::as_str).unwrap_or("plugin");
+        let key = app
+            .plugin_widgets
+            .keys()
+            .next()
+            .map(String::as_str)
+            .unwrap_or("plugin");
         format!(" ◆ {key} ")
     } else {
         format!(" ◆ Plugins ({}) ", app.plugin_widgets.len())

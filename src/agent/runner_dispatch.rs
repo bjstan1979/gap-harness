@@ -1302,7 +1302,8 @@ impl AgentRuntime {
                                 }
                                 (Ok(args), Some(ToolAdmission::Allow), None) => {
                                     let started = Instant::now();
-                                    let out = if is_root && plugins_ref.is_plugin_tool(&item.tc.name)
+                                    let out = if is_root
+                                        && plugins_ref.is_plugin_tool(&item.tc.name)
                                     {
                                         let ev_progress = event_tx.clone();
                                         let call_id_prog = item.tc.id.clone();

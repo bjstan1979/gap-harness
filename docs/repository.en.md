@@ -8,6 +8,7 @@ Start at `src/main.rs`. For runtime options and personal settings see [Configura
 |---|---|
 | Terminal UI, headless mode or editor integration | `src/tui/`, `src/headless.rs`, `src/acp.rs` |
 | Tools, sessions and subagents | `src/agent/`, plus `src/supervisor.rs` and `src/supervisor/` for worker supervision |
+| The `grep` tool | `src/agent/grep.rs`, with the matching engine in `crates/gap-search/` (`cargo test -p gap-search`) |
 | Prompts, checks and evidence | `src/gap/` and [Verification evidence](evidence.md) |
 | Models and settings | `src/provider/`, `src/config.rs`, `src/model_default.rs` and [Custom endpoints](custom-providers.en.md) |
 | Portable Windows builds | `src/windows_portable.rs` embeds `portable/` templates without replacing existing files. `build.rs` uses the icon in `assets/`. `.cargo/config.toml` selects the static MSVC runtime |

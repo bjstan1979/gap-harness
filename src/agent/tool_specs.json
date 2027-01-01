@@ -27,19 +27,19 @@
   },
   {
     "name": "grep",
-    "description": "Search UTF-8 files up to 8 MiB, respecting .gitignore.",
+    "description": "Search UTF-8 files up to 8 MiB, respecting .gitignore. `path:N=` is the enclosing definition.",
     "parameters": {
       "type": "object",
       "properties": {
-        "pattern": {"type": "string", "description": "Regex or literal"},
-        "path": {"type": "string", "description": "File or directory to search (default cwd)"},
-        "glob": {"type": "string", "description": "Optional filename glob filter, e.g. '*.rs'"},
+        "pattern": {"type": "string", "description": "PCRE-style regex or literal. \\n spans lines"},
+        "path": {"type": "string", "description": "File or directory (default cwd)"},
+        "glob": {"type": "string", "description": "Filename globs, e.g. '*.rs,!tests/**'"},
         "mode": {"type": "string", "enum": ["matches", "files", "count"], "description": "Default matches"},
         "case_insensitive": {"type": "boolean"},
         "literal": {"type": "boolean"},
-        "context": {"type": "integer", "description": "Context lines around matches (0..5)"},
-        "after": {"type": "integer", "description": "Lines after hits (0..40; max with context; 120 extra total)"},
-        "limit": {"type": "integer", "description": "Max matches/files (default 50, max 200)"}
+        "context": {"type": "integer", "description": "Lines around hits (0..5)"},
+        "after": {"type": "integer", "description": "Lines after hits (0..40; 120 extra total)"},
+        "limit": {"type": "integer", "description": "Default 50, max 200"}
       },
       "required": ["pattern"]
     }

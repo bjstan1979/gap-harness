@@ -100,7 +100,8 @@ impl AgentRuntime {
         } else {
             "auto"
         };
-        if self.subagent_mode == super::SubagentMode::Root && self.plugins.has_before_compact_hook() {
+        if self.subagent_mode == super::SubagentMode::Root && self.plugins.has_before_compact_hook()
+        {
             match self
                 .plugins
                 .on_session_before_compact(
@@ -116,7 +117,10 @@ impl AgentRuntime {
                 crate::agent::plugins::CompactBeforeOutcome::Cancel { reason } => {
                     bail!("Compaction cancelled by plugin: {reason}");
                 }
-                crate::agent::plugins::CompactBeforeOutcome::CustomSummary { plugin_id, summary } => {
+                crate::agent::plugins::CompactBeforeOutcome::CustomSummary {
+                    plugin_id,
+                    summary,
+                } => {
                     let kept_paths =
                         kept_tail_file_paths(&self.cwd, &self.session.entries, kept_from_index);
                     let _ = self.flush_plugin_entries();

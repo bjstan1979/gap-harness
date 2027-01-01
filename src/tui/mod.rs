@@ -1453,7 +1453,9 @@ impl Frontend {
                 list.selected = 0;
             }
             Some(Overlay::PluginDialog(app::PluginDialogState::Select {
-                filter, selected, ..
+                filter,
+                selected,
+                ..
             })) => {
                 filter.push_str(&text::one_line(&text));
                 *selected = 0;

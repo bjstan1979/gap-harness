@@ -2252,10 +2252,15 @@ fn plugin_commands_widgets_and_dialogs_render_and_handle_keys() {
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
     let confirm_view = buffer_text(&terminal);
     assert!(confirm_view.contains("Ship to prod"), "{confirm_view}");
-    let act = handle_key(&mut app, KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    let act = handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+    );
     assert!(matches!(
         act,
-        Some(KeyAction::ResolvePluginDialog(PluginDialogResponse::Confirmed(false)))
+        Some(KeyAction::ResolvePluginDialog(
+            PluginDialogResponse::Confirmed(false)
+        ))
     ));
 
     // Select dialog with filter
@@ -2267,7 +2272,10 @@ fn plugin_commands_widgets_and_dialogs_render_and_handle_keys() {
         filter: String::new(),
         deadline: None,
     }));
-    handle_key(&mut app, KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+    );
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
     let act = handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(
@@ -2283,7 +2291,10 @@ fn plugin_commands_widgets_and_dialogs_render_and_handle_keys() {
         value: "ok".into(),
         deadline: None,
     }));
-    handle_key(&mut app, KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE),
+    );
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
     let act = handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(

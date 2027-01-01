@@ -805,6 +805,9 @@ mod tests {
             .insert("herdr:state".into(), "watch:2".into());
         let (l1, _, _) = build_hud_lines(&app, 120);
         let text: String = l1.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(text.contains("watch:2"), "expected plugin status in HUD: {text}");
+        assert!(
+            text.contains("watch:2"),
+            "expected plugin status in HUD: {text}"
+        );
     }
 }

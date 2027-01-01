@@ -131,10 +131,7 @@ impl ToolFaceState {
         {
             out.push_str(&format!("- `{}`: {}\n", entry.name, entry.capability));
         }
-        for pt in plugin_tools
-            .iter()
-            .filter(|t| t.tier == ToolTier::Deferred)
-        {
+        for pt in plugin_tools.iter().filter(|t| t.tier == ToolTier::Deferred) {
             out.push_str(&format!("- `{}`: {}\n", pt.name, pt.prompt_snippet));
         }
         out
@@ -217,10 +214,7 @@ impl ToolFaceState {
                 .filter(|e| e.tier != ToolTier::Resident)
                 .map(|e| e.name)
                 .collect();
-            for pt in plugin_tools
-                .iter()
-                .filter(|t| t.tier != ToolTier::Resident)
-            {
+            for pt in plugin_tools.iter().filter(|t| t.tier != ToolTier::Resident) {
                 available.push(pt.name.as_str());
             }
             return format!(

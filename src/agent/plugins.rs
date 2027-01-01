@@ -717,10 +717,7 @@ pub fn set_enabled(root: &Path, id: &str, on: bool) -> Result<()> {
 
 fn validate_env_ref(key: &str, val: &str) -> Result<()> {
     ensure!(
-        !key.is_empty()
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
         "invalid env key '{key}'"
     );
     let inner = val
@@ -780,11 +777,7 @@ fn is_known_v2_event(name: &str) -> bool {
     )
 }
 
-fn merge_event_filter(
-    map: &mut EventFilterMap,
-    name: String,
-    tools: Option<BTreeSet<String>>,
-) {
+fn merge_event_filter(map: &mut EventFilterMap, name: String, tools: Option<BTreeSet<String>>) {
     match (map.get_mut(&name), tools) {
         (Some(existing), Some(new_set)) => {
             if let Some(cur) = existing {
@@ -2004,7 +1997,10 @@ impl PluginHost {
             logs,
         } in targets
         {
-            match client.call("event/before_turn", params.clone(), timeout).await {
+            match client
+                .call("event/before_turn", params.clone(), timeout)
+                .await
+            {
                 Ok(val) => {
                     if let Some(sections) = val.get("prompt_sections").and_then(Value::as_array) {
                         let mut bytes_used = 0usize;
@@ -2776,7 +2772,11 @@ impl PluginHost {
         for target in targets {
             match target
                 .client
-                .call("event/session_before_compact", params.clone(), target.timeout)
+                .call(
+                    "event/session_before_compact",
+                    params.clone(),
+                    target.timeout,
+                )
                 .await
             {
                 Ok(val) => {
@@ -2867,7 +2867,9 @@ impl PluginHost {
             "from_plugin": from_plugin,
         });
         for target in targets {
-            let _ = target.client.notify("event/session_compacted", params.clone());
+            let _ = target
+                .client
+                .notify("event/session_compacted", params.clone());
         }
     }
 

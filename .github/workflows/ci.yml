@@ -16,12 +16,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y tmux bubblewrap
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
       - run: python3 -B -m unittest discover -s evals
       - run: python3 -B evals/bench.py --check-tasks
       - run: python3 -B -m evals.engineering --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
       - run: cargo build --release --locked
       - name: Check edit planning, recovery and concurrent writes
         run: |
@@ -47,8 +47,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
       - run: cargo build --release --locked
       # The native smoke test: headless turns through the real shell launcher
       # (Git Bash is preinstalled on the runner) and a bg_task round trip.
@@ -69,7 +69,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo build --locked
-      - run: cargo test --locked
+      - run: cargo test --locked --workspace
 
   msrv:
     runs-on: ubuntu-latest
@@ -80,7 +80,7 @@ jobs:
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["rust-version"])')
           rustup toolchain install "$version" --profile minimal
-          cargo +"$version" check --locked --all-targets
+          cargo +"$version" check --locked --workspace --all-targets
 
   audit:
     runs-on: ubuntu-latest

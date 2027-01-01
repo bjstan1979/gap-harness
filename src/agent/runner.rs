@@ -577,7 +577,8 @@ impl AgentRuntime {
             .into_iter()
             .filter(|t| {
                 if self.subagent_mode == SubagentMode::Root {
-                    self.tool_face.is_on_wire_with_plugins(&t.name, &plugin_tools)
+                    self.tool_face
+                        .is_on_wire_with_plugins(&t.name, &plugin_tools)
                         && self.is_tool_allowed(&t.name)
                 } else {
                     self.is_tool_allowed(&t.name)
@@ -714,7 +715,10 @@ impl AgentRuntime {
         }
         let mut plugin_guidelines = Vec::new();
         for pt in &plugin_tools {
-            if self.tool_face.is_on_wire_with_plugins(&pt.name, &plugin_tools) {
+            if self
+                .tool_face
+                .is_on_wire_with_plugins(&pt.name, &plugin_tools)
+            {
                 plugin_guidelines.extend(pt.prompt_guidelines.iter().cloned());
             }
         }

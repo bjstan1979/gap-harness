@@ -8,7 +8,11 @@ repository = "https://github.com/bjstan1979/gap-harness"
 readme = "README.md"
 description = "Minimal standalone Rust coding-agent harness built natively around pi-gap epistemic discipline"
 
+[workspace]
+members = ["crates/gap-search"]
+
 [dependencies]
+gap-search = { path = "crates/gap-search" }
 anyhow = "1.0"
 base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
@@ -21,6 +25,7 @@ futures = "0.3"
 globset = "0.4"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+memchr = "2"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 regex = "1.13"

@@ -8,6 +8,7 @@
 | --- | --- |
 | 调整交互界面、无界面运行或编辑器接入 | `src/tui/`、`src/headless.rs`、`src/acp.rs` |
 | 修改工具执行、会话和子任务 | `src/agent/`，进程监管另见 `src/supervisor.rs` 和 `src/supervisor/` |
+| 修改 `grep` | 工具在 `src/agent/grep.rs`，匹配引擎在 `crates/gap-search/`，用 `cargo test -p gap-search` 单独测试 |
 | 修改提示词、执行检查或测试证据跟踪 | `src/gap/` 和[证据模型](evidence.zh-CN.md) |
 | 接入模型或调整配置 | `src/provider/`、`src/config.rs`、`src/model_default.rs` 和[自定义端点](custom-providers.md) |
 | 修改 Windows 便携版 | `src/windows_portable.rs` 编入 `portable/` 中的初始模板，已有文件会保留。`build.rs` 使用 `assets/` 下的图标，`.cargo/config.toml` 设置 MSVC 静态运行库 |

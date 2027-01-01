@@ -186,6 +186,15 @@ python3 evals/cache_report.py events.jsonl
 - `read(mode="outline")` 提取文件或目录中的声明与行号。单文件超过 512 KiB 或语言不受支持时，回退到逐行提取。
 - `grep(mode="symbols", pattern="^run$")` 按声明名称查找并跳过调用点。单文件上限为 512 KiB，累计上限为 32 MiB。
 
+`grep` 的引擎在 [`crates/gap-search`](crates/gap-search/README.md)：
+
+- **语法**：支持环视、反向引用、原子组和占有量词。环视按线性时间执行，反向引用和原子组有步数上限，未能判定的行会注明。完全不是正则的文本（如 `foo(`）按字面搜索并注明。
+- **跨行**：模式中写明 `\n`、`[\s\S]` 或 `(?s)` 时跨行匹配，兼容 CRLF。
+- **超出 `limit`**：名额在文件之间轮流分配，并报告总命中数、未显示完的文件和标识符的定义位置。
+- **归属**：命中不超过 20 处时，`path:N= 签名` 标出所在的定义，无法确定时省略。长行截取命中附近的内容。
+- **未命中**：附带其他读法的结果，例如 `\|` 当作“或”、忽略大小写、代码被折行。
+- **`glob`**：可用逗号分隔多个模式，`!` 开头表示排除，含目录的模式也可以从工作目录写起。
+
 `grep` 可传 `after: 15` 直接查看命中行后的 15 行（每处最多 40 行，与 `context` 取较大值，整次搜索最多额外展示 120 行）。按行编辑仍需用 `read` 获取最新内容。
 
 比较同等验收标准下成功任务的 `telemetry.parent_requests`；用 `parent_solo_requests / parent_tool_requests` 看单工具轮次占比，用 `parent_tool_calls` 看工具调用总量。
@@ -417,9 +426,9 @@ git diff | gap-harness -p -
 ## 测试
 
 ```bash
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 
 # 端到端与终端回归（需 Python 3、tmux 和 Git，使用临时 HOME）
 cargo build --release --locked

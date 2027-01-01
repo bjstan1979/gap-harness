@@ -84,7 +84,13 @@ async fn management_persists_array_and_object_config_with_fault_isolation() {
     let mut prompt = String::new();
     host.append_prompt(&mut prompt);
     assert!(prompt.contains("<gap-speech>"));
-    assert!(notices.lock().unwrap().iter().any(|m| m.contains("broken-a")));
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("broken-a"))
+    );
 
     set_enabled(root, id, false).unwrap();
     let cfg2 = read_plugins_config(root).unwrap();
@@ -165,7 +171,10 @@ async fn live_and_saved_match_across_every_split_and_never_stall_mid_stream() {
     let chunk1 = f.push("Intro\n<gap-speech>example</gap-speech>".into());
     assert_eq!(chunk1, "Intro");
     let chunk2 = f.push("\nContinuing answer ".into());
-    assert_eq!(chunk2, "\n<gap-speech>example</gap-speech>\nContinuing answer ");
+    assert_eq!(
+        chunk2,
+        "\n<gap-speech>example</gap-speech>\nContinuing answer "
+    );
     let chunk3 = f.push("more live tokens".into());
     assert_eq!(chunk3, "more live tokens");
     assert_eq!(f.finish(&host), "");
@@ -393,9 +402,11 @@ for raw in sys.stdin:
     assert!(methods.contains(&"event/agent_settled"));
     assert!(methods.contains(&"event/session_shutdown"));
     assert!(methods.contains(&"shutdown"));
-    assert!(recorded.iter().any(|v| {
-        v["method"] == "event/session_start" && v["params"]["reason"] == "reload"
-    }));
+    assert!(
+        recorded
+            .iter()
+            .any(|v| { v["method"] == "event/session_start" && v["params"]["reason"] == "reload" })
+    );
     assert!(recorded.iter().any(|v| {
         v["method"] == "event/agent_settled" && v["params"]["final_text"] == "All done."
     }));
@@ -725,7 +736,8 @@ for raw in sys.stdin:
     let roster = crate::agent::tool_face::ToolFaceState::render_roster_with_plugins(&ptools);
     assert!(roster.contains("`demo_echo`"));
     let all_specs: Vec<ToolSpec> = ptools.iter().map(PluginToolDef::to_tool_spec).collect();
-    let search_out = face.execute_search_with_plugins(&json!({"query": "echo"}), &all_specs, &ptools);
+    let search_out =
+        face.execute_search_with_plugins(&json!({"query": "echo"}), &all_specs, &ptools);
     assert!(search_out.contains("demo_echo"));
     assert!(face.is_on_wire_with_plugins("demo_echo", &ptools));
 
@@ -733,7 +745,11 @@ for raw in sys.stdin:
     let cmds = host.commands();
     assert!(cmds.iter().any(|c| c.invoked_name == "/help:2"));
     assert!(cmds.iter().any(|c| c.invoked_name == "/greet"));
-    let cmd_out = host.execute_command("/greet", "go", &ctx).await.unwrap().unwrap();
+    let cmd_out = host
+        .execute_command("/greet", "go", &ctx)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(cmd_out.notice.as_deref(), Some("Hi go"));
     assert_eq!(cmd_out.prompt.as_deref(), Some("follow up"));
 
@@ -758,15 +774,25 @@ for raw in sys.stdin:
     // tool.before_call blocks rm -rf with terminate=true, patches demo_echo input.
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     assert_eq!(
-        host.on_tool_before_call("c1", "bash", json!({"command": "rm -rf /"}), cancel_rx.clone())
-            .await,
+        host.on_tool_before_call(
+            "c1",
+            "bash",
+            json!({"command": "rm -rf /"}),
+            cancel_rx.clone()
+        )
+        .await,
         ToolBeforeCallOutcome::Block {
             reason: "dangerous rm".into(),
             terminate: true,
         }
     );
     let patched = match host
-        .on_tool_before_call("c2", "demo_echo", json!({"text": "patchme"}), cancel_rx.clone())
+        .on_tool_before_call(
+            "c2",
+            "demo_echo",
+            json!({"text": "patchme"}),
+            cancel_rx.clone(),
+        )
         .await
     {
         ToolBeforeCallOutcome::Allow { input } => input,
@@ -785,11 +811,15 @@ for raw in sys.stdin:
         .unwrap();
     assert_eq!(outcome.output.content, "echo:patched!");
     assert!(!outcome.terminate);
-    assert!(progress_seen.lock().unwrap().iter().any(|p| p == "working..."));
-
-    outcome.output.process = Some(
-        serde_json::from_value(json!({ "exit_code": 0 })).unwrap(),
+    assert!(
+        progress_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "working...")
     );
+
+    outcome.output.process = Some(serde_json::from_value(json!({ "exit_code": 0 })).unwrap());
     host.on_tool_after_result("c2", "demo_echo", &patched, &mut outcome.output)
         .await;
     assert_eq!(outcome.output.content, "echo:patched!|wrapped");
@@ -832,7 +862,10 @@ for raw in sys.stdin:
     // 8. Widgets were set and are automatically cleared on shutdown.
     host.shutdown_session("quit", Duration::from_secs(1)).await;
     let w = widgets.lock().unwrap().clone();
-    assert!(w.iter().any(|(k, l)| k == "phase2-demo:box" && l.as_deref() == Some(&["Ready line 1".to_string()][..])));
+    assert!(
+        w.iter().any(|(k, l)| k == "phase2-demo:box"
+            && l.as_deref() == Some(&["Ready line 1".to_string()][..]))
+    );
     assert!(w.iter().any(|(k, l)| k == "phase2-demo:box" && l.is_none()));
 }
 
@@ -1031,7 +1064,13 @@ plugin.run()
     // 1. Session persistence via SDK + real SessionStore round-trip (excluded from LLM transcript!).
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let r1 = host
-        .execute_tool("t1", "remember", &json!({"value": "alpha"}), cancel_rx.clone(), |_| {})
+        .execute_tool(
+            "t1",
+            "remember",
+            &json!({"value": "alpha"}),
+            cancel_rx.clone(),
+            |_| {},
+        )
         .await
         .unwrap();
     assert_eq!(r1.output.content, r#"["alpha"]"#);
@@ -1069,18 +1108,30 @@ plugin.run()
     host2.hydrate_session_entries(&reopened.entries);
     host2.start_session("resume", &ctx).await;
     let r2 = host2
-        .execute_tool("t2", "remember", &json!({"value": "beta"}), cancel_rx, |_| {})
+        .execute_tool(
+            "t2",
+            "remember",
+            &json!({"value": "beta"}),
+            cancel_rx,
+            |_| {},
+        )
         .await
         .unwrap();
     assert_eq!(r2.output.content, r#"["alpha", "beta"]"#);
     host2.shutdown_session("quit", Duration::from_secs(1)).await;
 
     // 2. Async wake-up via agent/send_message (next_turn vs follow_up trigger).
-    host.execute_command("/wake", "next", &ctx).await.unwrap().unwrap();
+    host.execute_command("/wake", "next", &ctx)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(host.take_next_turn_messages(), vec!["queued for next turn"]);
     assert!(sent_msgs.lock().unwrap().is_empty());
 
-    host.execute_command("/wake", "now", &ctx).await.unwrap().unwrap();
+    host.execute_command("/wake", "now", &ctx)
+        .await
+        .unwrap()
+        .unwrap();
     let msgs = sent_msgs.lock().unwrap().clone();
     assert_eq!(msgs.len(), 1);
     assert_eq!(msgs[0].content, "wake:now");
@@ -1092,7 +1143,10 @@ plugin.run()
         .on_turn_before_settle(uuid::Uuid::new_v4(), &ctx, "UNFINISHED draft", 0)
         .await;
     assert!(settle1.continue_turn);
-    assert_eq!(settle1.message.as_deref(), Some("Please finish the checklist."));
+    assert_eq!(
+        settle1.message.as_deref(),
+        Some("Please finish the checklist.")
+    );
     let settle_capped = host
         .on_turn_before_settle(
             uuid::Uuid::new_v4(),
@@ -1132,7 +1186,9 @@ plugin.run()
         .on_context_transform(vec![ChatMessage::user("orig")])
         .await;
     assert_eq!(projected.len(), 2);
-    assert!(matches!(&projected[1], ChatMessage::User { content, .. } if content == "[projected by plugin]"));
+    assert!(
+        matches!(&projected[1], ChatMessage::User { content, .. } if content == "[projected by plugin]")
+    );
 
     // 6. model.changed & effort.changed notifications.
     host.notify_model_changed("codex", "gpt-5.4", Some("codebuddy"), Some("hy4"));
@@ -1145,7 +1201,19 @@ plugin.run()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert!(logged.iter().any(|v| v["kind"] == "compacted" && v["payload"]["from_plugin"] == true));
-    assert!(logged.iter().any(|v| v["kind"] == "model" && v["payload"]["model"] == "gpt-5.4"));
-    assert!(logged.iter().any(|v| v["kind"] == "effort" && v["payload"]["effort"] == "high"));
+    assert!(
+        logged
+            .iter()
+            .any(|v| v["kind"] == "compacted" && v["payload"]["from_plugin"] == true)
+    );
+    assert!(
+        logged
+            .iter()
+            .any(|v| v["kind"] == "model" && v["payload"]["model"] == "gpt-5.4")
+    );
+    assert!(
+        logged
+            .iter()
+            .any(|v| v["kind"] == "effort" && v["payload"]["effort"] == "high")
+    );
 }

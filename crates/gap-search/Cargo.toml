@@ -1,0 +1,20 @@
+[package]
+name = "gap-search"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91.0"
+license = "MIT"
+publish = false
+description = "Line-oriented code search for coding agents: PCRE-style patterns with bounded execution"
+
+# Every dependency is already part of the `regex` crate that gap-harness uses.
+[dependencies]
+memchr = "2"
+regex-automata = { version = "0.4", default-features = false, features = [
+    "std", "syntax", "meta", "nfa-pikevm", "nfa-backtrack", "dfa-onepass",
+    "hybrid", "perf-inline", "perf-literal", "unicode",
+] }
+regex-syntax = "0.8"
+
+[lints.clippy]
+collapsible_if = "allow"

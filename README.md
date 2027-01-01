@@ -93,6 +93,7 @@ Deferred tools (`glob`, `history_ref`, `web_fetch`, `web_search`, `skill`, `mcp_
 ### Navigation, editing, and verification
 
 - **Navigation** uses three tools. Call `repo_map` without `path` for the module layout or pass a file or directory to see declarations and line numbers. The model sees `path`, `offset`, and `limit` for `read`, which handles text, images, and directory summaries. For `grep`, the available modes are `matches` (default), `files`, and `count`. Use `after` for trailing context. Results flag skipped or unsearched files.
+- **Search** with `grep` accepts lookaround, backreferences, atomic groups and possessive quantifiers ([engine](crates/gap-search/README.md)). Execution is bounded and undecided lines are reported. A pattern that names `\n` or uses `(?s)` matches across lines. Over the limit, hits are shared between files and the result gives totals and definitions. `path:N=` lines name the enclosing definition. A miss lists other readings that do match. `glob` takes comma-separated patterns, with `!` to exclude.
 - **Compatibility** with older calls is preserved at runtime. The schemas sent to the model omit `read(mode="outline")` and `grep(mode="symbols")`. The former extracts declarations from files or directories, falling back to line-based scanning above 512 KiB per file. The latter matches declaration names by regex (512 KiB per file, 32 MiB total).
 - **`write`**: Create one UTF-8 file or replace a fully read file (≤16 KiB and ≤120 lines, or ≤400 lines if session-created). Codex uses a raw custom tool by default; `GAP_RAW_WRITE=0` selects the JSON `path` + `content` interface used by other providers. Verify separately with `bash`. Writes and patches are separate operations, not a single transaction.
 - **High-precision `edit`**: Patch existing files only. Use `edits` (`oldText` with optional `nearLine`, or freshly read line coordinates) for targeted patches, and `files` for up to 20 files preflight-validated before writing.
@@ -130,9 +131,9 @@ Deferred tools (`glob`, `history_ref`, `web_fetch`, `web_search`, `skill`, `mcp_
 Source builds require Rust 1.91.0 or later. CI checks the declared minimum, runs macOS builds and tests, and audits Cargo.lock with `cargo audit`. Release packages currently target Linux and Windows.
 
 ```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 cargo build --release --locked
 python3 -B tests/smoke.py
 ```
