@@ -120,6 +120,13 @@ impl Pattern {
             source
         };
         let names_cr = names_character(source, '\r');
+        let mixed;
+        let source = if names_cr && !options.literal {
+            mixed = expand_implicit_lf(source);
+            mixed.as_ref()
+        } else {
+            source
+        };
         let parse = |multi_line| {
             regex_syntax::ParserBuilder::new()
                 .case_insensitive(options.ignore_case)
@@ -553,56 +560,96 @@ fn build(hir: &Hir) -> Result<meta::Regex, CompileError> {
         .map_err(|e| CompileError::new(ErrorKind::TooLarge, e.to_string()))
 }
 
-/// Detect explicitly spelled control characters, skipping escaped backslashes.
-fn names_character(source: &str, target: char) -> bool {
+/// Visit explicit CR/LF atoms, skipping escaped backslashes and negated classes.
+fn line_atoms(source: &str, mut visit: impl FnMut(char, Range<usize>, bool) -> bool) -> bool {
     let mut chars = source.chars();
-    let mut excluded_depth = 0usize;
+    let mut depth = 0usize;
+    let mut excluded = None;
     while let Some(c) = chars.next() {
-        // A CR excluded by [^\r\n] must not disable LF-to-CRLF matching.
-        if excluded_depth != 0 {
-            match c {
-                '\\' => {
-                    chars.next();
+        let start = source.len() - chars.as_str().len() - c.len_utf8();
+        let ch = match c {
+            '[' => {
+                depth += 1;
+                if excluded.is_none() && chars.as_str().starts_with('^') {
+                    excluded = Some(depth);
                 }
-                '[' => excluded_depth += 1,
-                ']' => excluded_depth -= 1,
-                _ => {}
+                continue;
             }
-            continue;
-        }
-        if c == '[' && chars.as_str().starts_with('^') {
-            excluded_depth = 1;
-            continue;
-        }
-        if c == target {
-            return true;
-        }
-        if c != '\\' {
-            continue;
-        }
-        match chars.next() {
-            Some('r') if target == '\r' => return true,
-            Some('n') if target == '\n' => return true,
-            Some(kind @ ('x' | 'u' | 'U')) => {
-                let rest = chars.as_str();
-                let digits = if let Some(rest) = rest.strip_prefix('{') {
-                    rest.split('}').next().unwrap_or("")
-                } else {
-                    let n = match kind {
-                        'x' => 2,
-                        'u' => 4,
-                        _ => 8,
+            ']' => {
+                if excluded == Some(depth) {
+                    excluded = None;
+                }
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            '\r' | '\n' => c,
+            '\\' => match chars.next() {
+                Some('r') => '\r',
+                Some('n') => '\n',
+                Some(kind @ ('x' | 'u' | 'U')) => {
+                    let rest = chars.as_str();
+                    let (digits, width) = if let Some(body) = rest.strip_prefix('{') {
+                        let Some((digits, _)) = body.split_once('}') else {
+                            continue;
+                        };
+                        (digits, digits.len() + 2)
+                    } else {
+                        let n = match kind {
+                            'x' => 2,
+                            'u' => 4,
+                            _ => 8,
+                        };
+                        (rest.get(..n).unwrap_or(""), n)
                     };
-                    rest.get(..n).unwrap_or("")
-                };
-                if u32::from_str_radix(digits, 16).ok() == Some(target as u32) {
-                    return true;
+                    let ch = match u32::from_str_radix(digits, 16) {
+                        Ok(10) => '\n',
+                        Ok(13) => '\r',
+                        _ => continue,
+                    };
+                    chars = rest[width..].chars();
+                    ch
                 }
-            }
-            _ => {}
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if excluded.is_none() && visit(ch, start..source.len() - chars.as_str().len(), depth != 0) {
+            return true;
         }
     }
     false
+}
+
+fn names_character(source: &str, target: char) -> bool {
+    line_atoms(source, |ch, _, _| ch == target)
+}
+
+/// Explicit CR requires raw input. Make other LF atoms accept either line
+/// ending locally, preserving quantifier scope and capture numbering.
+fn expand_implicit_lf(source: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut cr_end = None;
+    line_atoms(source, |ch, span, in_class| {
+        if in_class {
+            return false;
+        }
+        if ch == '\r' {
+            cr_end = Some(span.end);
+        } else if !cr_end
+            .is_some_and(|end| matches!(&source[end..span.start], "" | "?" | "*" | "+"))
+        {
+            out.push_str(&source[copied..span.start]);
+            out.push_str(r"(?:\r?\n)");
+            copied = span.end;
+        }
+        false
+    });
+    if copied == 0 {
+        return source.into();
+    }
+    out.push_str(&source[copied..]);
+    out.into()
 }
 
 /// The pattern can only mean a match across lines: it contains `\n` or a

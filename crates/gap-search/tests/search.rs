@@ -203,6 +203,24 @@ fn explicitly_named_crlf_is_not_normalized_away() {
 }
 
 #[test]
+fn mixed_line_endings_are_matched_per_branch() {
+    let text = "a\r\nb!\nc\r\nd!\na\nb!\nc\nd!";
+    for source in [
+        r"a\r\nb|c\nd",
+        r"(?:c\nd|a\r\nb)(?=!)",
+        r"a\x0d\x0ab|c\x0ad",
+        "a\r\nb|c\nd",
+    ] {
+        assert_eq!(lines(&pattern(source), text), [0, 2, 6], "{source:?}");
+    }
+    let p = pattern(r"a\r\nb\nc");
+    assert_eq!(lines(&p, "a\r\nb\r\nc"), [0]);
+    assert!(lines(&p, "a\nb\r\nc").is_empty());
+    assert!(lines(&p, "a\r\r\nb\nc").is_empty());
+    assert!(lines(&pattern(r"a\r\nb|c\\nd"), "c\r\nd").is_empty());
+}
+
+#[test]
 fn errors_tell_typos_from_missing_features() {
     for (source, kind) in [
         ("foo(", ErrorKind::Syntax),

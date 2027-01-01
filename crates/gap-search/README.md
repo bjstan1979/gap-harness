@@ -17,6 +17,8 @@ candidate lines at full speed. The exact engine decides only those.
   groups, `\G` and `\X` are reported as unsupported.
 - A pattern that names a line break (`\n`, `[\s\S]`, `.` under `(?s)`) matches
   across lines, also over CRLF. `\s` and `[^x]` alone stay within a line.
+  In `a\r\nb|c\nd`, the first branch requires CRLF; the second accepts LF or
+  CRLF. The same distinction applies within a sequence such as `a\r\nb\nc`.
 - `variants` lists other readings of a pattern to explain a miss.
 
 Choosing an engine by pattern features, scanning for literals first and
