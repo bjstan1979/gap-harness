@@ -349,7 +349,7 @@ async fn run_single_ws_turn(
         name: "ws",
         delta: Some(frame.get("previous_response_id").is_some()),
     });
-    let mut state = CodexStreamState::new(model);
+    let mut state = CodexStreamState::new(model, super::write::offered(frame));
     let mut events_emitted = false;
 
     // Only diagnostic runs send control frames. Never wait for a Pong before reading data.
@@ -577,6 +577,40 @@ mod tests {
     }
 
     #[test]
+    fn raw_write_continuation_sends_only_the_result() {
+        let body = json!({"tools":[super::super::write::spec()],"input":[]});
+        let (frame, _) = build_ws_request_frame(&body, None);
+        let mut state = CodexStreamState::new("gpt-6.2-sol", super::super::write::offered(&frame));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let item = json!({"type":"custom_tool_call","id":"ctc_1","call_id":"call_1",
+            "name":"write","status":"completed","input":"*** File: x\nfirst\r\nlast"});
+        state
+            .handle_event(
+                &json!({"type":"response.output_item.done","item":item}),
+                &tx,
+            )
+            .unwrap();
+        state
+            .handle_event(
+                &json!({"type":"response.completed","response":{"id":"resp_1"}}),
+                &tx,
+            )
+            .unwrap();
+        let completed = state.finish(&tx, "incomplete").unwrap();
+        let mut next = body.clone();
+        let result = json!({"type":"custom_tool_call_output","call_id":"call_1","output":"ok"});
+        next["input"] = json!([item, result]);
+        let cont = WsContinuation {
+            last_request_body: body,
+            last_response_id: "resp_1".into(),
+            last_response_items: completed.replayed_output_items,
+        };
+        let (frame, delta) = build_ws_request_frame(&next, Some(&cont));
+        assert!(delta);
+        assert_eq!(frame["input"], json!([result]));
+    }
+
+    #[test]
     fn builds_delta_continuation_when_prefix_matches_and_ignores_max_output_tokens() {
         let prev_body = json!({
             "model": "gpt-6.2-sol",
@@ -776,6 +810,7 @@ mod tests {
                 arguments: r#"{"path":"a.rs"}"#.into(),
             }],
             Some(&replay1),
+            false,
         );
 
         // Turn 2: includes turn 1 input + replayed assistant items + tool output

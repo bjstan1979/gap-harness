@@ -823,6 +823,7 @@ fn exec_edit(
                     | "dryRun"
                     | "dry_run"
                     | "_preview_base"
+                    | "_create_only"
             ),
             "Unknown edit field '{key}'. Use dryRun for preview and put operations inside edits."
         );
@@ -860,6 +861,15 @@ fn exec_edit(
                 && args["verify_timeout_sec"].as_u64().is_some_and(|n| n > 0)),
         "verify_timeout_sec requires verify and a positive integer"
     );
+    if fields.contains_key("_create_only") {
+        anyhow::ensure!(
+            args["_create_only"] == true
+                && fields.len() == 3
+                && args["path"].is_string()
+                && args["content"].is_string(),
+            "Create-only requires exactly path and content"
+        );
+    }
     if let Some(files_val) = args.get("files").filter(|v| !v.is_null()) {
         anyhow::ensure!(
             ["path", "content", "edits"]
@@ -1066,7 +1076,9 @@ fn exec_edit_batch(
                 )
                 .into());
             }
-            if fs::symlink_metadata(&path).is_ok() {
+            // Never promote a raw creation to a rewrite, even after a full read.
+            // BatchItem::Write publishes via atomic no-replace under the file lock.
+            if args["_create_only"] != true && fs::symlink_metadata(&path).is_ok() {
                 let view = views
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

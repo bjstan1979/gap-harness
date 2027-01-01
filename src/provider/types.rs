@@ -99,6 +99,9 @@ pub enum ResponsesReplayItem {
     /// Responses item ID (`fc_...`) for same-model pairing.
     FunctionCall {
         call_id: String,
+        // Older readers ignore this optional hint and see an ordinary edit.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        raw_write: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },

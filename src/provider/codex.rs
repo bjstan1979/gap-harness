@@ -2,6 +2,8 @@
 mod catalog;
 #[path = "codex_wire.rs"]
 mod wire;
+#[path = "codex_write.rs"]
+mod write;
 #[path = "codex_ws.rs"]
 mod ws;
 
@@ -838,7 +840,8 @@ impl CodexProvider {
             name: "sse",
             delta: None,
         });
-        let _ = parse_responses_sse_stream(&req.model, resp, tx, timing).await?;
+        let _ =
+            parse_responses_sse_stream(&req.model, resp, tx, timing, write::offered(&body)).await?;
         Ok(())
     }
 }

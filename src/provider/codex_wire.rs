@@ -68,6 +68,7 @@ pub(super) fn serialize_assistant_items(
     content: &str,
     tool_calls: &[ToolCall],
     responses: Option<&ResponsesReplay>,
+    raw_write: bool,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(replay) = responses
@@ -98,11 +99,22 @@ pub(super) fn serialize_assistant_items(
                         out.push(build_message_item(body, id.as_deref(), phase.as_deref()));
                     }
                 }
-                ResponsesReplayItem::FunctionCall { call_id, id } => {
+                ResponsesReplayItem::FunctionCall {
+                    call_id,
+                    id,
+                    raw_write: was_raw,
+                } => {
                     if let Some(tc) = tool_calls.iter().find(|tc| tc.id == *call_id)
                         && emitted_calls.insert(tc.id.as_str())
                     {
-                        out.push(build_function_call_item(tc, id.as_deref()));
+                        if raw_write
+                            && *was_raw
+                            && let Some(item) = super::write::replay(tc, id.as_deref())
+                        {
+                            out.push(item);
+                        } else {
+                            out.push(build_function_call_item(tc, id.as_deref()));
+                        }
                     }
                 }
             }
@@ -131,6 +143,9 @@ pub(super) fn serialize_assistant_items(
 }
 
 pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
+    let raw_write = req.tools.iter().any(|t| t.name == "edit")
+        && std::env::var("GAP_RAW_WRITE").is_ok_and(|s| s.trim() == "1");
+    let mut raw_calls = HashSet::new();
     let mut input = Vec::new();
     if !req.system_prompt.is_empty() {
         input.push(json!({
@@ -158,12 +173,21 @@ pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
                 responses,
                 ..
             } => {
-                input.extend(serialize_assistant_items(
+                let items = serialize_assistant_items(
                     &req.model,
                     content,
                     tool_calls,
                     responses.as_ref(),
-                ));
+                    raw_write,
+                );
+                for item in &items {
+                    if item["type"] == "custom_tool_call"
+                        && let Some(id) = item["call_id"].as_str()
+                    {
+                        raw_calls.insert(id.to_owned());
+                    }
+                }
+                input.extend(items);
             }
             ChatMessage::Tool {
                 tool_call_id,
@@ -182,7 +206,7 @@ pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
                     json!(parts)
                 };
                 input.push(json!({
-                    "type": "function_call_output",
+                    "type": if raw_calls.remove(tool_call_id) { "custom_tool_call_output" } else { "function_call_output" },
                     "call_id": tool_call_id,
                     "output": output,
                 }));
@@ -211,7 +235,7 @@ pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
         body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
     }
     if !req.tools.is_empty() {
-        let tools: Vec<Value> = req
+        let mut tools: Vec<Value> = req
             .tools
             .iter()
             .map(|t| {
@@ -225,6 +249,9 @@ pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
                 })
             })
             .collect();
+        if raw_write {
+            tools.push(super::write::spec());
+        }
         body["tools"] = json!(tools);
         body["tool_choice"] = json!(req.tool_choice.as_str());
         body["parallel_tool_calls"] = json!(true);
@@ -253,10 +280,11 @@ pub(super) struct CodexStreamState {
     emitted_thinking: bool,
     tool_delta_seen: bool,
     started: bool,
+    raw_write: bool,
 }
 
 impl CodexStreamState {
-    pub(super) fn new(model: impl Into<String>) -> Self {
+    pub(super) fn new(model: impl Into<String>, raw_write: bool) -> Self {
         Self {
             model: model.into(),
             response_id: None,
@@ -270,6 +298,7 @@ impl CodexStreamState {
             emitted_thinking: false,
             tool_delta_seen: false,
             started: false,
+            raw_write,
         }
     }
 
@@ -343,6 +372,12 @@ impl CodexStreamState {
                         .insert(item_id, (call_id, name, String::new()));
                 }
             }
+            "response.custom_tool_call_input.delta" if self.raw_write => {
+                if !self.tool_delta_seen && v["delta"].as_str().is_some_and(|d| !d.is_empty()) {
+                    self.tool_delta_seen = true;
+                    let _ = tx.send(StreamEvent::FirstToolDelta);
+                }
+            }
             "response.function_call_arguments.delta" => {
                 if !self.tool_delta_seen && v["delta"].as_str().is_some_and(|d| !d.is_empty()) {
                     self.tool_delta_seen = true;
@@ -397,7 +432,8 @@ impl CodexStreamState {
                                 text: (!text.is_empty()).then_some(text),
                             });
                         }
-                        Some("function_call") => {
+                        Some(kind @ ("function_call" | "custom_tool_call")) => {
+                            let raw = kind == "custom_tool_call";
                             let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
                             if item.get("status").is_some_and(|s| s != "completed") {
                                 return Err(rejected("a tool call was incomplete"));
@@ -425,12 +461,34 @@ impl CodexStreamState {
                                 .unwrap_or_default();
                             anyhow::ensure!(!name.is_empty(), "Missing function name");
                             self.stop_reason = "tool_calls".into();
-                            let tc = ToolCall {
-                                id: call_id.clone(),
-                                name,
-                                arguments: args,
+                            let tc = if raw {
+                                anyhow::ensure!(
+                                    self.raw_write && name == "write",
+                                    "Unadvertised custom tool: {name}"
+                                );
+                                anyhow::ensure!(
+                                    item["status"] == "completed"
+                                        && !call_id.is_empty()
+                                        && item["call_id"].is_string(),
+                                    "Incomplete write call"
+                                );
+                                let input = item["input"]
+                                    .as_str()
+                                    .ok_or_else(|| anyhow::anyhow!("Missing write input"))?;
+                                ToolCall {
+                                    id: call_id.clone(),
+                                    name: "edit".into(),
+                                    arguments: super::write::arguments(input)?,
+                                }
+                            } else {
+                                ToolCall {
+                                    id: call_id.clone(),
+                                    name,
+                                    arguments: args,
+                                }
                             };
                             self.replay_items.push(ResponsesReplayItem::FunctionCall {
+                                raw_write: raw,
                                 call_id,
                                 id: (!item_id.is_empty()).then(|| item_id.to_owned()),
                             });
@@ -521,6 +579,7 @@ impl CodexStreamState {
             &self.text_buf,
             &self.completed_calls,
             replay.as_ref(),
+            self.raw_write,
         );
         if let Some(replay) = replay {
             let _ = tx.send(StreamEvent::ResponsesReplay(replay));
@@ -631,12 +690,13 @@ pub(super) async fn parse_responses_sse_stream(
     resp: reqwest::Response,
     tx: mpsc::UnboundedSender<StreamEvent>,
     mut timing: Option<super::timing::Timing>,
+    raw_write: bool,
 ) -> Result<CompletedCodexTurn> {
     if let Some(t) = &mut timing {
         t.mark("headers_ms");
     }
     let mut stream = crate::provider::sse::events(resp.bytes_stream().boxed());
-    let mut state = CodexStreamState::new(model);
+    let mut state = CodexStreamState::new(model, raw_write);
 
     while let Some(ev) = stream.next().await {
         let ev = match ev {
@@ -822,6 +882,7 @@ mod tests {
                 ResponsesReplayItem::FunctionCall {
                     call_id: "call_1".into(),
                     id: Some("fc_1".into()),
+                    raw_write: false,
                 },
             ],
         };
@@ -832,7 +893,8 @@ mod tests {
         }];
 
         // Same model preserves reasoning item, message id/phase, and fc_1 + status=completed
-        let same = serialize_assistant_items("gpt-6.2-sol", "Checking a.rs", &calls, Some(&replay));
+        let same =
+            serialize_assistant_items("gpt-6.2-sol", "Checking a.rs", &calls, Some(&replay), false);
         assert_eq!(same.len(), 3);
         assert_eq!(same[0], reasoning_item);
         assert_eq!(same[1]["type"], "message");
@@ -845,8 +907,13 @@ mod tests {
         assert_eq!(same[2]["status"], "completed");
 
         // Different model omits foreign reasoning item and fc_1 id, but keeps status=completed
-        let diff =
-            serialize_assistant_items("gpt-6.3-astra", "Checking a.rs", &calls, Some(&replay));
+        let diff = serialize_assistant_items(
+            "gpt-6.3-astra",
+            "Checking a.rs",
+            &calls,
+            Some(&replay),
+            false,
+        );
         assert_eq!(diff.len(), 2);
         assert_eq!(diff[0]["type"], "message");
         assert!(diff[0].get("id").is_none());
@@ -858,7 +925,7 @@ mod tests {
     #[test]
     fn stream_state_captures_backfills_encrypted_content_and_accepts_response_done() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut state = CodexStreamState::new("gpt-6.2-sol");
+        let mut state = CodexStreamState::new("gpt-6.2-sol", false);
         assert!(
             !state
                 .handle_event(

@@ -49,7 +49,7 @@ impl Timing {
             "response.completed" | "response.done" => "completed",
             "response.output_item.added" | "response.output_item.done" => match item {
                 Some("reasoning") => "reasoning_item",
-                Some("function_call") => "tool_item",
+                Some("function_call" | "custom_tool_call") => "tool_item",
                 Some("message") => "message_item",
                 _ => "other",
             },
@@ -58,7 +58,7 @@ impl Timing {
             {
                 "reasoning_delta"
             }
-            "response.function_call_arguments.delta"
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta"
                 if v["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
             {
                 "tool_delta"
