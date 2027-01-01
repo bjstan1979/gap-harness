@@ -7,7 +7,7 @@
 ## 设计理念与目标
 
 - **核心理念：“薄” Harness，“厚”模型**
-  - **把 Harness 做薄**：不堆砌刚性工作流状态机、不用高频提醒打断模型、不塞入脆弱的异步外部 linter（已移除异步 LSP / shadow 后台校验），也不捆绑 10+ MB 的 C 语法解析状态表（零 `tree-sitter` 依赖）。工具面收敛为清晰的两层（10 个常驻 + 10 个按需加载），保持低噪音与高确定性。
+  - **把 Harness 做薄**：不堆砌刚性工作流状态机、不用高频提醒打断模型、不塞入脆弱的异步外部 linter（已移除异步 LSP / shadow 后台校验），也不捆绑 10+ MB 的 C 语法解析状态表（零 `tree-sitter` 依赖）。工具面收敛为清晰的两层（11 个常驻 + 10 个按需加载），保持低噪音与高确定性。
   - **把判断还给厚模型**：固定所选思考档位不擅自降级或震荡；正常回合不对活动历史做局部剪枝；不做强制合约锁或猜测性改写。Harness 只负责把**真实、精确、低延迟的客观事实**送达模型，由模型自主规划、验证与决策何时结束。
 - **核心目标：帮助 Agent 高效、准确地完成任务**
   - **高效**：零 fork 原生工作区探索（`read` / `glob` / `grep` / `repo_map`，基于轻量词法扫描器）、无冲突并行工具波次、支持内联 `verify` 与草稿 `retry` 的精准 `edit`（出错只改字段，免重传整段代码）、长命令自动转后台（`yield_ms`）、Codex WebSocket 复用与增量续传，以及带 `ContextBroker` 预热的进程内并发 / DAG `subagent`（子代理首轮即可直接编辑预加载文件）。
@@ -17,8 +17,8 @@
 
 - **原生 `pi-gap` 认识论纪律**：内建 `<goal>` 长期目标锚定、同步确定性进程事实与低噪音证据追踪，只在先前通过的检查失效、退出状态与输出矛盾或陷入重复循环时提示。
 - **越界留痕**：基于轻量词法扫描自动记录工作目录外的写文件与字面量 Shell 写操作，仅记录不拦截、不篡改工具输出。
-- **两层原生工具面（10 常驻 + 10 按需）**：
-  - **常驻工具（Turn 1 即在 wire 上）**：`read`、`glob`、`grep`、`repo_map`、`edit`、`bash`、`bg_task`、`tool_search`、`history_ref`、`subagent`。
+- **两层原生工具面（11 常驻 + 10 按需）**：
+  - **常驻工具（Turn 1 即在 wire 上）**：`read`、`glob`、`grep`、`repo_map`、`write`、`edit`、`bash`、`bg_task`、`tool_search`、`history_ref`、`subagent`。
   - **按需延迟工具（通过 `tool_search` 挂载，关联成对工具自动同载）**：`web_fetch`、`web_search`、`skill`、`mcp_search`、`mcp_call`、`tool_register`、`script_call`、`update_plan`、`undo`、`schedule`（设 `GAP_ALL_TOOLS_RESIDENT=1` 可首轮全量挂载）。
 - **独立凭据存储**：读写 `~/.gap-harness/auth.json`（可用 `GAP_AUTH_PATH` 指定路径，`0600` 原子写回 + 进程间文件锁 + 5 分钟预刷新），与 Pi 凭据完全隔离，避免单次有效 OAuth refresh token 并发冲突。Codex 模型目录与思考档位缓存仍会只读合并 `~/.pi/agent/`（存在时合并，不存在不影响运行）。
 - **无权限确认（薄框架边界）**：模型可直接读写宿主机文件系统并执行命令，不会弹出逐条审批；**无人值守或执行不可信任务时，请运行在容器或专用受限账户中**。
@@ -30,7 +30,7 @@
   - **高精度编辑**：精确定位优先、有限空白容错、内容哈希防陈旧写、原子多文件预检、草稿 `retry` 与紧凑编号 diff。
   - **上下文与无损回查**：正常请求不对活动历史做局部剪枝。压缩输入按摘要模型窗口分配，优先保留用户原文和上一份摘要；放不下的可恢复记录整条省略并附 `history_ref`。必要内容放不下时保留原上下文。
   - **工具输出与归档**：`grep` 区分未搜索和搜索未命中并报告跳过原因；前台 `bash` 的截断预览标明归档范围。每会话命令输出和编辑报告共用 32 个归档槽位（每份最多前 8 MiB），`bash-output:` 和 `edit-output:` 支持按字节偏移或正则模式翻页回查。
-  - **文件撤销**：运行时保留最近 64 条可撤销的 `edit` 记录，详见[文件撤销](#文件撤销)。
+  - **文件撤销**：运行时保留最近 64 条可撤销的 `write` / `edit` 记录，详见[文件撤销](#文件撤销)。
 - **多形态交互与 Agent 通讯层**：
   - **Ratatui TUI**：双行 HUD（状态 / 模型 / GAP 模式 / Git 分支 + 上下文进度条与缓存命中率）、原生 Markdown / 代码块 / 表格 / Diff 渲染、鼠标拖拽选中自动复制、斜杠命令实时补全浮窗、输入历史（`↑`/`↓`）、`Ctrl+D` 退出、双击 `Ctrl+C`（先清输入再退出）、运行中消息排队（`Alt+M` 立即插话、`Alt+↑` 取出重编辑、`Alt+X` 清空队列）、`/resume` 交互式会话选择器、`/theme` 实时主题切换、`/tools` 工具面板、`/plugin` 可选插件、`/session` 与 `/hotkeys` 面板；退出非空会话自动打印 `gap-harness --session <id>` 续接命令。
   - **无头结构化模式（`--json` + `--session <id>`）**：按行输出 NDJSON 事件流，便于脚本或父 Agent 编排。
@@ -151,7 +151,7 @@ python3 evals/cache_report.py events.jsonl
 
 ## 文件撤销
 
-在 TUI 输入 `/undo`，或在空输入框连按两次 `Esc`，可选择当前运行实例中由 `edit` 修改的文件。使用 `/undo list` 查看记录。覆盖已有文件时，原文件最大为 2 MiB，超过限制仍会写入但跳过快照。文件被外部修改后默认拒绝覆盖（除非传 `--force` / `force: true`）。
+在 TUI 输入 `/undo`，或在空输入框连按两次 `Esc`，可选择当前运行实例中由 `write` / `edit` 修改的文件。使用 `/undo list` 查看记录。覆盖已有文件时，原文件最大为 2 MiB，超过限制仍会写入但跳过快照。文件被外部修改后默认拒绝覆盖（除非传 `--force` / `force: true`）。
 
 记录仅存于内存：重启或重新打开会话后旧记录不可用；撤销不修改对话历史，也不覆盖 Shell、后台任务、其他代理或外部服务产生的改动。批量修改前请保留 Git 提交或单独备份。
 
@@ -159,9 +159,11 @@ python3 evals/cache_report.py events.jsonl
 
 ## 减少工具往返
 
-`edit` 用 `path` 和 `content` 新建文件，已有文件优先用 `edits` 只提交改动片段。确需整份重写小文件（原文件不超过 120 行且不超过 16 KiB，或本会话新建且不超过 400 行 / 16 KiB）时，先用 `read` 一次完整读取当前版本（子代理通过 `ContextBroker` 预加载的完整小文件首轮即满足条件），再提供非空白 `content`。一次可用 `files` 处理最多 20 个不同文件，整批先校验再逐个落盘。顶层 `verify` 可在全部写入成功后执行一次前台命令，超时秒数用 `verify_timeout_sec` 指定；验证失败保留改动。使用 Bash 时，内联验证默认启用 `pipefail`（为避免 `head` 提前关闭管道导致上游收到 SIGPIPE，可用 `sed -n '1,22p'` 限制显示行数）。`dryRun` 不能和验证同时使用。设置 `GAP_DISABLE_SUBAGENTS=1` 可禁用子代理。
+`write` 每次新建或重写一个 UTF-8 文件。Codex 默认使用 Raw Write，设 `GAP_RAW_WRITE=0` 可切换到其他 Provider 使用的 JSON 格式（`path`、`content`）。确需整份重写小文件（原文件不超过 120 行且不超过 16 KiB，或本会话新建且不超过 400 行 / 16 KiB）时，先用 `read` 一次完整读取当前版本（子代理通过 `ContextBroker` 预加载的完整小文件首轮即满足条件），再提供非空白正文。写入后需要验证时另用 `bash`。`write` 和 `edit` 分开执行，不提供跨工具的原子性。
 
-预览或操作校验失败时，`edit` 可返回草稿 ID。同一次用户请求内，单独调用一次 `edit`，例如 `{"retry":"<id>","fixes":[{"file":2,"op":3,"endLine":42}]}`，只需要提交变化的字段。文件和操作编号从 1 开始，下一个操作编号可追加新操作，其余参数从会话记录复用。若草稿中多了拼错的字段，可用 `{"file":2,"op":3,"removeField":".newText"}` 只删除该字段并保留原 `newText`。正式应用预览要显式传 `dryRun:false`，整批重新校验后落盘；预览后若文件发生变化需重新提交编辑。后续编辑或 shell 调用会使原草稿失效。
+`edit` 只用 `edits` 局部修改已有文件，顶层和批量条目均不接受 `content`。一次可用 `files` 处理最多 20 个不同文件，整批先校验再逐个落盘。顶层 `verify` 可在全部写入成功后执行一次前台命令，超时秒数用 `verify_timeout_sec` 指定；验证失败保留改动。使用 Bash 时，内联验证默认启用 `pipefail`（为避免 `head` 提前关闭管道导致上游收到 SIGPIPE，可用 `sed -n '1,22p'` 限制显示行数）。`dryRun` 不能和验证同时使用。设置 `GAP_DISABLE_SUBAGENTS=1` 可禁用子代理。
+
+预览或操作校验失败时，`edit` 可返回草稿 ID。同一次用户请求内，若提示已定位单个失败操作，直接调用 `edit`，例如 `{"retry":"<id>","oldText":"正确原文"}`，其余字段自动复用。也可重新提交完整编辑。多处修正仍可使用 `{"retry":"<id>","fixes":[{"file":2,"op":3,"endLine":42}]}`，不要与直接修正字段混用。文件和操作编号从 1 开始，下一个操作编号可追加新操作，其余参数从会话记录复用。若草稿中多了拼错的字段，可用 `{"file":2,"op":3,"removeField":".newText"}` 只删除该字段并保留原 `newText`。正式应用预览要显式传 `dryRun:false`，整批重新校验后落盘；预览后若文件发生变化需重新提交编辑。后续编辑或 shell 调用会使原草稿失效。
 
 `edits` 每项必须传入字符串 `newText`（空字符串表示删除）。`oldText`（可配 `nearLine`）和行号定位二选一，同一批操作均针对原始文件定位。默认优先精确整行；指定 `nearLine` 时按起始行距离选取唯一最近字面匹配；容错仅限行尾空白与统一缩进前缀并会标明调整；`replaceAll` 从左到右无重叠字面替换。
 
@@ -356,7 +358,7 @@ git diff | gap-harness -p -
 - `/tools`（查看两层工具面实时状态、MCP/脚本/本地技能）、`/plugin`（管理交互式插件）、`/subagent-model`（配置 explore / worker / fast 子代理模型）、`/schedule [cancel <id|all>]`、`/jobs [<id>|cancel <id>|clear [id]]`，仅 TUI 可用
 - `/clear` 等同 `/new`，`/status` 等同 `/session`
 - `/gap [status | <goal|file> | clear]`：查看、设置或清除长期目标；设置长期目标后，主 Agent 在准备交付时会对照目标与最新证据做一次复核，可继续调用工具、修订答复或原样批准完整草稿
-- `/undo [list|N|路径|--force]`：撤销当前运行实例的 `edit` 文件改动
+- `/undo [list|N|路径|--force]`：撤销当前运行实例的 `write` / `edit` 文件改动
 - `/compact [focus]` 与 `/compact-model [id|status|clear]`：手动压缩或配置独立压缩模型（失败自动回退当前主模型）
 - `/effort status` / `/effort [模型] 档位` / `Shift+Tab`：切换并保存思考档位（`~/.gap-harness/model-thinking-levels.json`，TUI/ACP/无头共用；Codex `default` 省略 `reasoning`，支持账号目录中的 `ultra`/`persistent`）
 - `/resume [id]`：交互式会话选择器（`Tab` 切当前/全部工作区，连续两次 `Delete` 永久删除）或按 ID/前缀续接

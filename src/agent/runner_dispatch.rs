@@ -211,14 +211,8 @@ pub(super) fn canonical_call(mut call: ToolCall) -> ToolCall {
                 fields.remove("verify");
                 fields.remove("verify_timeout_sec");
             }
-            // An empty content string alone creates an empty file. Empty newText
-            // inside an edit deletes text. Preserve both and any real conflicts.
+            // Preserve content, including empty strings, so edit validation rejects it.
             let batch = fields.get("files").is_some_and(Value::is_array);
-            if (batch || fields.get("edits").is_some_and(Value::is_array))
-                && fields.get("content").and_then(Value::as_str) == Some("")
-            {
-                fields.remove("content");
-            }
             if batch && fields.get("path").and_then(Value::as_str) == Some("") {
                 fields.remove("path");
             }
@@ -527,7 +521,7 @@ fn classify_call(name: &str, args: &Value) -> WaveKind {
         }
         Tool::Undo if args["action"].as_str() == Some("list") => WaveKind::Read,
         Tool::Edit if !args["verify"].is_null() => WaveKind::Exclusive,
-        Tool::Edit => WaveKind::Write,
+        Tool::Edit | Tool::Write => WaveKind::Write,
         Tool::Subagent if subagent_needs_exclusive(args) => WaveKind::Exclusive,
         Tool::Bash | Tool::BgTask | Tool::Subagent | Tool::McpCall | Tool::ScriptCall => {
             WaveKind::Exec
@@ -549,17 +543,16 @@ impl PreparedCall {
             return Access::Unknown;
         };
         match tool {
-            Tool::Read | Tool::Edit => {
-                self.target(cwd)
-                    .and_then(|p| scoped_path(&p))
-                    .map_or(Access::Unknown, |path| {
-                        if tool == Tool::Read && path.is_dir() {
-                            Access::Tree(path)
-                        } else {
-                            Access::File(path)
-                        }
-                    })
-            }
+            Tool::Read | Tool::Edit | Tool::Write => self
+                .target(cwd)
+                .and_then(|p| scoped_path(&p))
+                .map_or(Access::Unknown, |path| {
+                    if tool == Tool::Read && path.is_dir() {
+                        Access::Tree(path)
+                    } else {
+                        Access::File(path)
+                    }
+                }),
             Tool::Glob | Tool::Grep | Tool::RepoMap => {
                 let path = self.target(cwd).unwrap_or_else(|| cwd.to_path_buf());
                 scoped_path(&path).map_or(Access::Unknown, Access::Tree)
@@ -1796,7 +1789,9 @@ mod tests {
         for key in ["retry", "path", "content"] {
             padded[key] = json!("");
         }
-        assert_eq!(normalized(padded), batch);
+        let mut expected = batch;
+        expected["content"] = json!("");
+        assert_eq!(normalized(padded), expected);
         let ambiguous = json!({"path":"a","content":"new","edits":[{}],"fixes":[{}]});
         let mut invalid = ambiguous.clone();
         invalid["retry"] = json!("");
@@ -1826,7 +1821,7 @@ mod tests {
             vec![
                 tc(
                     "ignore",
-                    "edit",
+                    "write",
                     r#"{"path":".gitignore","content":"src/"}"#,
                 ),
                 tc("list", "read", r#"{"path":"src"}"#),
@@ -1844,19 +1839,19 @@ mod tests {
             tc("grep", "grep", r#"{"path":"src","pattern":"marker"}"#),
             tc(
                 "independent",
-                "edit",
+                "write",
                 r#"{"path":"output.txt","content":"x"}"#,
             ),
             tc("read", "read", r#"{"path":"input.txt"}"#),
-            tc("inside", "edit", r#"{"path":"src/new.txt","content":"x"}"#),
+            tc("inside", "write", r#"{"path":"src/new.txt","content":"x"}"#),
             tc(
                 "ignore",
-                "edit",
+                "write",
                 r#"{"path":".gitignore","content":"src/"}"#,
             ),
             tc("glob", "glob", r#"{"path":"src","pattern":"*"}"#),
             tc("shell", "bash", r#"{"command":"git status"}"#),
-            tc("after", "edit", r#"{"path":"other.txt","content":"x"}"#),
+            tc("after", "write", r#"{"path":"other.txt","content":"x"}"#),
             tc("unknown", "mcp_call", "{}"),
             tc("last", "read", r#"{"path":"input.txt"}"#),
         ];
@@ -1887,7 +1882,7 @@ mod tests {
         std::os::unix::fs::symlink("real", cwd.join("alias")).unwrap();
         let (_, waves) = partition_waves(
             vec![
-                tc("write", "edit", r#"{"path":"alias/new","content":"x"}"#),
+                tc("write", "write", r#"{"path":"alias/new","content":"x"}"#),
                 tc("read", "read", r#"{"path":"real/new"}"#),
             ],
             cwd,
@@ -1931,7 +1926,7 @@ mod tests {
             tc("before", "read", r#"{"path":"input.txt"}"#),
             tc(
                 "write",
-                "edit",
+                "write",
                 r#"{"path":"output.txt","content":"new content"}"#,
             ),
             tc("independent", "read", r#"{"path":"input.txt"}"#),
@@ -2012,7 +2007,7 @@ mod tests {
             ),
             tc("2", "grep", r#"{"pattern":"foo"}"#),
             tc("3", "glob", r#"{"pattern":"*.rs"}"#),
-            tc("4", "edit", r#"{"path":"a.rs","content":"x"}"#),
+            tc("4", "write", r#"{"path":"a.rs","content":"x"}"#),
             tc("5", "edit", r#"{"path":"b.rs","edits":[]}"#),
             tc("6", "edit", r#"{"path":"a.rs","edits":[]}"#), // conflicts with #4 -> new wave
             tc("7", "bash", r#"{"command":"echo 1"}"#),
@@ -2223,10 +2218,11 @@ mod tests {
         let (tx, _events) = mpsc::unbounded_channel();
         let (_cancel, mut rx) = watch::channel(false);
         let test = "import unittest, calc\nclass T(unittest.TestCase):\n def test_n(self): self.assertEqual(calc.a + calc.b + calc.c, 60)\n";
+        std::fs::write(ws.join("test_calc.py"), "placeholder").unwrap();
         let cases = [
             (
                 "bad",
-                json!({"files":[{"path":"test_calc.py","content":test},{"path":"calc.py","edits":[
+                json!({"files":[{"path":"test_calc.py","edits":[{"oldText":"placeholder","newText":test}]},{"path":"calc.py","edits":[
                 {"startLine":1,"newText":"a = 10"},{"startLine":2,"endLine":1,".newText":"","newText":"b = 20"}]}],"dryRun":true}),
                 true,
             ),
@@ -2298,7 +2294,10 @@ mod tests {
                 );
             }
             if matches!(id, "bad" | "correct-key" | "preview") {
-                assert!(!ws.join("test_calc.py").exists());
+                assert_eq!(
+                    std::fs::read_to_string(ws.join("test_calc.py")).unwrap(),
+                    "placeholder"
+                );
                 assert_eq!(
                     std::fs::read_to_string(&path).unwrap(),
                     "a = 1\nb = 2\nc = 3\n"
@@ -2331,6 +2330,10 @@ mod tests {
         let mut rt = AgentRuntime::assemble_isolated(ws.clone(), "test".into(), session).unwrap();
         rt.gate.begin_request();
         std::fs::write(ws.join("unread.py"), "x = 1\n").unwrap();
+        std::fs::write(ws.join("calc.py"), "n = 0\n").unwrap();
+        std::fs::write(ws.join("test_calc.py"), "import unittest, calc\nclass T(unittest.TestCase):\n def test_n(self): self.assertEqual(calc.n, 7)\n").unwrap();
+        std::fs::write(ws.join("preview"), "old").unwrap();
+        std::fs::write(ws.join("pipeline.txt"), "old").unwrap();
         let turn = Turn::new("verify".into());
         let mut budget = TurnBudget::load(&rt.session, None).unwrap();
         let (tx, _events) = mpsc::unbounded_channel();
@@ -2339,25 +2342,22 @@ mod tests {
         let cases = [
             (
                 "create",
-                serde_json::json!({"files":[
-                {"path":"calc.py","content":"n = 7\n"},
-                {"path":"test_calc.py","content":"import unittest, calc\nclass T(unittest.TestCase):\n def test_n(self): self.assertEqual(calc.n, 7)\n"}
-            ], "verify":command}),
+                serde_json::json!({"path":"calc.py","edits":[{"oldText":"n = 0","newText":"n = 7"}], "verify":command}),
                 false,
             ),
             (
                 "overwrite",
-                serde_json::json!({"path":"unread.py","content":"x = 0","verify":"touch leaked"}),
+                serde_json::json!({"path":"unread.py","edits":[{"startLine":1,"newText":"x = 0"}],"verify":"touch leaked"}),
                 true,
             ),
             (
                 "preview",
-                serde_json::json!({"path":"preview","content":"x","dryRun":true,"verify":"touch leaked"}),
+                serde_json::json!({"path":"preview","edits":[{"oldText":"old","newText":"x"}],"dryRun":true,"verify":"touch leaked"}),
                 true,
             ),
             (
                 "pipeline",
-                serde_json::json!({"path":"pipeline.txt","content":"saved","verify":"cd . && python3 -c 'import sys; sys.exit(7)' 2>&1 | head -22"}),
+                serde_json::json!({"path":"pipeline.txt","edits":[{"oldText":"old","newText":"saved"}],"verify":"cd . && python3 -c 'import sys; sys.exit(7)' 2>&1 | head -22"}),
                 true,
             ),
             (
@@ -2449,6 +2449,7 @@ mod tests {
         let session = SessionStore::open_at(dir.path().join("session.jsonl")).unwrap();
         let mut rt = AgentRuntime::assemble_isolated(ws.clone(), "test".into(), session).unwrap();
         rt.gate.begin_request();
+        std::fs::write(ws.join("demo.rs"), "placeholder\n").unwrap();
         let turn = Turn::new("verify-fmt".into());
         let mut budget = TurnBudget::load(&rt.session, None).unwrap();
         let (tx, _events) = mpsc::unbounded_channel();
@@ -2459,7 +2460,7 @@ mod tests {
                 "c1",
                 serde_json::json!({
                     "path": "demo.rs",
-                    "content": "fn main() { let x = 1; }\n",
+                    "edits": [{"oldText":"placeholder", "newText":"fn main() { let x = 1; }"}],
                     "verify": "printf 'fn main() {\\n    let x = 1;\\n}\\n' > demo.rs"
                 }),
                 false,
@@ -3017,7 +3018,7 @@ mod tests {
         let calls = vec![
             ToolCall {
                 id: "call_1".into(),
-                name: "edit".into(),
+                name: "write".into(),
                 arguments: serde_json::json!({ "path": "out.txt", "content": "first\n" })
                     .to_string(),
             },

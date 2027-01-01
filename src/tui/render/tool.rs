@@ -209,8 +209,7 @@ fn tool_icon(name: &str) -> &'static str {
     match Tool::parse(name) {
         Some(tool) => tool.traits().icon,
         None => match name {
-            "shell" => "!",  // `!command` typed by the user.
-            "write" => "＋", // Of earlier versions, still found in old sessions.
+            "shell" => "!", // `!command` typed by the user.
             _ => "⚙",
         },
     }

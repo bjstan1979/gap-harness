@@ -208,16 +208,27 @@
     }
   },
   {
+    "name": "write",
+    "description": "Create one UTF-8 file (empty allowed). Replace only small fully read files (<=120 lines or 400 if session-created, <=16 KiB); use edit for patches. Undo per file.",
+    "parameters": {
+      "type": "object",
+      "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+      "required": ["path", "content"],
+      "additionalProperties": false
+    }
+  },
+  {
     "name": "edit",
-    "description": "Patch UTF-8 via edits on original lines. Use inclusive startLine/endLine or beforeLine/afterLine on known lines. No reread needed after creating a file or editing a fully read file unless its view is stale. At branch or block boundaries, use beforeLine on the target (e.g. before else) or match oldText including the boundary. oldText must be unique unless using nearLine or replaceAll. Multiline: use full indentation in both oldText and newText. newText='' deletes. Use content only for new files, small fully read files (<=120 lines, <=16 KiB), or session-created files (<=400 lines, <=16 KiB); larger existing files are rejected; use edits. Batch via files instead of path. Undo per file.",
+    "description": "Patch UTF-8 existing files on original lines. Use write for new files. Use inclusive startLine/endLine or beforeLine/afterLine on known lines. No reread needed after creating a file or editing a fully read file unless its view is stale. At branch or block boundaries, use beforeLine on the target (e.g. before else) or match oldText including the boundary. oldText must be unique unless using nearLine or replaceAll. Multiline: use full indentation in both oldText and newText. newText='' deletes. Batch via files instead of path. Undo per file.",
     "parameters": {
       "type": "object",
       "properties": {
         "path": {"type": "string"},
-        "content": {"type": "string", "description": "New or fully read (<=120 lines, <=16 KiB)"},
         "verify": {"type": "string", "description": "Shell after edits (Bash pipefail). Omit with dryRun. Leading cargo fmt/rustfmt checks may autoformat numbered Rust edits only."},
-        "retry": {"type":"string","description":"Draft ID returned by a failed edit or preview. Omit path, edits, files and content. Send with fixes and optional verify/dryRun. Reuses all unchanged arguments."},
-        "fixes": {"type":"array","description":"Only with retry. Changed fields, e.g. [{file:2,op:3,endLine:42}]. 1-based file and edit indexes. Next op appends. Use removeField to delete an invalid key. null clears a locator.","items":{"type":"object","properties":{"file":{"type":"integer"},"op":{"type":"integer"},"removeField":{"type":"string"},"startLine":{"type":"integer"},"endLine":{"type":"integer"},"beforeLine":{"type":"integer","minimum":1},"afterLine":{"type":"integer"},"nearLine":{"type":"integer"},"replaceAll":{"type":"boolean"},"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["file","op"]}},
+        "retry": {"type":"string","description":"Draft ID. For one failed operation send only retry and changed fields at top level, e.g. {\"retry\":\"id\",\"nearLine\":42}. Omit path/edits/files. Apply preview with dryRun:false."},
+        "oldText":{"type":"string"},"newText":{"type":"string"},"nearLine":{"type":"integer"},"replaceAll":{"type":"boolean"},
+        "startLine":{"type":"integer"},"endLine":{"type":"integer"},"beforeLine":{"type":"integer","minimum":1},"afterLine":{"type":"integer"},"removeField":{"type":"string"},
+        "fixes": {"type":"array","description":"Multiple corrections: 1-based file/op plus changed fields per item, e.g. [{file:2,op:3,endLine:42}]. Next op appends.","items":{"type":"object","properties":{"file":{"type":"integer"},"op":{"type":"integer"}},"additionalProperties":true,"required":["file","op"]}},
         "verify_timeout_sec": {"type": "integer", "minimum": 1},
         "edits": {
           "type": "array",
@@ -239,13 +250,12 @@
         "files": {
           "type": "array",
           "minItems": 1, "maxItems": 20,
-          "description": "Split more than 20 files across calls. Each path takes edits or content (empty string creates an empty file). Omit top-level path/content/edits.",
+          "description": "Up to 20 existing files. Omit top-level path/edits.",
           "items": {
             "type": "object",
-            "required": ["path"],
+            "required": ["path", "edits"],
             "properties": {
               "path": {"type": "string"},
-              "content": {"type": "string", "description": "New or fully read (<=120 lines, <=16 KiB)"},
               "edits": {
                 "type": "array",
                 "items": {

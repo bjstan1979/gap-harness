@@ -54,7 +54,7 @@ def cancelled(lab, name, allowed, source=b"one\r\ntwo\r\nthree\r\n"):
     edit = {"path": name, "edits": [{"afterLine": 2, "newText": "added"}]}
     if name == "rewrite":
         edit = {"path": name, "content": "blind overwrite"}
-    events = run(lab, name, ("edit", edit))
+    events = run(lab, name, ("write" if name == "rewrite" else "edit", edit))
     assert events[-1]["isError"] != allowed, events
     eol = b"\r\n" if b"\r\n" in source else b"\n"
     expected = before.replace(b"three", b"added" + eol + b"three") if allowed else before

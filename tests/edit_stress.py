@@ -50,7 +50,7 @@ CASES = {
         (
             "Using ONE edit(files=...) batch, change only 乙's mode from off to on in 配置 1.ini. "
             "Preserve tabs, BOM, mixed line endings and missing final newline. Change old to new in pkg.txt. "
-            "Create 新增/空.txt empty and 新增/说明.txt containing OK🙂 and one LF."
+            "Separately use write to create 新增/空.txt empty and 新增/说明.txt containing OK🙂 and one LF."
         ),
     ),
     "draft": (
@@ -58,8 +58,8 @@ CASES = {
         {"a.txt": "zero\none\nTWO\nthree\nend\n", "b.txt": "x\n", "c.txt": "C\n"},
         (
             "First preview ONE batch with dryRun=true. In a.txt prepend zero, uppercase two, "
-            "append end on separate lines. Delete the y line in b.txt. Create c.txt containing C and LF. "
-            "Then apply using ONLY the returned retry ID and dryRun=false. All final lines end with LF."
+            "append end on separate lines. Delete the y line in b.txt. "
+            "Then apply using ONLY the returned retry ID and dryRun=false. Finally use write to create c.txt containing C and LF. All final lines end with LF."
         ),
     ),
     "fragments": (
@@ -107,26 +107,26 @@ CASES = {
         ),
     ),
     "twenty": (
-        {"index.txt": "pending\n"},
+        {"index.txt": "pending\n", **{f"out/{i:02}.txt": "pending\n" for i in range(1, 20)}},
         {
             "index.txt": "ready\n",
             **{f"out/{i:02}.txt": f"{i:02}\n" for i in range(1, 20)},
         },
         (
-            "One edit batch of exactly 20 files: change pending to ready in index.txt and create "
+            "One edit batch of exactly 20 files: change pending to ready in index.txt and patch "
             "out/01.txt through out/19.txt each containing just its two-digit number plus one LF. "
-            "Use a single inline verify command to check all 19 new files exist."
+            "Use a single inline verify command to check the numbers in all 19 output files."
         ),
     ),
 }
 PROMPT = (
-    "Use only read and edit. Read the source files first. No other tools or shell writes. "
+    "Use read and edit, plus write only for new files. Read the source files first. No other tools or shell writes. "
     "On errors inspect the diagnostic and recover. Report briefly. "
 )
 
 
 # No mention of history_ref, no restriction on inspection or verification.
-OPEN_PROMPT = "Make changes using edit. Report briefly. "
+OPEN_PROMPT = "Patch with edit and create files with write. Report briefly. "
 
 
 def cache_breakdown(usage):
@@ -231,6 +231,7 @@ def run(args, provider, *, cases=CASES, prompt=None, timeout=100):
                     )
                 )
             for name, content in initial.items():
+                (wd / name).parent.mkdir(parents=True, exist_ok=True)
                 (wd / name).write_bytes(content.encode())
             env = dict(
                 os.environ,
@@ -283,7 +284,7 @@ def run(args, provider, *, cases=CASES, prompt=None, timeout=100):
                     }
                 )
             edits = [
-                e for e in events if e["type"] == "tool_end" and e["name"] == "edit"
+                e for e in events if e["type"] == "tool_end" and e["name"] in ("edit", "write")
             ]
             errors = [e["output"][:180] for e in edits if e["isError"]]
             tools = [e["name"] for e in events if e["type"] == "tool_start"]
@@ -326,7 +327,7 @@ def run(args, provider, *, cases=CASES, prompt=None, timeout=100):
                     for call in row.get("message", {}).get("tool_calls", []):
                         if call["name"] == "bash" and tracing:
                             shell.append(call["arguments"])
-                        if call["name"] == "edit":
+                        if call["name"] in ("edit", "write"):
                             try:
                                 arguments[call["id"]] = json.loads(call["arguments"])
                             except json.JSONDecodeError:
@@ -334,7 +335,7 @@ def run(args, provider, *, cases=CASES, prompt=None, timeout=100):
             exercise = True
             if case in ("mixed", "twenty"):
                 exercise = any(
-                    len(a.get("files") or []) == len(expected)
+                    len(a.get("files") or []) == len(initial)
                     for a in arguments.values()
                 )
             if case in ("large", "twenty"):
@@ -358,7 +359,7 @@ def run(args, provider, *, cases=CASES, prompt=None, timeout=100):
                 and not wrong
                 and exercise
                 and bool(edits)
-                and (args.open_tools or set(tools) <= {"edit", "read"})
+                and (args.open_tools or set(tools) <= {"edit", "read", "write"})
                 and not edits[-1]["isError"]
             )
             if tracing:

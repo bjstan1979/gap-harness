@@ -105,11 +105,9 @@ def edit_receipt_and_coverage():
             return call("history_ref", "recover", **params)
 
         lab.beta.steps = [
+            call("write", "create", path="created.py", content="alpha\n"),
             call("read", "initial", path="app.py"),
-            call("edit", "apply", files=[
-                dict(path="app.py", edits=[dict(startLine=1, endLine=1, newText=payload)]),
-                dict(path="created.py", content="alpha\n"),
-            ], verify="echo VERIFIED"),
+            call("edit", "apply", path="app.py", edits=[dict(startLine=1, endLine=1, newText=payload)], verify="echo VERIFIED"),
             recall,
             call("edit", "next", files=[
                 dict(path="app.py", edits=[dict(startLine=24, endLine=24, newText="item_23 = 42")]),
@@ -118,12 +116,12 @@ def edit_receipt_and_coverage():
             OK,
         ]
         lab.ask("beta/small")
-        _, _, applied, recalled, final = lab.beta.bodies()
+        _, _, _, applied, recalled, final = lab.beta.bodies()
+        assert (lab.wd / 'created.py').read_text() == 'beta\n'
         assert "VERIFIED" in result_for(applied, "apply")
         assert result_for(applied, "apply") == result_for(final, "apply")
         assert "+  24 | item_23 = 23" in result_for(recalled, "recover")
         assert (lab.wd / "app.py").read_text().splitlines()[23] == "item_23 = 42"
-        assert (lab.wd / "created.py").read_text().strip() == "beta"
         print("PASS compact edit reply, full history and line edits without reread")
 
 
@@ -132,9 +130,11 @@ def edit_verify_without_old_pass():
     with tempfile.TemporaryDirectory() as root:
         lab = Lab(root)
         test = "require('node:test')('ok',()=>{})"
+        (lab.wd / "check.test.js").write_text("before")
+        (lab.wd / "extra.test.js").write_text("before")
         lab.beta.steps = [
-            call("edit", "first", path="check.test.js", content=test, verify=CHECK),
-            call("edit", "next", path="extra.test.js", content=test,
+            call("edit", "first", path="check.test.js", edits=[dict(oldText="before", newText=test)], verify=CHECK),
+            call("edit", "next", path="extra.test.js", edits=[dict(oldText="before", newText=test)],
                  verify="node --test check.test.js extra.test.js && echo done"),
             OK,
         ]

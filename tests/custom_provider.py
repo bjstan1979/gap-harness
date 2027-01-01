@@ -159,7 +159,7 @@ def headless(lab):
     print("PASS keyless endpoint, slash in model id, parallel calls without index")
 
     primary = delta("stop", content="PRIMARY")
-    alternate = tool("edit", path="wrong-choice", content="do not apply")["choices"][0]
+    alternate = tool("write", path="wrong-choice", content="do not apply")["choices"][0]
     alternate["index"] = 1
     primary["choices"].insert(0, alternate)
     lab.beta.steps = [[primary]]
@@ -169,7 +169,7 @@ def headless(lab):
 
     # A new call ID must not inherit arguments from an earlier call in the slot.
     changed = delta(tool_calls=[{"index": 0, "id": "new"}])
-    lab.beta.steps = [[tool("edit", path="wrong-slot", content="no"), changed, delta("tool_calls")]]
+    lab.beta.steps = [[tool("write", path="wrong-slot", content="no"), changed, delta("tool_calls")]]
     result = lab.ask("beta/small", sid="slot", expected=1)[-1]
     assert "changed call IDs" in str(result) and not (lab.wd / "wrong-slot").exists(), result
     print("PASS conflicting streamed call IDs reject the batch")
@@ -234,8 +234,9 @@ def headless(lab):
 
 def deadline_prefix(lab):
     lab.beta.seen.clear()
+    (lab.wd / "prefix.txt").write_text("before")
     lab.beta.steps = [
-        [tool("edit", call_id="create", path="prefix.txt", content="ok", verify="sleep 1"), delta("tool_calls")],
+        [tool("edit", call_id="create", path="prefix.txt", edits=[dict(oldText="before", newText="ok")], verify="sleep 1"), delta("tool_calls")],
         [tool("read", call_id="view", path="prefix.txt"), delta("tool_calls")],
         OK,
     ]
@@ -291,15 +292,18 @@ def cache_reports(lab):
 
 
 def stale_preview(lab):
+    untouched = lab.wd / 'untouched.txt'
+    untouched.write_text('before')
     for batch in (False, True):
         path = lab.wd / "watched.txt"
         path.write_text("old\n")
         patch = dict(path=path.name, edits=[dict(startLine=1, newText="new")])
-        args = dict(files=[dict(path="untouched.txt", content="never"), patch]) if batch else patch
+        other = dict(path=untouched.name, edits=[dict(oldText='before', newText='never')])
+        args = dict(files=[other, patch]) if batch else patch
 
         def refresh(body):
             assert path.read_text() == "old\n"
-            assert not (lab.wd / "untouched.txt").exists()
+            assert untouched.read_text() == 'before'
             path.write_text("external\nold\n")
             return [tool("read", call_id="refresh", path=path.name), delta("tool_calls")]
 
@@ -315,7 +319,7 @@ def stale_preview(lab):
         assert [e["isError"] for e in edits] == [False, True], edits
         assert "changed since preview" in edits[1]["output"]
         assert path.read_text() == "external\nold\n"
-        assert not (lab.wd / "untouched.txt").exists()
+        assert untouched.read_text() == 'before'
     print("PASS preview retry cannot overwrite intervening changes even after a fresh read")
 
 
@@ -324,7 +328,7 @@ def padded_edit(lab):
     path.write_text("before\n")
     lab.beta.seen.clear()
     lab.beta.steps = [
-        [tool("edit", path=path.name, retry="", fixes=[], files=[], content="",
+        [tool("edit", path=path.name, retry="", fixes=[],
               verify="", verify_timeout_sec=120, edits=[dict(oldText="before", newText="after")]),
          delta("tool_calls")],
         OK,
@@ -342,12 +346,13 @@ def edit_drafts(lab):
     path = lab.wd / "draft.txt"
     path.write_text("old\n")
     payload = "unique replacement " * 200
+    (lab.wd / "new-draft").write_text("before")
     lab.alpha.steps = [
-        [tool("edit", call_id="draft", retry="", fixes=[], files=[], content="", path=path.name,
+        [tool("edit", call_id="draft", retry="", fixes=[], path=path.name,
               edits=[dict(startLine=1, newText=payload)], verify="echo verified"), delta("tool_calls")],
         [tool("read", call_id="view", path=path.name), delta("tool_calls")],
         [tool("edit", call_id="apply", retry="draft"), delta("tool_calls")],
-        [tool("edit", call_id="create", path="new-draft", content="created", verify="exit 1"), delta("tool_calls")],
+        [tool("edit", call_id="create", path="new-draft", edits=[dict(oldText="before", newText="created")], verify="exit 1"), delta("tool_calls")],
         [tool("edit", call_id="reject", retry="create", verify="touch invalid-replay"), delta("tool_calls")],
     ]
     events = lab.ask("alpha/think", sid="drafts")

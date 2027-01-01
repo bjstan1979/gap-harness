@@ -143,8 +143,8 @@ pub(super) fn serialize_assistant_items(
 }
 
 pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
-    let raw_write = req.tools.iter().any(|t| t.name == "edit")
-        && std::env::var("GAP_RAW_WRITE").is_ok_and(|s| s.trim() == "1");
+    let raw_write = req.tools.iter().any(|t| t.name == "write")
+        && !std::env::var("GAP_RAW_WRITE").is_ok_and(|s| s.trim() == "0");
     let mut raw_calls = HashSet::new();
     let mut input = Vec::new();
     if !req.system_prompt.is_empty() {
@@ -238,6 +238,7 @@ pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
         let mut tools: Vec<Value> = req
             .tools
             .iter()
+            .filter(|t| !(raw_write && t.name == "write"))
             .map(|t| {
                 // Keep optional parameters optional under Responses schema normalization.
                 json!({
@@ -461,6 +462,10 @@ impl CodexStreamState {
                                 .unwrap_or_default();
                             anyhow::ensure!(!name.is_empty(), "Missing function name");
                             self.stop_reason = "tool_calls".into();
+                            anyhow::ensure!(
+                                raw || !self.raw_write || name != "write",
+                                "Expected custom write, not a JSON function call"
+                            );
                             let tc = if raw {
                                 anyhow::ensure!(
                                     self.raw_write && name == "write",
@@ -477,7 +482,7 @@ impl CodexStreamState {
                                     .ok_or_else(|| anyhow::anyhow!("Missing write input"))?;
                                 ToolCall {
                                     id: call_id.clone(),
-                                    name: "edit".into(),
+                                    name: "write".into(),
                                     arguments: super::write::arguments(input)?,
                                 }
                             } else {

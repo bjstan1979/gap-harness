@@ -112,6 +112,7 @@ pub(crate) fn format_subagent_tool_action(name: &str, args: &Value) -> String {
                 _ => path,
             }
         }
+        Tool::Write => short_path_label(text("path")),
         Tool::Edit => match args.get("files").and_then(Value::as_array) {
             Some(files) => match files.as_slice() {
                 [file] if file["path"].is_string() => {
@@ -1598,7 +1599,7 @@ fn collect_session_edited_paths(entries: &[crate::agent::session::SessionEntry])
                         is_error,
                         ..
                     },
-            } if tool_name == "edit" => {
+            } if matches!(tool_name.as_str(), "edit" | "write") => {
                 let applied =
                     !*is_error || crate::gap::evidence::split_verification(content).is_some();
                 if !applied {
@@ -1606,7 +1607,7 @@ fn collect_session_edited_paths(entries: &[crate::agent::session::SessionEntry])
                 }
                 let Some(call) = calls
                     .iter()
-                    .find(|c| c.id == *tool_call_id && c.name == "edit")
+                    .find(|c| c.id == *tool_call_id && c.name == *tool_name)
                 else {
                     continue;
                 };

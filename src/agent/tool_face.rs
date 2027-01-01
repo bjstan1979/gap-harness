@@ -668,8 +668,8 @@ mod tests {
         );
         let text = lines.join("\n");
         assert!(text.contains("tool face"), "{text}");
-        assert!(text.contains("20 tools"), "{text}");
-        assert!(text.contains("11 live"), "{text}");
+        assert!(text.contains("21 tools"), "{text}");
+        assert!(text.contains("12 live"), "{text}");
         assert!(text.contains("9 dormant"), "{text}");
         assert!(text.contains("│ bash"), "{text}");
         assert!(text.contains("│ skill"), "{text}");

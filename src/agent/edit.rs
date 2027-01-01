@@ -862,7 +862,6 @@ impl FileView {
 pub(super) fn prepare_rewrite(
     path: &Path,
     mut content: String,
-    dry_run: bool,
     view: Option<FileView>,
 ) -> Result<PreparedEdit> {
     const LIMIT: u64 = 16 * 1024;
@@ -917,28 +916,7 @@ pub(super) fn prepare_rewrite(
         "Content already matches. Nothing to replace"
     );
     let lines = content.lines().count();
-    let mut diff = format!(
-        "{} ({} bytes, {lines} lines).",
-        if dry_run {
-            "[dryRun] Would replace"
-        } else {
-            "Replaced"
-        },
-        content.len()
-    );
-    if dry_run {
-        for (prefix, text) in [('-', old), ('+', content.as_str())] {
-            for line in text.lines() {
-                if diff.len() + line.len() + 2 > super::shell::EDIT_PREVIEW_BYTES {
-                    diff.push_str("\n[preview truncated]");
-                    break;
-                }
-                diff.push('\n');
-                diff.push(prefix);
-                diff.push_str(line);
-            }
-        }
-    }
+    let diff = format!("Replaced ({} bytes, {lines} lines).", content.len());
     Ok(PreparedEdit {
         diff,
         content,
@@ -4250,7 +4228,7 @@ mod tests {
             .to_string();
         assert!(line_err.contains("Unread or truncated lines"), "{line_err}");
         let snap = views.lock().unwrap().snapshot(&path);
-        assert!(prepare_rewrite(&path, "fn g() {}\n".into(), false, snap).is_err());
+        assert!(prepare_rewrite(&path, "fn g() {}\n".into(), snap).is_err());
 
         // A later external modification after verify is still caught as stale.
         fs::write(&path, "fn f() {\n    let a = 1;\n    let b = 2;\n}\n").unwrap();
@@ -4393,7 +4371,7 @@ mod tests {
         views.record_created(&created, body_300.as_bytes());
         let body_305: String = (1..=305).map(|i| format!("y{i} = {i}\n")).collect();
         let prepared =
-            prepare_rewrite(&created, body_305.clone(), false, views.snapshot(&created)).unwrap();
+            prepare_rewrite(&created, body_305.clone(), views.snapshot(&created)).unwrap();
         fs::write(&created, &prepared.content).unwrap();
         prepared.record_view(&created, &mut views);
         assert!(views.snapshot(&created).unwrap().created_in_session);
@@ -4404,15 +4382,10 @@ mod tests {
         assert!(body_405.len() < 16 * 1024);
         fs::write(&too_long, &body_405).unwrap();
         views.record_created(&too_long, body_405.as_bytes());
-        let err_400 = prepare_rewrite(
-            &too_long,
-            "small\n".into(),
-            false,
-            views.snapshot(&too_long),
-        )
-        .err()
-        .expect("expected >400 line error")
-        .to_string();
+        let err_400 = prepare_rewrite(&too_long, "small\n".into(), views.snapshot(&too_long))
+            .err()
+            .expect("expected >400 line error")
+            .to_string();
         assert!(err_400.contains("exceeds 400 lines"), "{err_400}");
 
         // Pre-existing 150-line file stays capped at 120 lines.
@@ -4420,15 +4393,10 @@ mod tests {
         let body_150: String = (1..=150).map(|i| format!("e{i} = {i}\n")).collect();
         fs::write(&existing, &body_150).unwrap();
         views.record_ranges(&existing, body_150.as_bytes(), 150, &[(1, 150)], true);
-        let err_120 = prepare_rewrite(
-            &existing,
-            "small\n".into(),
-            false,
-            views.snapshot(&existing),
-        )
-        .err()
-        .expect("expected >120 line error")
-        .to_string();
+        let err_120 = prepare_rewrite(&existing, "small\n".into(), views.snapshot(&existing))
+            .err()
+            .expect("expected >120 line error")
+            .to_string();
         assert!(err_120.contains("exceeds 120 lines"), "{err_120}");
 
         // Rewriting a pre-existing 20-line file into 200 lines does NOT mark created_in_session.
@@ -4437,13 +4405,8 @@ mod tests {
         fs::write(&small_existing, &body_20).unwrap();
         views.record_ranges(&small_existing, body_20.as_bytes(), 20, &[(1, 20)], true);
         let body_200: String = (1..=200).map(|i| format!("n{i} = {i}\n")).collect();
-        let rewritten = prepare_rewrite(
-            &small_existing,
-            body_200,
-            false,
-            views.snapshot(&small_existing),
-        )
-        .unwrap();
+        let rewritten =
+            prepare_rewrite(&small_existing, body_200, views.snapshot(&small_existing)).unwrap();
         rewritten.record_view(&small_existing, &mut views);
         assert!(!views.snapshot(&small_existing).unwrap().created_in_session);
     }
@@ -4498,13 +4461,7 @@ mod tests {
         .unwrap();
         let snap = views.snapshot(&created).unwrap();
         assert!(snap.read_full && snap.created_in_session);
-        prepare_rewrite(
-            &created,
-            body.replace("v1 = 1", "v1 = 200"),
-            false,
-            Some(snap),
-        )
-        .unwrap();
+        prepare_rewrite(&created, body.replace("v1 = 1", "v1 = 200"), Some(snap)).unwrap();
 
         // 2. Session-created file -> sequential edits -> read_full remains true.
         let seq = dir.path().join("created_seq.py");
@@ -4523,13 +4480,7 @@ mod tests {
         .unwrap();
         let seq_snap = views.snapshot(&seq).unwrap();
         assert!(seq_snap.read_full && seq_snap.created_in_session);
-        prepare_rewrite(
-            &seq,
-            seq_body.replace("s1 = 1", "s1 = 30"),
-            false,
-            Some(seq_snap),
-        )
-        .unwrap();
+        prepare_rewrite(&seq, seq_body.replace("s1 = 1", "s1 = 30"), Some(seq_snap)).unwrap();
 
         // 3. Fully read pre-existing small file -> local edit -> read_full stays true, created_in_session stays false.
         let existing = dir.path().join("existing.py");
@@ -4539,7 +4490,7 @@ mod tests {
         apply_edits(&existing, &[text_edit("a = 1", "a = 9")], false, &mut views).unwrap();
         let ex_snap = views.snapshot(&existing).unwrap();
         assert!(ex_snap.read_full && !ex_snap.created_in_session);
-        prepare_rewrite(&existing, "a = 10\nb = 2\n".into(), false, Some(ex_snap)).unwrap();
+        prepare_rewrite(&existing, "a = 10\nb = 2\n".into(), Some(ex_snap)).unwrap();
 
         // 4. Partially read file -> local edit -> read_full stays false.
         let partial = dir.path().join("partial.py");
@@ -4554,7 +4505,7 @@ mod tests {
         )
         .unwrap();
         assert!(!views.snapshot(&partial).unwrap().read_full);
-        let err = prepare_rewrite(&partial, "full\n".into(), false, views.snapshot(&partial))
+        let err = prepare_rewrite(&partial, "full\n".into(), views.snapshot(&partial))
             .err()
             .expect("partial read must still block content rewrite")
             .to_string();

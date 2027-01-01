@@ -181,6 +181,7 @@ exit "$CODE"
 
 
 def failed_auto_merge_worker(lab, scenario):
+    lab.env['GAP_RAW_WRITE'] = '0'
     tmp = lab.home / "tmp"
     tmp.mkdir()
     lab.env = {k: v for k, v in lab.env.items() if not k.startswith("GIT_")}
@@ -208,7 +209,7 @@ def failed_auto_merge_worker(lab, scenario):
         if not any(t["name"] == "tool_search" for t in body.get("tools", [])):
             if outputs:
                 return 400, "worker failed after writing"
-            return [call("edit", path="draft.txt", content="unfinished\n"), DONE]
+            return [call("write", path="draft.txt", content="unfinished\n"), DONE]
         if not outputs:
             return [call("subagent", **args), DONE]
         if scenario == "async":

@@ -74,7 +74,7 @@ def independent_file_edits_share_one_response(lab):
     assert "Batch known changes" not in system
     tools = {t["name"]: t["description"] for t in initial["tools"]}
     assert "Patch UTF-8" in tools["edit"] and "original lines" in tools["edit"]
-    assert "content only for new" in tools["edit"]
+    assert "write" in tools and "Use write" in tools["edit"]
     for removed in ("parallel", "same response", "Start independent", "risky", "well-verified",
                     "depends_on for", "ALWAYS pair", "critical-path DAG"):
         assert removed not in " ".join(tools.values()), removed
@@ -131,6 +131,7 @@ def progressive_skill_discovery_lists_workspace_and_home_skills(lab):
 
 @case
 def in_process_explore_subagent_routes_to_fast_model_and_blocks_writes(lab):
+    lab.env['GAP_RAW_WRITE'] = '0'
     (lab.wd / "a.txt").write_text("ALPHA_VALUE\n")
     (lab.wd / "b.txt").write_text("BETA_VALUE\n")
 
@@ -147,7 +148,7 @@ def in_process_explore_subagent_routes_to_fast_model_and_blocks_writes(lab):
             assert "parallel" not in body["input"][0]["content"][0]["text"]
             if "inspect a" in prompt:
                 if "ALPHA_VALUE" not in prompt and "disabled in this subagent mode" not in prompt:
-                    return [call("read", path="a.txt"), call("edit", path="hacked.txt", content="nope"), DONE]
+                    return [call("read", path="a.txt"), call("write", path="hacked.txt", content="nope"), DONE]
                 return [text("FOUND_ALPHA"), DONE]
             if "inspect b" in prompt:
                 if "BETA_VALUE" not in prompt:
@@ -170,6 +171,7 @@ def in_process_explore_subagent_routes_to_fast_model_and_blocks_writes(lab):
 
 @case
 def in_process_worker_subagent_isolates_writes_in_git_worktree(lab):
+    lab.env['GAP_RAW_WRITE'] = '0'
     subprocess.run(["git", "init", "-q"], cwd=lab.wd, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=lab.wd, check=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=lab.wd, check=True)
@@ -183,7 +185,7 @@ def in_process_worker_subagent_isolates_writes_in_git_worktree(lab):
         tools = {t["name"] for t in body.get("tools", [])}
         if "tool_search" not in tools:
             if "Wrote feat.txt" not in prompt:
-                return [call("edit", path="feat.txt", content="from-worker\n"), DONE]
+                return [call("write", path="feat.txt", content="from-worker\n"), DONE]
             if "COMMIT_DONE" not in prompt:
                 return [bash("git add feat.txt && git commit -q -m 'add feat' && echo COMMIT_DONE"), DONE]
             return [text("WORKER_DONE"), DONE]
@@ -208,6 +210,7 @@ def in_process_worker_subagent_isolates_writes_in_git_worktree(lab):
 
 @case
 def async_subagent_start_wait_auto_merge_context_files_and_evidence(lab):
+    lab.env['GAP_RAW_WRITE'] = '0'
     subprocess.run(["git", "init", "-q"], cwd=lab.wd, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=lab.wd, check=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=lab.wd, check=True)
@@ -229,7 +232,7 @@ def async_subagent_start_wait_auto_merge_context_files_and_evidence(lab):
             if "Implement helper() returning 7." in prompt:
                 seen_context_injected = True
             if "Wrote helper.py" not in prompt:
-                return [call("edit", path="helper.py", content="def helper():\n    return 7\n"), DONE]
+                return [call("write", path="helper.py", content="def helper():\n    return 7\n"), DONE]
             return [text("HELPER_DONE"), DONE]
 
         sys_text = body["input"][0]["content"][0]["text"]
@@ -262,6 +265,7 @@ def async_subagent_start_wait_auto_merge_context_files_and_evidence(lab):
 
 @case
 def reactive_zero_token_worker_wakeup(lab):
+    lab.env['GAP_RAW_WRITE'] = '0'
     subprocess.run(["git", "init", "-q"], cwd=lab.wd, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=lab.wd, check=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=lab.wd, check=True)
@@ -278,7 +282,7 @@ def reactive_zero_token_worker_wakeup(lab):
         tools = {t["name"] for t in body.get("tools", [])}
         if "tool_search" not in tools:
             if "Wrote async_mod.py" not in prompt:
-                return [call("edit", path="async_mod.py", content="VALUE = 99\n"), DONE]
+                return [call("write", path="async_mod.py", content="VALUE = 99\n"), DONE]
             return [text("ASYNC_WORKER_DONE"), DONE]
 
         assert "[verify]" not in prompt, prompt
@@ -303,6 +307,7 @@ def reactive_zero_token_worker_wakeup(lab):
 
 @case
 def critical_path_dag_context_inheritance_and_auto_verify(lab):
+    lab.env['GAP_RAW_WRITE'] = '0'
     subprocess.run(["git", "init", "-q"], cwd=lab.wd, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=lab.wd, check=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=lab.wd, check=True)
@@ -333,7 +338,7 @@ def critical_path_dag_context_inheritance_and_auto_verify(lab):
                 if "UNCOMMITTED_PARENT_DRIFT" in prompt:
                     leaked_uncommitted_draft = True
                 if "Wrote core.py" not in prompt:
-                    return [call("edit", path="core.py", content="def add(a, b):\n    return a + b\n"), DONE]
+                    return [call("write", path="core.py", content="def add(a, b):\n    return a + b\n"), DONE]
                 return [text("CORE_READY"), DONE]
             if "implement test_core.py" in prompt:
                 if "<upstream_artifacts>" in prompt and "def add(a, b):" in prompt:
@@ -346,7 +351,7 @@ def critical_path_dag_context_inheritance_and_auto_verify(lab):
                         "    def test_add(self):\n"
                         "        self.assertEqual(add(2, 3), 5)\n"
                     )
-                    return [call("edit", path="test_core.py", content=test_code), DONE]
+                    return [call("write", path="test_core.py", content=test_code), DONE]
                 return [text("TESTS_READY"), DONE]
 
         if '"verification"' in prompt:
@@ -359,7 +364,7 @@ def critical_path_dag_context_inheritance_and_auto_verify(lab):
             return [call("read", path="SPEC.md"), call("read", path="draft.txt"), DONE]
         # Step 2: parent mutates draft.txt without committing (creating worktree drift) and re-reads it.
         if "UNCOMMITTED_PARENT_DRIFT" not in prompt:
-            return [call("edit", path="draft.txt", content="UNCOMMITTED_PARENT_DRIFT\n"), DONE]
+            return [call("write", path="draft.txt", content="UNCOMMITTED_PARENT_DRIFT\n"), DONE]
         if "showing 1..1" not in prompt or prompt.count("UNCOMMITTED_PARENT_DRIFT") < 2:
             return [call("read", path="draft.txt"), DONE]
         # Step 3: dispatch 2-stage DAG + shared contract + authorized verify recipe (NO explicit context_files!).

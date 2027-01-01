@@ -67,13 +67,14 @@ During a turn in TUI:
 
 ## Tools and execution
 
-To keep Turn-1 wire schemas lean and preserve prompt KV-cache stability, built-in tools use a two-tier face: **10 resident tools** on the wire from Turn 1, plus **10 deferred tools** named in the prompt and mounted on demand via `tool_search` (companion pairs auto-load together).
+To keep Turn-1 wire schemas lean and preserve prompt KV-cache stability, built-in tools use a two-tier face: **11 resident tools** on the wire from Turn 1, plus **10 deferred tools** named in the prompt and mounted on demand via `tool_search` (companion pairs auto-load together).
 
 <!-- root-tools -->
 | Purpose | Tools |
 |---|---|
 | Inspect files, images, repo skeleton and symbols | `read`, `glob`, `grep`, `repo_map` |
-| Create and patch files (with optional inline verify and retry) | `edit` |
+| Create a file or replace its full contents | `write` |
+| Patch existing files (with optional inline verify and retry) | `edit` |
 | Run commands and manage background jobs | `bash`, `bg_task` |
 | Delegate to in-process subagents | `subagent` |
 | Load deferred tool schemas on demand | `tool_search` |
@@ -85,8 +86,9 @@ Deferred tools (`web_fetch`, `web_search`, `skill`, `mcp_search`, `mcp_call`, `t
 ### Navigation, editing, and verification
 
 - **Zero-fork navigation**: `read` supports line ranges, images, directory summaries, and `mode="outline"` (file or directory declarations via lightweight lexical scanners with line-heuristic fallback over 512 KiB). `repo_map` renders nested module layout (no `path`) or scoped symbol maps (with `path`). `grep` supports `matches`, `files`, `count`, and `symbols` (declaration-name regex up to 512 KiB/file, 32 MiB total), reports unsearched/skipped files explicitly, and supports `after` trailing context.
-- **High-precision `edit`**: Use `path` + `content` to create files (or rewrite a small file ≤120 lines / ≤16 KiB after a complete `read`, or a session-created file ≤400 lines / ≤16 KiB); use `edits` (`oldText` with optional `nearLine`, or freshly read line coordinates) for targeted patches, and `files` for up to 20 files preflight-validated before writing.
-- **Inline `verify` & draft `retry`**: Pass top-level `verify` on `edit` (with optional `verify_timeout_sec`) to run a foreground check immediately after successful writes (Bash runs inline checks with `pipefail`; failed checks leave edits on disk). When preflight or `dryRun` returns a draft ID, send `edit({"retry":"<id>","fixes":[...]})` to amend just the changed fields without resending code.
+- **`write`**: Create one UTF-8 file or replace a fully read file (≤16 KiB and ≤120 lines, or ≤400 lines if session-created). Codex uses a raw custom tool by default; `GAP_RAW_WRITE=0` selects the JSON `path` + `content` interface used by other providers. Verify separately with `bash`. Writes and patches are separate operations, not a single transaction.
+- **High-precision `edit`**: Patch existing files only. Use `edits` (`oldText` with optional `nearLine`, or freshly read line coordinates) for targeted patches, and `files` for up to 20 files preflight-validated before writing.
+- **Inline `verify` & draft `retry`**: Pass top-level `verify` on `edit` (with optional `verify_timeout_sec`) to run a foreground check immediately after successful writes (Bash runs inline checks with `pipefail`; failed checks leave edits on disk). For a single failed operation, send `edit({"retry":"<id>","oldText":"correct text"})` or a fresh edit. Use indexed `fixes` for multiple corrections. Apply a preview with `dryRun:false` and its retry ID.
 - **Deterministic shell & background jobs**: Every recognized check or pipeline returns structured `[process ...]` metadata (exit code, signal, interruption, `PIPESTATUS` rows, and verification verdict) directly in the tool reply, flagging contradictions when exit code is `0` while output reports test failures. Foreground `bash` defaults to 120s (installs 600s, transfers/clones 1200s, max 1200s). A trailing recognized check/build/install/transfer command in a batch yields a running `bg_task` ID after 10s (`yield_ms: 0` keeps it synchronous; `edit.verify` stays synchronous). Running jobs support `status` (200 ms live CPU/RSS/I/O sampling), `wait`, `extend` (up to `hard_timeout` / `GAP_BG_TASK_MAX_SECS`, max 7 days), and `cancel`.
 - **Quiet evidence tracking**: Rather than nagging on every step, Gap keeps ordinary check results in the tool reply and only attaches a brief note when an earlier pass is invalidated externally, process status conflicts with output, or three identical foreground Bash cycles repeat. See [docs/evidence.md](docs/evidence.md).
 - **Local `undo`**: `/undo` (or double-`Esc` on an empty prompt) reverts up to 64 in-memory file edits from the current runtime (snapshots up to 2 MiB; refuses overwrite after external modification unless forced). Commit or back up important work before large changes.

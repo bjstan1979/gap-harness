@@ -274,6 +274,15 @@ async fn run_tool(
             }
         }
         Tool::Edit => return run_edit(call_id, args, env).await,
+        Tool::Write => {
+            let args = args.clone();
+            let cwd = env.cwd.to_path_buf();
+            let views = Arc::clone(env.views);
+            let undo = Arc::clone(env.undo);
+            tokio::task::spawn_blocking(move || exec_write(&args, &cwd, &views, &undo))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("write task panicked: {e}")))
+        }
         Tool::Bash => match exec_bash(call_id, args, env, &mut cancel_rx).await {
             Ok(out) => {
                 return ToolOutput {
@@ -799,6 +808,84 @@ fn check_preview(args: &Value, base: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Both JSON and Codex raw writes arrive here as a single path and literal body.
+fn exec_write(
+    args: &Value,
+    cwd: &Path,
+    views: &Arc<Mutex<FileViewTracker>>,
+    undo: &Arc<Mutex<FileUndoStack>>,
+) -> anyhow::Result<String> {
+    let fields = args
+        .as_object()
+        .context("write requires path and content")?;
+    anyhow::ensure!(
+        fields
+            .keys()
+            .all(|k| matches!(k.as_str(), "path" | "content")),
+        "write accepts only path and content. Run verification separately with bash."
+    );
+    let raw = args["path"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
+        .context("Invalid write path")?;
+    validate_file_target_path(raw, "write")?;
+    let content = args["content"]
+        .as_str()
+        .context("write requires string content")?;
+    anyhow::ensure!(
+        !content.contains('\0') && content.len() as u64 <= super::edit::MAX_EDIT_BYTES,
+        "Content contains NUL bytes or exceeds write size limit"
+    );
+    let path = resolve_path(cwd, raw);
+    let undo = undo.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Decide before locking: a concurrent creator must not turn a create into a rewrite.
+    let create = match fs::symlink_metadata(&path) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e.into()),
+    };
+    let view = views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot(&path);
+    if create && let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = lock_file(&path)?;
+    let (mut report, warning) = if create {
+        require_new_file(&path)?;
+        let warning =
+            undo.write_and_record_locked(&path, content.as_bytes(), None, "create", &file)?;
+        views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_created(&path, content.as_bytes());
+        (
+            format!(
+                "Wrote {raw} ({} bytes, {} lines).",
+                content.len(),
+                content.lines().count()
+            ),
+            warning,
+        )
+    } else {
+        let prepared = super::edit::prepare_rewrite(&path, content.to_owned(), view)?;
+        let warning = undo.write_and_record_locked(
+            &path,
+            prepared.content.as_bytes(),
+            Some(&prepared.base),
+            "write",
+            &file,
+        )?;
+        prepared.record_view(&path, &mut views.lock().unwrap_or_else(|e| e.into_inner()));
+        (format!("=== {raw} ===\n{}", prepared.diff), warning)
+    };
+    if let Some(note) = warning {
+        report.push_str(&format!("\n[note: {note}]"));
+    }
+    Ok(report)
+}
+
 fn exec_edit(
     args: &Value,
     cwd: &Path,
@@ -808,13 +895,16 @@ fn exec_edit(
     let fields = args
         .as_object()
         .context("edit requires an argument object")?;
+    anyhow::ensure!(
+        !fields.contains_key("content"),
+        "Use write(path, content) for new files or whole-file replacements. edit only patches existing files."
+    );
     for key in fields.keys() {
         anyhow::ensure!(
             matches!(
                 key.as_str(),
                 "path"
                     | "files"
-                    | "content"
                     | "edits"
                     | "retry"
                     | "fixes"
@@ -823,7 +913,6 @@ fn exec_edit(
                     | "dryRun"
                     | "dry_run"
                     | "_preview_base"
-                    | "_create_only"
             ),
             "Unknown edit field '{key}'. Use dryRun for preview and put operations inside edits."
         );
@@ -861,27 +950,12 @@ fn exec_edit(
                 && args["verify_timeout_sec"].as_u64().is_some_and(|n| n > 0)),
         "verify_timeout_sec requires verify and a positive integer"
     );
-    if fields.contains_key("_create_only") {
-        anyhow::ensure!(
-            args["_create_only"] == true
-                && fields.len() == 3
-                && args["path"].is_string()
-                && args["content"].is_string(),
-            "Create-only requires exactly path and content"
-        );
-    }
     if let Some(files_val) = args.get("files").filter(|v| !v.is_null()) {
         anyhow::ensure!(
-            ["path", "content", "edits"]
-                .iter()
-                .all(|key| args[*key].is_null()),
+            ["path", "edits"].iter().all(|key| args[*key].is_null()),
             "use files or path, not both"
         );
         return exec_edit_batch(args, files_val, dry_run, cwd, views, undo);
-    }
-    if !args["content"].is_null() {
-        let files = serde_json::json!([{"path":args["path"],"content":args["content"],"edits":args["edits"]}]);
-        return exec_edit_batch(args, &files, dry_run, cwd, views, undo);
     }
     let raw_path = args
         .get("path")
@@ -980,11 +1054,6 @@ fn exec_edit_batch(
             path: PathBuf,
             prepared: crate::agent::edit::PreparedEdit,
         },
-        Write {
-            raw_path: String,
-            path: PathBuf,
-            content: String,
-        },
     }
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::with_capacity(entries.len());
@@ -1010,100 +1079,42 @@ fn exec_edit_batch(
         anyhow::ensure!(
             fields
                 .keys()
-                .all(|k| matches!(k.as_str(), "path" | "content" | "edits")),
-            "Only path, content and edits belong in files. Put verify or dryRun on edit, outside files"
+                .all(|k| matches!(k.as_str(), "path" | "edits")),
+            "Only path and edits belong in edit.files. Use write for content. Put verify or dryRun on edit, outside files"
         );
-        // A nonempty operation list and empty content, or
-        // content and an empty operation list, are padded union variants.
-        let has_edits = !entry["edits"].is_null()
-            && !(entry["content"].is_string()
-                && entry["edits"].as_array().is_some_and(Vec::is_empty));
-        let has_content = !entry["content"].is_null()
-            && !(entry["content"] == ""
-                && entry["edits"].as_array().is_some_and(|ops| !ops.is_empty()));
-        anyhow::ensure!(
-            has_edits ^ has_content,
-            "edit.files entry for '{raw_path}' must specify exactly one of 'edits' or 'content'"
-        );
-        if !args["files"].is_null() {
-            // Bind each batch hash (or missing file) to its original path.
-            bases.push_str(&format!("{}:{raw_path}:", raw_path.len()));
-        }
-        if has_edits {
-            let edits =
-                parse_edit_ops(&entry["edits"], file_index + 1).map_err(|e| e.at(&raw_path))?;
-            let view = views
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot(&path);
-            let prepared = match plan_edits(
-                &path,
-                &edits,
-                dry_run,
-                view,
-                super::edit::format::edition(args, cwd, &path),
-            )
-            .map_err(|e| EditPreflight::problem(file_index + 1, &path, e).at(&raw_path))?
-            {
-                EditPlan::Changed(edit) => edit,
-                EditPlan::Unchanged { base } => {
-                    // Preserve preview and race checks, but never publish or record an undo.
-                    bases.push_str(&base);
-                    items.push(BatchItem::Unchanged {
-                        raw_path,
-                        path,
-                        base,
-                    });
-                    return Ok(());
-                }
-            };
-            bases.push_str(&prepared.base);
-            items.push(BatchItem::Edit {
-                raw_path,
-                path,
-                prepared,
-            });
-        } else {
-            let preflight = |reason: String| {
-                EditPreflight::new(file_index + 1, format!("{raw_path}: {reason}"))
-            };
-            let content = entry["content"]
-                .as_str()
-                .ok_or_else(|| preflight("content must be a string".into()))?;
-            if content.contains('\0') || content.len() as u64 > super::edit::MAX_EDIT_BYTES {
-                return Err(preflight(
-                    "Content contains NUL bytes or exceeds edit size limit".into(),
-                )
-                .into());
-            }
-            // Never promote a raw creation to a rewrite, even after a full read.
-            // BatchItem::Write publishes via atomic no-replace under the file lock.
-            if args["_create_only"] != true && fs::symlink_metadata(&path).is_ok() {
-                let view = views
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .snapshot(&path);
-                let prepared =
-                    super::edit::prepare_rewrite(&path, content.to_owned(), dry_run, view)
-                        .map_err(|e| preflight(e.to_string()))?;
-                // Preview identity depends on the original file, even if fixes switch to edits.
-                bases.push_str(&prepared.base);
-                items.push(BatchItem::Edit {
+        bases.push_str(&format!("{}:{raw_path}:", raw_path.len()));
+        let edits = parse_edit_ops(&entry["edits"], file_index + 1).map_err(|e| e.at(&raw_path))?;
+        let view = views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(&path);
+        let prepared = match plan_edits(
+            &path,
+            &edits,
+            dry_run,
+            view,
+            super::edit::format::edition(args, cwd, &path),
+        )
+        .map_err(|e| EditPreflight::problem(file_index + 1, &path, e).at(&raw_path))?
+        {
+            EditPlan::Changed(edit) => edit,
+            EditPlan::Unchanged { base } => {
+                // Preserve preview and race checks, but never publish or record an undo.
+                bases.push_str(&base);
+                items.push(BatchItem::Unchanged {
                     raw_path,
                     path,
-                    prepared,
+                    base,
                 });
                 return Ok(());
             }
-            require_new_file(&path)?;
-            bases.push_str("missing");
-            let content = content.to_owned();
-            items.push(BatchItem::Write {
-                raw_path,
-                path,
-                content,
-            });
-        }
+        };
+        bases.push_str(&prepared.base);
+        items.push(BatchItem::Edit {
+            raw_path,
+            path,
+            prepared,
+        });
         Ok(())
     };
     let mut issues = Vec::new();
@@ -1141,11 +1152,7 @@ fn exec_edit_batch(
             key.display()
         );
     }
-    let base = if args["files"].is_null() && bases.len() == 64 {
-        bases
-    } else {
-        super::edit::sha256_hex(bases.as_bytes())
-    };
+    let base = super::edit::sha256_hex(bases.as_bytes());
     check_preview(args, &base)?;
     let undo_handle = (!dry_run).then(|| undo.lock().unwrap_or_else(|e| e.into_inner()).clone());
     let mut out_parts = Vec::with_capacity(items.len());
@@ -1153,21 +1160,9 @@ fn exec_edit_batch(
         out_parts.push(format!("Preview base: {base}"));
         Vec::new()
     } else {
-        // Resolve missing parents before publishing any file: a missing
-        // directory can hide an invalid final component during preflight.
-        for item in &items {
-            if let BatchItem::Write { path, .. } = item {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                require_new_file(path)?;
-            }
-        }
         // Use the original paths for filesystem operations, not comparison keys.
         let locks = super::edit::lock_files(items.iter().map(|item| match item {
-            BatchItem::Edit { path, .. }
-            | BatchItem::Write { path, .. }
-            | BatchItem::Unchanged { path, .. } => path.as_path(),
+            BatchItem::Edit { path, .. } | BatchItem::Unchanged { path, .. } => path.as_path(),
         }))?;
         // Validate all targets under the same ordered locks. Per-file
         // publication still checks for changes made by external writers.
@@ -1187,7 +1182,6 @@ fn exec_edit_batch(
                         path.display()
                     );
                 }
-                BatchItem::Write { path, .. } => require_new_file(path)?,
             }
         }
         locks
@@ -1221,37 +1215,6 @@ fn exec_edit_batch(
                     }
                 }
                 out_parts.push(format!("=== {raw_path} ===\n{}", prepared.diff));
-            }
-            BatchItem::Write {
-                raw_path,
-                path,
-                content,
-            } => {
-                if let Some(ref undo_h) = undo_handle {
-                    let file = super::edit::WriteGuard::for_path(&locks, &path)?;
-                    require_new_file(&path)?;
-                    let _ = undo_h.write_and_record_locked(
-                        &path,
-                        content.as_bytes(),
-                        None,
-                        "create",
-                        file,
-                    )?;
-                    views
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .record_created(&path, content.as_bytes());
-                }
-                let lines = content.lines().count();
-                out_parts.push(format!(
-                    "=== {raw_path} ===\n{} {raw_path} ({} bytes, {lines} lines).",
-                    if dry_run {
-                        "[dryRun] Would create"
-                    } else {
-                        "Wrote"
-                    },
-                    content.len()
-                ));
             }
         }
     }
@@ -1497,7 +1460,7 @@ mod tests {
                 }
                 "edit" | "undo" => {
                     if role == "undo" {
-                        exec_edit(
+                        exec_write(
                             &json!({"path":"other.txt", "content":"also saved\n"}),
                             &cwd,
                             &views,
@@ -1682,7 +1645,7 @@ mod tests {
                             &undo,
                         )
                     } else {
-                        exec_edit(
+                        exec_write(
                             &json!({"path":path,"content":"updated\n"}),
                             cwd,
                             &views,
@@ -1947,7 +1910,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let views = Arc::new(Mutex::new(FileViewTracker::default()));
         let undo = Arc::new(Mutex::new(FileUndoStack::default()));
-        exec_edit(
+        exec_write(
             &json!({"path":"a", "content":"keep"}),
             dir.path(),
             &views,
@@ -2357,7 +2320,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "foo\n");
 
         assert!(
-            exec_edit(
+            exec_write(
                 &json!({"path": "newdir/", "content": "x"}),
                 dir.path(),
                 &views,
@@ -2390,7 +2353,7 @@ mod tests {
             err_unread.contains("Unread or truncated lines"),
             "{err_unread}"
         );
-        let err_partial_rewrite = exec_edit(
+        let err_partial_rewrite = exec_write(
             &json!({"path": "long.txt", "content": "replaced\n"}),
             dir.path(),
             &views,
@@ -2414,7 +2377,7 @@ mod tests {
         let views = Default::default();
         let undo = Default::default();
         let args = json!({"path":"a","content":"new\nend\n"});
-        let apply = |a: &Value| exec_edit(a, cwd, &views, &undo);
+        let apply = |a: &Value| exec_write(a, cwd, &views, &undo);
         let read = |a: &Value| exec_read(a, cwd, &views, None, &mut vec![]).unwrap();
         assert!(apply(&args).is_err());
         read(&json!({"path":"a","limit":1}));
@@ -2422,8 +2385,7 @@ mod tests {
         read(&json!({"path":"a"}));
         let mut preview = args.clone();
         preview["dryRun"] = json!(true);
-        let result = apply(&preview).unwrap();
-        assert!(result.contains("-one") || result.contains("-\u{feff}one"));
+        assert!(apply(&preview).is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), original);
         assert!(undo.lock().unwrap().is_empty());
         assert!(apply(&json!({"path":"a","content":""})).is_err());
@@ -2435,21 +2397,7 @@ mod tests {
         fs::write(&p, "human").unwrap();
         assert!(apply(&args).is_err());
         read(&json!({"path":"a"}));
-        preview["dryRun"] = json!(false);
-        preview["_preview_base"] = json!(
-            result
-                .lines()
-                .next()
-                .unwrap()
-                .strip_prefix("Preview base: ")
-                .unwrap()
-        );
-        assert!(
-            apply(&preview)
-                .unwrap_err()
-                .to_string()
-                .contains("changed since preview")
-        );
+        assert!(apply(&json!({"path":"a","content":"overwrite","verify":"true"})).is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), "human");
         for large in [
             "x\n".repeat(121),
@@ -2472,7 +2420,7 @@ mod tests {
         fs::write(cwd.join("a"), "ab\n").unwrap();
         exec_read(&json!({"path":"a"}), cwd, &views, None, &mut vec![]).unwrap();
         let preview = exec_edit(
-            &json!({"path":"a","content":"X\n","dryRun":true}),
+            &json!({"path":"a","edits":[{"oldText":"ab","newText":"X"}],"dryRun":true}),
             cwd,
             &views,
             &undo,
@@ -2517,7 +2465,11 @@ mod tests {
         assert!(exec_edit(&args, cwd, &views, &undo).is_err());
         assert!(!cwd.join("new").exists());
         exec_read(&json!({"path":"a"}), cwd, &views, None, &mut vec![]).unwrap();
-        exec_edit(&args, cwd, &views, &undo).unwrap();
+        assert!(exec_edit(&args, cwd, &views, &undo).is_err());
+        assert_eq!(fs::read_to_string(cwd.join("b")).unwrap(), "old");
+        exec_write(&args["files"][0], cwd, &views, &undo).unwrap();
+        exec_write(&args["files"][1], cwd, &views, &undo).unwrap();
+        exec_edit(&args["files"][2], cwd, &views, &undo).unwrap();
         for (file, want) in [("new", "added"), ("a", "implementation"), ("b", "patched")] {
             assert_eq!(fs::read_to_string(cwd.join(file)).unwrap(), want);
             exec_undo(&json!({"path":file}), cwd, &views, &undo, &mut vec![]).unwrap();
@@ -2572,7 +2524,18 @@ mod tests {
             assert!(undo.lock().unwrap().is_empty());
         }
         let padded = json!({"files":[{"path":"a","content":"","edits":patch["edits"]},{"path":"z","content":"","edits":[]}]});
-        exec_edit(&padded, dir.path(), &views, &undo).unwrap();
+        assert!(exec_edit(&padded, dir.path(), &views, &undo).is_err());
+        assert!(
+            exec_write(
+                &json!({"path":"z","content":"a\u{0}b"}),
+                dir.path(),
+                &views,
+                &undo
+            )
+            .is_err()
+        );
+        exec_write(&json!({"path":"z","content":""}), dir.path(), &views, &undo).unwrap();
+        exec_edit(&patch, dir.path(), &views, &undo).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert!(fs::read(dir.path().join("z")).unwrap().is_empty());
     }
@@ -2615,24 +2578,17 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn batch_rejects_case_aliases_before_creating_any_files_or_directories() {
-        for (first, second, error) in [
-            ("Same.txt", "same.TXT", "duplicate path"),
-            ("Dir", "dir/child", "inside another file"),
-            ("nested/Child", "NESTED", "inside another file"),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            for preview in [true, false] {
-                let args = json!({"dryRun":preview,"files":[
-                    {"path":"earlier","content":"must not leak"},
-                    {"path":first,"content":"one"},
-                    {"path":second,"content":"two"}
-                ]});
-                let err = exec_edit(&args, dir.path(), &Default::default(), &Default::default())
-                    .unwrap_err();
-                assert!(err.to_string().contains(error), "{err}");
-                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-            }
+    fn batch_rejects_case_aliases_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("same.txt"), "old").unwrap();
+        for preview in [true, false] {
+            let files = ["Same.txt", "same.TXT"]
+                .map(|path| json!({"path":path,"edits":[{"oldText":"old","newText":"new"}]}));
+            let args = json!({"dryRun":preview,"files":files});
+            let err =
+                exec_edit(&args, dir.path(), &Default::default(), &Default::default()).unwrap_err();
+            assert!(err.to_string().contains("duplicate path"), "{err}");
+            assert_eq!(fs::read(dir.path().join("same.txt")).unwrap(), b"old");
         }
     }
 
@@ -2648,8 +2604,7 @@ mod tests {
         let mut args = json!({"files":[
             {"path":"a","edits":[{"afterLine":1,"newText":""}]},
             {"path":"b","edits":[{"startLine":1,"endLine":2,"newText":"one\ntwo"}]},
-            {"path":"c","edits":[{"oldText":"two","newText":"three"}]},
-            {"path":"new","content":"created"}
+            {"path":"c","edits":[{"oldText":"two","newText":"three"}]}
         ]});
         // Even a no-op must not bypass the read guard.
         assert!(exec_edit(&args, cwd, &views, &undo).is_err());
@@ -2690,11 +2645,10 @@ mod tests {
         args["_preview_base"] = Value::Null;
         let out = exec_edit(&args, cwd, &views, &undo).unwrap();
         assert_eq!(out.matches("no-op skipped").count(), 2);
-        assert_eq!(undo.lock().unwrap().len(), 2);
+        assert_eq!(undo.lock().unwrap().len(), 1);
         assert_eq!(fs::read_to_string(cwd.join("a")).unwrap(), "other\n");
         assert_eq!(fs::read_to_string(cwd.join("b")).unwrap(), "one\ntwo\n");
         assert_eq!(fs::read_to_string(cwd.join("c")).unwrap(), "one\nthree\n");
-        assert_eq!(fs::read_to_string(cwd.join("new")).unwrap(), "created");
     }
 
     #[test]
@@ -2725,13 +2679,12 @@ mod tests {
             "x = 1\ny = 2\n"
         );
 
-        // Multi-file edit + new file creation in one call.
+        // Multi-file patch followed by independent creation.
         let out = exec_edit(
             &json!({
                 "files": [
                     {"path": "a.py", "edits": [{"oldText": "x = 1", "newText": "x = 10"}]},
-                    {"path": "b.py", "edits": [{"oldText": "z = 3", "newText": "z = 30"}]},
-                    {"path": "sub/c.py", "content": "w = 40\n"}
+                    {"path": "b.py", "edits": [{"oldText": "z = 3", "newText": "z = 30"}]}
                 ]
             }),
             dir.path(),
@@ -2741,7 +2694,13 @@ mod tests {
         .unwrap();
         assert!(out.contains("=== a.py ==="), "{out}");
         assert!(out.contains("=== b.py ==="), "{out}");
-        assert!(out.contains("=== sub/c.py ==="), "{out}");
+        exec_write(
+            &json!({"path":"sub/c.py","content":"w = 40\n"}),
+            dir.path(),
+            &views,
+            &undo,
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("a.py")).unwrap(),
             "x = 10\ny = 2\n"
@@ -2762,15 +2721,15 @@ mod tests {
         let views = Arc::new(Mutex::new(FileViewTracker::default()));
         let undo = Arc::new(Mutex::new(FileUndoStack::default()));
 
-        // Create via edit(path, content), then immediately rewrite twice without reading.
-        exec_edit(
+        // Create via write, then immediately rewrite without reading.
+        exec_write(
             &json!({"path": "small.py", "content": "v = 1\n"}),
             dir.path(),
             &views,
             &undo,
         )
         .unwrap();
-        exec_edit(
+        exec_write(
             &json!({"path": "small.py", "content": "v = 2\n"}),
             dir.path(),
             &views,
@@ -2784,7 +2743,7 @@ mod tests {
 
         // External edit invalidates the view and blocks content rewrite.
         fs::write(dir.path().join("small.py"), "v = 999\n").unwrap();
-        let err = exec_edit(
+        let err = exec_write(
             &json!({"path": "small.py", "content": "v = 3\n"}),
             dir.path(),
             &views,
@@ -2795,14 +2754,14 @@ mod tests {
         assert!(err.contains("File changed since read"), "{err}");
 
         // Preloading a small existing file (as ContextBroker does for child workers)
-        // allows immediate whole-file edit(content) while preserving hash staleness checks.
+        // allows immediate whole-file write while preserving hash staleness checks.
         let preloaded = dir.path().join("preloaded.py");
         fs::write(&preloaded, "old = 1\n").unwrap();
         views
             .lock()
             .unwrap()
             .record_preloaded(&preloaded, b"old = 1\n");
-        exec_edit(
+        exec_write(
             &json!({"path": "preloaded.py", "content": "new = 2\n"}),
             dir.path(),
             &views,
@@ -2812,7 +2771,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&preloaded).unwrap(), "new = 2\n");
 
         fs::write(&preloaded, "external = 9\n").unwrap();
-        let err2 = exec_edit(
+        let err2 = exec_write(
             &json!({"path": "preloaded.py", "content": "new = 3\n"}),
             dir.path(),
             &views,
@@ -2824,7 +2783,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ghost_write_tool_is_rejected_as_unknown() {
+    async fn write_is_a_first_class_tool() {
         let dir = tempfile::tempdir().unwrap();
         let session = SessionStore::open_at(dir.path().join("session.jsonl")).unwrap();
         let views = Arc::new(Mutex::new(FileViewTracker::default()));
@@ -2848,13 +2807,8 @@ mod tests {
             cancel_rx,
         )
         .await;
-        assert!(out.is_error);
-        assert!(
-            out.content.contains("Unknown tool: write"),
-            "{}",
-            out.content
-        );
-        assert!(!dir.path().join("ghost.txt").exists());
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(fs::read(dir.path().join("ghost.txt")).unwrap(), b"nope");
     }
 
     #[test]

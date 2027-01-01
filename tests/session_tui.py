@@ -352,22 +352,24 @@ def audit(root):
 
                 if "CHECK_VALIDITY" in texts:
                     steps = [
-                        ("edit", {"path": "validity.test.js", "content": "// initial\n"}),
+                        ("write", {"path": "validity.test.js", "content": "// initial\n"}),
                         ("bash", {"command": "node --test validity.test.js"}),
-                        ("edit", {"path": "validity.test.js", "content": "// edited\n"}),
+                        ("edit", {"path": "validity.test.js", "edits": [{"oldText": "initial", "newText": "edited"}]}),
                         ("bash", {"command": "node --test validity.test.js"}),
                         ("bash", {"command": "printf '// shell-edited\\n' > validity.test.js"}),
                         ("bash", {"command": "node --test validity.test.js"}),
                     ]
-                    count = sum(i.get("type") == "function_call_output"
+                    count = sum(i.get("type") in ("function_call_output", "custom_tool_call_output")
                                 and i.get("call_id", "").startswith("call_valid_") for i in inp)
                     if count < len(steps):
                         name, args = steps[count]
-                        emit({"type": "response.output_item.done", "item": {
-                            "type": "function_call", "id": f"fc_valid_{count}",
-                            "call_id": f"call_valid_{count}", "name": name,
-                            "arguments": json.dumps(args),
-                        }})
+                        item = {"name": name, "call_id": f"call_valid_{count}"}
+                        if name == "write":
+                            item.update(type="custom_tool_call", status="completed", id="ctc_valid_0",
+                                        input=f"*** File: {args['path']}\n{args['content']}")
+                        else:
+                            item.update(type="function_call", id=f"fc_valid_{count}", arguments=json.dumps(args))
+                        emit({"type": "response.output_item.done", "item": item})
                     else:
                         emit({"type": "response.output_text.delta", "delta": "VALIDITY_CAPTURED"})
                     emit({"type": "response.completed", "response": {}})

@@ -817,7 +817,7 @@ fn kept_tail_file_paths(
                     paths.insert(crate::agent::tools::resolve_path(cwd, raw));
                 }
             }
-            "edit" => {
+            "edit" | "write" => {
                 if let Some(args) = crate::agent::session::receipt_args(
                     &entries[..entry_idx],
                     tool_name,

@@ -19,15 +19,15 @@ def case(lab, name, change, allowed):
     initial = read if change == "partial" else ("read", {"path": name})
     patch = {"oldText": "four", "newText": "FOUR"} if change == "text" else {
         "afterLine": 4, "newText": "five"}
-    first = run(lab, name, initial, ("edit", {"files": [
-        {"path": name, "edits": [patch]}, {"path": name + ".new", "content": "ok"}]}))
+    first = run(lab, name, initial, ("edit", {"path": name, "edits": [patch]}),
+                ("write", {"path": name + ".new", "content": "ok"}))
     assert not any(e["isError"] for e in first), first
     if change == "external":
         path.write_text(path.read_text().replace("one", "other"))
     before = path.read_text()
     edit = ("edit", {"path": name, "edits": [{"startLine": 1, "newText": "ONE"}]})
     if change == "rewrite":
-        edit = ("edit", {"path": name, "content": "replacement"})
+        edit = ("write", {"path": name, "content": "replacement"})
     calls = [edit] if change == "blind" else [read, edit]
     events = run(lab, name if change != "other" else "different", *calls)
     assert events[-1]["isError"] != allowed, events

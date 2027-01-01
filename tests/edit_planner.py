@@ -35,11 +35,12 @@ def blocked(lab):
         for j, order in enumerate(itertools.permutations(values)):
             path.write_text(base)
             new = lab.wd / f"unpublished-{i}-{j}"
-            files = [{"path": new.name, "content": "must not appear"},
+            new.write_text("original")
+            files = [{"path": new.name, "edits": [{"oldText": "original", "newText": "must not appear"}]},
                      {"path": path.name, "edits": [dict(startLine=1, endLine=4, newText=v) for v in order]}]
             result = run(lab, f"blocked-{i}-{j}", ("read", {"path": path.name}),
                          ("edit", {"files": files}))[-1]
-            assert result["isError"] and path.read_text() == base and not new.exists(), result
+            assert result["isError"] and path.read_text() == base and new.read_text() == "original", result
     print("PASS conflicting replacements, moves, uncertain alignment, no partial writes")
 
 
@@ -47,12 +48,17 @@ def repair(lab):
     left, right = lab.wd / "left", lab.wd / "right"
     left.write_text("one\ntwo\n")
     right.write_text("repeat\nmore\nrepeat\n")
-    files = [{"path": "created", "content": "ok"},
+    (lab.wd / "created").write_text("before")
+    files = [{"path": "created", "edits": [{"oldText": "before", "newText": "ok"}]},
              {"path": "left", "edits": [{"oldText": "missing1", "newText": "ONE"},
                                         {"oldText": "missing2", "newText": "TWO"}]},
              {"path": "right", "edits": [{"oldText": "repeat", "newText": "done"}]}]
     fixes = [{"file": 2, "op": 1, "oldText": "one"}, {"file": 2, "op": 2, "oldText": "two"},
              {"file": 3, "op": 1, "nearLine": 3}]
+    rejected = run(lab, 'ambiguous-target', ('edit', {'files': files}),
+                   ('edit', {'retry': 'op0', 'oldText': 'one'}))
+    assert 'No unique failed operation' in str(rejected[-1]), rejected
+    assert (lab.wd / 'created').read_text() == 'before'
     result = run(lab, "repair", ("edit", {"files": files}), ("edit", {"retry": "op0", "fixes": fixes}))
     assert [e["isError"] for e in result] == [True, False], result
     prompt = lab.alpha.bodies()[-2]["messages"]
@@ -63,6 +69,17 @@ def repair(lab):
     assert left.read_text() == "ONE\nTWO\n" and right.read_text() == "repeat\nmore\ndone\n"
     print("PASS three independent problems, two files, one repair request")
 
+    files = files[:2]
+    files[0]['edits'][0].update(oldText='ok', newText='updated')
+    files[1]['edits'][0].update(oldText='ONE', newText='first')
+    files[1]['edits'][1].update(newText='second')
+    result = run(lab, 'direct', ('edit', {'files': files}),
+                 ('edit', {'retry': 'op0', 'oldText': 'still missing'}),
+                 ('edit', {'retry': 'op1', 'oldText': 'TWO'}))
+    assert [e['isError'] for e in result] == [True, True, False], result
+    assert left.read_text() == 'first\nsecond\n' and (lab.wd / 'created').read_text() == 'updated'
+    print('PASS chained direct retry targets file 2, operation 2')
+
 
 def withheld(lab):
     # Abandoned or truncated diagnostic text cannot grant read coverage.
@@ -72,7 +89,7 @@ def withheld(lab):
         initial = ("read", {"path": sid, "limit": 1})
         files = [{"path": sid, "edits": [dict(startLine=1, endLine=2, newText="new")]}]
         if sid == "abandoned":
-            files.append({"path": sid, "content": "duplicate path"})
+            files.append({"path": sid, "edits": [dict(oldText="first", newText="duplicate path")]})
         else:
             for i in range(5):
                 path = lab.wd / f"large-{i}"

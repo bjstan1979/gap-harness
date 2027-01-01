@@ -65,10 +65,10 @@ def blind_overwrite_is_reported_and_recoverable(lab):
     file = lab.wd / "cfg"
     file.write_text("seen\n")
     lab.run([[call("read", path="cfg"), DONE], [bash("echo HUMAN > cfg"), DONE],
-             [call("edit", path="cfg", content="mine\n"), DONE],
+             [call("write", path="cfg", content="mine\n"), DONE],
              [call("read", path="cfg"), DONE],
-             [call("edit", path="cfg", content="mine\n"), DONE],
-             [call("undo", action="undo", path="cfg"), DONE], OK])
+             [call("write", path="cfg", content="mine\n"), DONE],
+             [call("undo", action="undo", path="cfg"), DONE], OK], GAP_RAW_WRITE="0")
     outputs = [x["output"] for x in lab.bodies[-1]["input"] if x.get("type") == "function_call_output"]
     assert "changed since" in outputs[-4], outputs[-4]
     assert "restored" in outputs[-1], outputs[-1]
@@ -315,10 +315,11 @@ def full_history_keeps_old_outputs_images_and_edit_views(lab):
 def edit_preview_retry_accepts_alias_but_refuses_ambiguous_flags(lab):
     for index, flags in enumerate([{"dry_run": False}, {"dryRun": False, "dry_run": True}]):
         name = f"preview-{index}"
-        lab.run([[call("edit", path=name, content="ok", dry_run=True), DONE],
+        (lab.wd / name).write_text("old")
+        lab.run([[call("edit", path=name, edits=[dict(oldText="old", newText="ok")], dry_run=True), DONE],
                  [call("edit", retry="c_1_0", **flags), DONE], OK], sid=name)
         if index:
-            assert "Specify only one" in lab.output() and not (lab.wd / name).exists()
+            assert "Specify only one" in lab.output() and (lab.wd / name).read_text() == "old"
         else:
             assert (lab.wd / name).read_text() == "ok"
 
@@ -433,48 +434,37 @@ def web_fetch_routes_each_hop_through_environment_proxy(lab):
 
 
 @case
-def rewrite_draft_can_resume_after_full_read_without_resending_batch(lab):
+def write_requires_full_read_and_does_not_create_an_edit_draft(lab):
     target = lab.wd / "stub"
     target.write_text("old\nmore\n")
     payload = "implementation\n" * 400
-    files = [dict(path="created", content=payload), dict(path="stub", content="new\n")]
-
-    def inspect():
-        assert "edit draft c_1_0" in lab.output() and "full read" in lab.output()
-        assert not (lab.wd / "created").exists() and target.read_text() == "old\nmore\n"
-        return [call("read", path="stub"), DONE]
-
-    lab.run([[call("edit", files=files), DONE], inspect,
-             [call("edit", retry="c_1_0"), DONE], OK])
+    lab.run([[call("write", path="created", content=payload), DONE],
+             [call("write", path="stub", content="new\n"), DONE],
+             [call("read", path="stub"), DONE],
+             [call("write", path="stub", content="new\n"), DONE], OK], GAP_RAW_WRITE="0")
+    assert 'full read' in lab.output(-3) and '[edit draft' not in lab.output(-3)
     assert target.read_text() == "new\n" and (lab.wd / "created").read_text() == payload
-    assert payload not in str(lab.bodies[-1]["input"][-1])
 
 
 @case
-def rewrite_draft_corrects_only_failed_content(lab):
-    target = lab.wd / "stub"
-    target.write_text("old")
-    files = [dict(path="created", content="keep"), dict(path="stub", content="")]
-    lab.run([[call("read", path="stub"), DONE],
-             [call("edit", files=files), DONE],
-             [call("edit", retry="c_2_0", fixes=[dict(file=2, op=1, newText="fixed")]), DONE], OK])
-    assert target.read_text() == "fixed" and (lab.wd / "created").read_text() == "keep"
+def edit_retry_after_independent_write(lab):
+    (lab.wd / "stub").write_text("old")
+    lab.run([[call("write", path="created", content="keep"), DONE],
+             [call("edit", path="stub", edits=[dict(oldText="missing", newText="fixed")]), DONE],
+             [call("edit", retry="c_2_0", fixes=[dict(file=1, op=1, oldText="old")]), DONE], OK],
+            GAP_RAW_WRITE="0")
+    assert (lab.wd / "stub").read_text() == "fixed" and (lab.wd / "created").read_text() == "keep"
 
 
 @case
-def rewrite_draft_can_switch_large_target_to_local_patch(lab):
+def oversized_write_can_switch_to_local_patch(lab):
     target = lab.wd / "large"
     target.write_text("unchanged\n" * 120 + "old\n")
-    files = [dict(path="created", content="keep"), dict(path="large", content="unsafe")]
-
-    def correct():
-        hint = lab.output()
-        assert "exceeds 120 lines" in hint and not (lab.wd / "created").exists()
-        assert "file:2,op:1,oldText:" in hint and "revalidated" in hint, hint
-        assert "will apply" not in hint and "omit oldText" not in hint, hint
-        return [call("edit", retry="c_2_0", fixes=[dict(file=2, op=1, oldText="old", newText="new")]), DONE]
-
-    lab.run([[call("read", path="large"), DONE], [call("edit", files=files), DONE], correct, OK])
+    lab.run([[call("write", path="created", content="keep"), DONE],
+             [call("write", path="large", content="unsafe"), DONE],
+             [call("edit", path="large", edits=[dict(oldText="old", newText="new")]), DONE], OK],
+            GAP_RAW_WRITE="0")
+    assert 'exceeds 120 lines' in lab.output(-2)
     assert target.read_text() == "unchanged\n" * 120 + "new\n"
     assert (lab.wd / "created").read_text() == "keep"
 
@@ -560,48 +550,23 @@ def script_parameters_follow_actual_placeholders(lab):
 
 @case
 def edit_mixed_draft_preview_commit_and_undo(lab):
-    module = lab.wd / "模块.py"
-    source = "\ufeffkey\r\nuse(key)\nif a:\r\n\twork()\r\nif b:\n\twork()\n".encode()
-    module.write_bytes(source)
-    config = lab.wd / "config"
-    config.write_bytes(b"a\r\nb\r\n")
-    created = lab.wd / "nested" / "README"
-    files = [
-        dict(path=module.name, edits=[
-            dict(oldText="work()", nearLine=6, newText="prepare()\nwork()"),
-            dict(oldText="key", nearLine=2, newText="renamed"),
-        ]),
-        dict(path="config", edits=[dict(old_text="typo", new_text="B")]),
-        dict(path="nested/README", content="中文🧪"),
-    ]
-
-    applied = []
-
-    def undo_in_same_runtime():
-        applied.append(module.read_bytes())
-        return [call("undo", action="undo", path=module.name), DONE]
-
-    lab.run([
-        [call("edit", files=files, dryRun=True), DONE],
-        [call("edit", retry="c_1_0", fixes=[dict(file=2, op=1, oldText="b")]), DONE],
-        [call("edit", retry="c_2_0", dryRun=False, verify="printf x >> checks"), DONE],
-        undo_in_same_runtime, OK,
-    ])
-    assert "Nothing written" in lab.output(body=1)
-    assert "Preview only" in lab.output(body=2), lab.output(body=2)
-    assert "Verification exit 0" in lab.output(body=3), lab.output(body=3)
-    assert applied[0] == (
-        "\ufeffkey\r\nuse(renamed)\nif a:\r\n\twork()\r\nif b:\n\tprepare()\n\twork()\n".encode())
-    assert config.read_bytes() == b"a\r\nB\r\n" and created.read_text() == "中文🧪"
+    module = lab.wd / "module"
+    module.write_text("old\n")
+    lab.run([[call("edit", path="module", edits=[dict(oldText="missing", newText="new")], dryRun=True), DONE],
+             [call("edit", retry="c_1_0", fixes=[dict(file=1, op=1, oldText="old")]), DONE],
+             [call("edit", retry="c_2_0", dryRun=False, verify="printf x >> checks"), DONE],
+             [call("undo", action="undo", path="module"), DONE],
+             [call("write", path="nested/README", content="中文🧪"), DONE], OK], GAP_RAW_WRITE="0")
+    assert module.read_text() == "old\n"
     assert (lab.wd / "checks").read_text() == "x"
-    assert module.read_bytes() == source and config.read_bytes() == b"a\r\nB\r\n", lab.output()
-
+    assert (lab.wd / "nested/README").read_text() == "中文🧪"
 
 @case
 def edit_conflicts_never_publish_earlier_files_or_verify(lab):
     path = lab.wd / "target"
     original = "aaaa\nkey\nxx\nuse(key)\nend\n"
     path.write_text(original)
+    (lab.wd / "first").write_text("safe")
     invalid = [
         [dict(oldText="aaa", newText="x")],
         [dict(oldText="key", nearLine=3, newText="wrong")],
@@ -609,33 +574,34 @@ def edit_conflicts_never_publish_earlier_files_or_verify(lab):
         [dict(startLine=2, nearLine=4, newText="wrong")],
     ]
     lab.run([[call("read", path=path.name), DONE]] + [
-        [call("edit", files=[dict(path="first", content="leak"),
+        [call("edit", files=[dict(path="first", edits=[dict(oldText="safe", newText="leak")]),
                              dict(path=path.name, edits=ops)], verify="touch verified"), DONE]
         for ops in invalid] + [OK])
     for i in range(1, len(invalid) + 1):
         assert "Nothing written" in lab.output(-i), lab.output(-i)
     assert path.read_text() == original
-    assert not (lab.wd / "first").exists() and not (lab.wd / "verified").exists()
+    assert (lab.wd / "first").read_text() == "safe" and not (lab.wd / "verified").exists()
 
 
 @case
 def edit_preview_recheck_after_external_change(lab):
     path = lab.wd / "config"
     path.write_text("title\noriginal\n")
+    (lab.wd / "new").write_text("safe")
 
     def change_and_reread():
         path.write_text("external\ntitle\noriginal\n")
         return [call("read", path=path.name), DONE]
 
     lab.run([[call("read", path=path.name), DONE],
-             [call("edit", files=[dict(path="new", content="leak"),
+             [call("edit", files=[dict(path="new", edits=[dict(oldText="safe", newText="leak")]),
                                   dict(path=path.name, edits=[dict(startLine=2, newText="bad")])],
                    dryRun=True), DONE],
              change_and_reread,
              [call("edit", retry="c_2_0", dryRun=False, verify="touch verified"), DONE], OK])
     assert "changed since preview" in lab.output(), lab.output()
     assert path.read_text() == "external\ntitle\noriginal\n"
-    assert not (lab.wd / "new").exists() and not (lab.wd / "verified").exists()
+    assert (lab.wd / "new").read_text() == "safe" and not (lab.wd / "verified").exists()
 
 
 @case

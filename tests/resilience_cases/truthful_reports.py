@@ -97,8 +97,9 @@ def a_repeated_command_that_works_settles_its_error(lab):
 
 @case
 def a_chain_of_checks_counts_when_all_of_it_ran(lab):
+    lab.env['GAP_RAW_WRITE'] = '0'
     (lab.wd / "test_a.sh").write_text("exit 0\n")
-    lab.run([[call("edit", path="note.txt", content="test context\n"), DONE],
+    lab.run([[call("write", path="note.txt", content="test context\n"), DONE],
              [bash("bash test_a.sh && bash test_a.sh"), DONE],
              [bash("bash test_a.sh && exit 0 && false"), DONE], OK])
     status = [str(body["input"][-1]) for body in lab.bodies]
@@ -108,7 +109,8 @@ def a_chain_of_checks_counts_when_all_of_it_ran(lab):
 
 @case
 def references_in_a_reduced_request_lead_somewhere(lab):
-    lab.run([[call("edit", path="f", content="x" * 9000), DONE], (400, "context_length_exceeded"), OK])
+    lab.env['GAP_RAW_WRITE'] = '0'
+    lab.run([[call("write", path="f", content="x" * 9000), DONE], (400, "context_length_exceeded"), OK])
     cut = next(json.loads(x["arguments"]) for x in lab.bodies[-1]["input"] if x.get("type") == "function_call")
     assert cut["_truncated"]
     lab.run([[call("history_ref", entryId=cut["entryId"], toolCallId=cut["toolCallId"]), DONE], OK], prompt="again")
@@ -603,6 +605,7 @@ def edit_and_tools_tolerate_zero_filled_optional_fields(lab):
 
 @case
 def edit_preserves_bom_literal_quotes_and_rejects_empty_path(lab):
+    lab.env['GAP_RAW_WRITE'] = '0'
     (lab.wd / "bom.txt").write_bytes(b"\xef\xbb\xbfFIRST\nSECOND\n")
     (lab.wd / "quotes.rs").write_text('fn f() {\n    let c = \u201csmart\u201d;\n}\n')
     (lab.wd / "eof.txt").write_text("a\nlast_frag\n")
@@ -611,10 +614,10 @@ def edit_preserves_bom_literal_quotes_and_rejects_empty_path(lab):
         [call("edit", path="bom.txt", edits=[{"oldText": "FIRST", "newText": "FIRST_OK"}]), DONE],
         [call("edit", path="quotes.rs", edits=[{"oldText": 'let c = "smart";', "newText": 'let c = "ascii";'}]), DONE],
         [call("edit", path="eof.txt", edits=[{"oldText": "frag\n", "newText": "FRAG\n"}]), DONE],
-        [call("edit", path="", content="x"), DONE],
+        [call("write", path="", content="x"), DONE],
         OK,
     ])
-    assert "non-empty" in lab.output(), lab.output()
+    assert "Invalid write path" in lab.output(), lab.output()
     assert (lab.wd / "bom.txt").read_bytes() == b"\xef\xbb\xbfFIRST_OK\nSECOND\n"
     assert "oldText not found" in lab.output(-3)
     assert (lab.wd / "quotes.rs").read_text() == 'fn f() {\n    let c = “smart”;\n}\n'
@@ -696,8 +699,9 @@ def update_plan_persists_restores_after_compaction_and_rolls_back(lab):
 
 @case
 def budget_stops_inside_batch_and_survives_restart(lab):
-    first = call('edit', path='first', content='one')
-    second = call('edit', path='second', content='two')
+    lab.env['GAP_RAW_WRITE'] = '0'
+    first = call("write", path='first', content='one')
+    second = call("write", path='second', content='two')
     proc = lab.popen([[first, second, DONE], ['stall']], '-p', 'batch', GAP_MAX_TURN_TOOL_CALLS='1')
     try:
         assert lab.stalled.wait(10)
@@ -870,7 +874,9 @@ def edit_verify_uses_process_not_printed_header(lab):
         "python3 -m unittest 2>&1; echo done",
         "python3 -m unittest discover -p nonexistent*.py",
     ]
-    proc = lab.run([[call("edit", path=f"f{i}", content="ok", verify=cmd), DONE]
+    for i in range(len(commands)):
+        (lab.wd / f"f{i}").write_text("initial")
+    proc = lab.run([[call("edit", path=f"f{i}", edits=[dict(oldText="initial", newText="ok")], verify=cmd), DONE]
                     for i, cmd in enumerate(commands)] + [OK])
     rows = events(proc, "tool_end")
     # Python versions differ on whether no tests is exit 0 or 5.

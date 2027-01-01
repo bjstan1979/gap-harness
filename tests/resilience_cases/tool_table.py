@@ -64,4 +64,4 @@ def subagents_get_only_the_tools_of_their_mode(lab):
     assert allowed["explore"] == {"read", "glob", "grep", "repo_map", "web_fetch", "web_search",
                                   "mcp_search", "history_ref"}, allowed["explore"]
     assert allowed["worker"] == allowed["explore"] | {
-        "edit", "bash", "bg_task", "skill", "mcp_call", "script_call", "undo"}, allowed["worker"]
+        "edit", "write", "bash", "bg_task", "skill", "mcp_call", "script_call", "undo"}, allowed["worker"]

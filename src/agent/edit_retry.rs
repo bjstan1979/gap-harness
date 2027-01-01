@@ -14,6 +14,8 @@ pub(super) fn preview(id: &str, diff: &str) -> String {
     )
 }
 
+// Historical drafts may contain whole-file operations. Resolve those only for
+// journal reconstruction; exec_edit rejects content on all live calls.
 fn is_content_entry(entry: &Value) -> bool {
     !entry["content"].is_null() && entry["edits"].as_array().is_none_or(Vec::is_empty)
 }
@@ -39,46 +41,10 @@ pub(super) fn hint(id: &str, args: &Value, file: usize, error: &str) -> String {
     }
     if error.contains("\n[also file ") || error.contains("\n[op ") {
         return format!(
-            "{PREFIX}{id}] Nothing written.{mode} Review all listed problems. Read any missing ranges, then send one edit(retry={id:?}, fixes=[{{file:...,op:...,...changed fields}},...]) covering all corrections. Indices are 1-based.\n{error}"
+            "{PREFIX}{id}] Nothing written.{mode} Review all listed problems. Read any missing ranges, then send one edit(retry={id:?}, fixes=[{{file:...,op:...,...changed fields}},...]) covering all corrections (1-based), or send a fresh edit.\n{error}"
         );
     }
     let entry = args["files"].get(file - 1).unwrap_or(args);
-    if is_content_entry(entry) {
-        let action = if error.contains("full read before replacement")
-            || error.contains("File changed since read")
-        {
-            format!(
-                "Read file {file} in full and review the replacement. If still correct, send edit(retry={id:?}) alone to revalidate."
-            )
-        } else if error.ends_with("Existing file exceeds 120 lines. Use edits")
-            || error.ends_with("Existing file exceeds 400 lines. Use edits")
-            || error.ends_with("Existing file exceeds 16 KiB. Use edits")
-        {
-            let has_reusable = args["files"].is_array() || args["verify"].is_string() || preview;
-            if !has_reusable {
-                return format!(
-                    "Nothing written.\n{error}\nDo not rely on lines from this rejected content. Send a fresh edit(path=..., edits=[{{oldText:...,newText:...}}]) with targeted local edits instead."
-                );
-            }
-            let batch = if args["files"].is_array() {
-                " Other batch entries are retained and revalidated."
-            } else {
-                ""
-            };
-            format!(
-                "Replace this file's draft content with local edits. Send edit(retry={id:?}, fixes=[{{file:{file},op:1,oldText:...,newText:...}}]) alone. Match unique existing text. Append further changes as op:2, op:3, etc.{batch}"
-            )
-        } else if error.ends_with("Use explicit edits to clear an existing file") {
-            format!(
-                "To correct the empty content, use edit(retry={id:?}, fixes=[{{file:{file},op:1,newText:...}}]) with nonempty text. To clear the file, use explicit edits."
-            )
-        } else if error.ends_with("Content already matches. Nothing to replace") {
-            "Skip this unchanged file. Send any remaining edits as a fresh batch.".into()
-        } else {
-            "Review the cause before submitting a corrected edit.".into()
-        };
-        return format!("{PREFIX}{id}] Nothing written.{mode}\n{error}\n{action}");
-    }
     if error.contains("Missing lines supplied from ") {
         return format!(
             "{PREFIX}{id}] Nothing written.{mode} Review the lines below. If correct, send edit(retry={id:?}) alone. Redundant contained line deletions are skipped.\n{error}"
@@ -86,33 +52,90 @@ pub(super) fn hint(id: &str, args: &Value, file: usize, error: &str) -> String {
     }
     if error.contains("File changed since read") {
         return format!(
-            "{PREFIX}{id}] Nothing written.{mode} Re-read the changed target with read (do not use bash), then send edit(retry={id:?}) alone to revalidate. Add fixes only if the content needs changes.\n{error}"
+            "{PREFIX}{id}] Nothing written.{mode} Re-read the changed target with read (do not use bash), then send edit(retry={id:?}) alone to revalidate. Send a fresh edit if changes are needed.\n{error}"
         );
     }
     if error.contains("Stale or missing read view") || error.contains("Unread or truncated") {
         return format!(
-            "{PREFIX}{id}] Nothing written.{mode} Read missing lines with read, then send edit(retry={id:?}) alone to revalidate. Add fixes only if the content needs changes.\n{error}"
+            "{PREFIX}{id}] Nothing written.{mode} Read missing lines with read, then send edit(retry={id:?}) alone to revalidate. Send a fresh edit if changes are needed.\n{error}"
         );
     }
-    let op = error
-        .split_once("Edit #")
-        .and_then(|(_, tail)| tail.split_once(':'))
+    // Strip the known path before looking for planner metadata. File names
+    // and quoted source in diagnostics must not select an operation.
+    let detail = error
+        .strip_prefix(&format!("file {file}: "))
+        .unwrap_or(error);
+    let detail = entry["path"]
+        .as_str()
+        .and_then(|p| detail.strip_prefix(&format!("{p}: ")))
+        .unwrap_or(detail);
+    let op = detail
+        .strip_prefix("Edit #")
+        .and_then(|s| s.split_once(':'))
         .and_then(|(n, _)| n.parse::<usize>().ok())
-        .map_or_else(|| "<index>".into(), |n| n.to_string());
+        .or_else(|| (entry["edits"].as_array()?.len() == 1).then_some(1));
+    let Some(index) = op.filter(|&n| n > 0 && entry["edits"].get(n - 1).is_some()) else {
+        return format!("{PREFIX}{id}] Nothing written.{mode} Send a fresh edit.\n{error}");
+    };
+    let header = format!("{PREFIX}{id}] Nothing written. Target {file}:{index}.{mode}");
     if let Some((_, tail)) = error.split_once("unknown field `")
         && let Some((key, _)) = tail.split_once('`')
-        && let Ok(index) = op.parse::<usize>()
-        && index > 0
         && entry["edits"][index - 1].get(key).is_some()
     {
-        let fix = serde_json::json!({"file":file,"op":index,"removeField":key});
         return format!(
-            "{PREFIX}{id}] Nothing written.{mode} Remove the invalid field with retry={id:?}, fixes=[{fix}]. Include any missing replacement fields in the same fix.\n{error}"
+            "{header} Use edit({{\"retry\":{id:?},\"removeField\":{key:?}}}) with any replacement fields, or send a fresh edit.\n{error}"
         );
     }
-    format!(
-        "{PREFIX}{id}] Nothing written.{mode} Send edit alone with retry={id:?}, fixes=[{{file:{file},op:{op},...changed fields}}] (1-based; next op appends).\n{error}"
-    )
+    let fields = if detail.contains("Ambiguous oldText") {
+        "nearLine=<line>"
+    } else if detail.contains("oldText not found") {
+        "oldText=\"...\""
+    } else {
+        "...changed fields"
+    };
+    format!("{header} Use edit(retry={id:?}, {fields}) or send a fresh edit.\n{error}")
+}
+
+// Expand each shortcut against its own journal receipt, including earlier
+// retries in a chain. Never search the error body for a target.
+fn expand_shortcut(request: &mut Value, id: &str, receipt: &str) -> Result<()> {
+    let Some(fields) = request.as_object_mut() else {
+        bail!("Expected retry object")
+    };
+    let mut fix = serde_json::Map::new();
+    for key in [
+        "oldText",
+        "newText",
+        "startLine",
+        "endLine",
+        "beforeLine",
+        "afterLine",
+        "nearLine",
+        "replaceAll",
+        "removeField",
+    ] {
+        if let Some(value) = fields.remove(key) {
+            fix.insert(key.into(), value);
+        }
+    }
+    if fix.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        !fields.contains_key("fixes"),
+        "Use direct corrections or fixes, not both"
+    );
+    let (file, op) = receipt
+        .strip_prefix(&format!("{PREFIX}{id}] Nothing written. Target "))
+        .and_then(|s| s.split_once('.'))
+        .and_then(|(s, _)| s.split_once(':'))
+        .ok_or_else(|| {
+            anyhow::anyhow!("No unique failed operation. Send a fresh edit or indexed fixes.")
+        })?;
+    fix.insert("file".into(), file.parse::<usize>()?.into());
+    fix.insert("op".into(), op.parse::<usize>()?.into());
+    fields.insert("fixes".into(), Value::Array(vec![Value::Object(fix)]));
+    Ok(())
 }
 
 // Recover the most recent draft, including any prior corrections, without
@@ -168,6 +191,7 @@ pub(crate) fn resolve(entries: &[SessionEntry], request: &Value) -> Result<Value
                         })?;
                     preview_base = Some(base);
                 }
+                expand_shortcut(pending.last_mut().unwrap(), tool_call_id, content)?;
                 expected = Some(tool_call_id);
             }
             // A wait receipt can interleave with a draft. Match its actual
@@ -230,7 +254,7 @@ fn correct(args: &mut Value, request: Value) -> Result<()> {
                 );
             }
             _ => bail!(
-                "Unexpected top-level field {key:?}. Remove it. Use only retry, fixes and optional dryRun/verify settings"
+                "Unexpected top-level field {key:?}. Remove it. Use retry with changed fields or send a fresh edit"
             ),
         }
     }
@@ -576,43 +600,6 @@ mod tests {
     }
 
     #[test]
-    fn oversized_content_only_offers_local_edits() {
-        for limit in ["120 lines", "16 KiB"] {
-            let args = json!({"path":"ledger.py","content":"new","verify":"pytest"});
-            let msg = hint(
-                "draft",
-                &args,
-                1,
-                &format!("file 1: ledger.py: Existing file exceeds {limit}. Use edits"),
-            );
-            assert!(
-                msg.contains("file:1,op:1,oldText:...,newText:...")
-                    && msg.contains("retains verify"),
-                "{msg}"
-            );
-            assert!(
-                !msg.contains("omit oldText")
-                    && !msg.contains("will apply")
-                    && !msg.contains("Other batch entries"),
-                "{msg}"
-            );
-        }
-        // Standalone single-file oversized content with no verify/dryRun/files skips draft retry.
-        let standalone = json!({"path":"ledger.py","content":"new"});
-        let msg = hint(
-            "draft",
-            &standalone,
-            1,
-            "file 1: ledger.py: Existing file exceeds 120 lines. Use edits",
-        );
-        assert!(
-            !msg.contains("[edit draft") && !msg.contains("retry="),
-            "{msg}"
-        );
-        assert!(msg.contains("Send a fresh edit(path=..., edits="), "{msg}");
-    }
-
-    #[test]
     fn stale_edits_file_changed_hint_guides_reread_and_bare_retry() {
         let args = json!({
             "path": "tests/test_regression.py",
@@ -630,36 +617,17 @@ mod tests {
         );
         assert!(msg.contains("edit(retry=\"call_stale\") alone"), "{msg}");
         assert!(!msg.contains("fixes=[{file:1"), "{msg}");
-
-        let standalone_400 = json!({"path": "tests/new_test.py", "content": "new"});
-        let msg_400 = hint(
-            "draft_400",
-            &standalone_400,
-            1,
-            "file 1: tests/new_test.py: Existing file exceeds 400 lines. Use edits",
-        );
-        assert!(
-            !msg_400.contains("[edit draft") && !msg_400.contains("retry="),
-            "{msg_400}"
-        );
-        assert!(
-            msg_400.contains("Send a fresh edit(path=..., edits="),
-            "{msg_400}"
-        );
     }
 
     #[test]
     fn hint_extracts_op_index_from_overlapping_edits_error() {
-        let args = json!({"files": [{"path": "a.gd", "edits": []}]});
+        let args = json!({"files": [{"path": "a.gd", "edits": vec![json!({}); 12]}]});
         let msg = hint(
             "call_1",
             &args,
             1,
             "file 1: a.gd: Edit #12: Overlapping edits with Edit #11 at lines 216..229 and 229..235",
         );
-        assert!(
-            msg.contains("fixes=[{file:1,op:12,...changed fields}]"),
-            "{msg}"
-        );
+        assert!(msg.contains("Target 1:12."), "{msg}");
     }
 }
