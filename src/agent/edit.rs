@@ -2581,7 +2581,44 @@ fn closest_region_hint(lines: &[String], needle: &[&str], near: Option<usize>) -
         }
     }
     let Some((_, _, start)) = best else {
-        return "No similar region found. Read the target again.".into();
+        // Diagnostic only: never turn these hints into edit matches.
+        let (line, reason) = if let Some(n) = near.filter(|&n| n > 0 && n <= lines.len()) {
+            (n, "requested nearLine")
+        } else {
+            // Try one distinctive identifier in one pass. Don't guess between lines.
+            let separator = |c: char| !c.is_alphanumeric() && c != '_';
+            let anchor = anchors
+                .iter()
+                .flat_map(|(_, text)| text.split(separator))
+                .filter(|word| {
+                    word.len() <= 64
+                        && word.chars().count() >= 8
+                        && word.contains(char::is_alphabetic)
+                })
+                .max_by_key(|word| word.len());
+            let unique = anchor.and_then(|word| {
+                let mut hits = lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.split(separator).any(|part| part == word));
+                let (first, _) = hits.next()?;
+                hits.next().is_none().then_some(first + 1)
+            });
+            let Some(n) = unique else {
+                return "No similar region found. Read the target again.".into();
+            };
+            (n, "possible location by shared identifier")
+        };
+        let mut hint = format!("No matching region. Context at line {line} ({reason}):\n");
+        for (i, actual) in lines
+            .iter()
+            .enumerate()
+            .take(line + 3)
+            .skip(line.saturating_sub(4))
+        {
+            hint.push_str(&format!("{:>4} | {:.180}\n", i + 1, actual));
+        }
+        return hint;
     };
     const MAX_HINT_LINES: usize = 20;
     let mut hint = format!("Closest region near line {}:\n", start + 1);
@@ -3980,6 +4017,37 @@ mod tests {
         for part in ["column 2", "column 6", "before", "after"] {
             assert!(err.contains(part), "{err}");
         }
+    }
+
+    #[test]
+    fn missing_text_context_is_bounded_and_diagnostic_only() {
+        let mut lines: Vec<_> = (1..=9).map(|i| format!("row {i}")).collect();
+        lines[4] = "async def calculate_total(price):".into();
+        let needle = "def calculate_total(price, count):";
+        let hint = closest_region_hint(&lines, &["missing"], Some(5));
+        assert!(hint.contains("requested nearLine") && hint.contains("5 | async def"));
+        assert!(hint.contains("row 2") && hint.contains("row 8"));
+        assert!(!hint.contains("row 1") && !hint.contains("row 9"));
+        assert!(closest_region_hint(&lines, &["missing"], Some(usize::MAX)).contains("No similar"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample");
+        let source = lines.join("\n");
+        fs::write(&path, &source).unwrap();
+        let err = apply_edits(
+            &path,
+            &[text_edit(needle, "wrong")],
+            false,
+            &mut FileViewTracker::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("shared identifier") && err.contains("5 | async def"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), source);
+        lines.push("return calculate_total()".into());
+        assert!(closest_region_hint(&lines, &[needle], None).contains("No similar"));
     }
 
     #[test]
