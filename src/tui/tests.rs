@@ -161,6 +161,7 @@ fn hydrate_restores_last_request_across_compaction_and_rollback_notes() {
                 content: "done".into(),
                 thinking: String::new(),
                 tool_calls: Vec::new(),
+                anthropic: None,
                 responses: None,
             },
         })

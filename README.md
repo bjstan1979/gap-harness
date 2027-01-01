@@ -19,6 +19,10 @@ On Windows, put the GNU or MSVC `.exe` in a writable folder. The first launch cr
 
 **Use a trusted workspace.** Following the thin-harness boundary, the agent can execute commands and access files without interactive approval prompts. Use a restricted account or container for untrusted inputs or unattended runs. Session logs can contain sensitive tool output.
 
+On Linux with bubblewrap, run `gap-harness --sandbox workspace-write` to restrict shell, background job and native file tool writes to the working directory (including `-C`). This still allows reads and network access. The existing `GAP_SHELL_WRITE_ROOT` setting now also covers `write`, `edit` and `undo`. See [scope and limitations](docs/configuration.md#工作区写入范围).
+
+Tool processes no longer inherit configured provider key variables by default. A nested CLI started through Bash may need an explicit opt-in such as `GAP_TOOL_ENV_ALLOW=MY_API_KEY`. This grants the variable to **all** tool processes for that run. Prefer in-process subagents when possible.
+
 ```sh
 gap-harness --login codex
 gap-harness -P codex --list-models
@@ -43,7 +47,7 @@ CodeBuddy supports `--login codebuddy`. For any OpenAI-compatible Chat Completio
 gap-harness -P custom -m team/example-model
 ```
 
-For Anthropic Messages, add `"protocol": "anthropic"` alongside `base_url` in the provider entry. Set the URL to the service root or its `/v1` endpoint.
+For Anthropic Messages, add `"protocol": "anthropic"` alongside `base_url` in the provider entry. Set the URL to the service root or its `/v1` endpoint. The official Anthropic endpoint enables automatic prompt caching. Gateways can opt in with `"prompt_caching": true`. Gap selects adaptive thinking for Claude Opus and Sonnet 4.6 and Claude 4.7 or later. For aliases, set `thinking_mode` to `adaptive` or `budget` in the model entry.
 
 ## Work with a session
 

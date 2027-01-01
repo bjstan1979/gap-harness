@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 const MAX_RPC_BYTES: usize = 32 * 1024 * 1024;
@@ -516,7 +516,10 @@ impl McpClient {
     async fn connect(entry: &ConnectionEntry, cwd: &Path) -> Result<Arc<Self>> {
         let inner = match &entry.transport {
             TransportSpec::Stdio { command, args, env } => {
-                let mut cmd = Command::new(command);
+                let mut cmd = super::shell_launch::child(
+                    std::ffi::OsStr::new(command),
+                    super::sandbox::root(),
+                );
                 // Piped stdio still shares the parent console on Windows. wsl.exe
                 // enables VT input there, breaking the TUI's native key events.
                 #[cfg(windows)]

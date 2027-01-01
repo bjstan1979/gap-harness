@@ -1,7 +1,8 @@
 //! The Anthropic Messages protocol (`/v1/messages`, SSE streaming, tool use).
 use crate::provider::codex::is_terminal_rate_limit_error;
 use crate::provider::types::{
-    ChatMessage, ChatRequest, ImageAttachment, StreamEvent, ToolCall, ToolChoice, Usage,
+    AnthropicReplay, ChatMessage, ChatRequest, ImageAttachment, StreamEvent, ToolCall, ToolChoice,
+    Usage,
 };
 use crate::provider::{interrupted, rejected};
 use anyhow::Result;
@@ -37,7 +38,12 @@ pub(super) fn build_anthropic_messages_body(
         }));
     };
 
-    for msg in &req.messages {
+    let turn = req
+        .messages
+        .iter()
+        .rposition(|m| matches!(m, ChatMessage::User {content,..} if !crate::agent::runner::is_async_notice(content)))
+        .unwrap_or(0);
+    for (idx, msg) in req.messages.iter().enumerate() {
         match msg {
             ChatMessage::Harness { content } => {
                 if !content.is_empty() {
@@ -54,17 +60,16 @@ pub(super) fn build_anthropic_messages_body(
             }
             ChatMessage::Assistant {
                 content,
-                thinking,
+                anthropic,
                 tool_calls,
                 ..
             } => {
                 let mut blocks = Vec::new();
-                if replay_reasoning && !thinking.trim().is_empty() {
-                    blocks.push(json!({
-                        "type": "thinking",
-                        "thinking": thinking,
-                    }));
-                }
+                // A tool loop must keep all signed blocks even with history replay off.
+                // Never manufacture unsigned thinking from legacy display strings.
+                let native = anthropic
+                    .as_ref()
+                    .filter(|r| r.route == req.model && (replay_reasoning || idx >= turn));
                 if !content.is_empty() {
                     blocks.push(json!({ "type": "text", "text": content }));
                 }
@@ -82,6 +87,32 @@ pub(super) fn build_anthropic_messages_body(
                 }
                 if blocks.is_empty() {
                     blocks.push(json!({ "type": "text", "text": "" }));
+                }
+                if let Some(native) = native {
+                    let mut tools = blocks.into_iter().filter(|b| b["type"] == "tool_use");
+                    let mut ordered = Vec::new();
+                    let mut text = content.as_str();
+                    for item in &native.blocks {
+                        match item["type"].as_str() {
+                            Some("thinking" | "redacted_thinking") => ordered.push(item.clone()),
+                            Some("text") => {
+                                let len = item["bytes"].as_u64().unwrap_or(0) as usize;
+                                if let Some((part, rest)) = text.split_at_checked(len) {
+                                    if !part.is_empty() {
+                                        ordered.push(json!({"type":"text","text":part}));
+                                    }
+                                    text = rest;
+                                }
+                            }
+                            Some("tool_use") => ordered.extend(tools.next()),
+                            _ => {}
+                        }
+                    }
+                    if !text.is_empty() {
+                        ordered.push(json!({"type":"text","text":text}));
+                    }
+                    ordered.extend(tools);
+                    blocks = ordered;
                 }
                 push_blocks("assistant", blocks);
             }
@@ -210,12 +241,15 @@ struct ContentBlockStart {
     input: Option<Value>,
     text: Option<String>,
     thinking: Option<String>,
+    signature: Option<String>,
+    data: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct AnthropicDelta {
     #[serde(rename = "type")]
     delta_type: Option<String>,
+    signature: Option<String>,
     text: Option<String>,
     thinking: Option<String>,
     partial_json: Option<String>,
@@ -236,9 +270,17 @@ fn apply_usage(target: &mut Option<Usage>, u: &AnthropicUsage) {
         || u.cache_read_input_tokens.is_some()
         || u.cache_creation_input_tokens.is_some()
     {
-        let base = u.input_tokens.unwrap_or(0);
-        let cache_read = u.cache_read_input_tokens.unwrap_or(0);
-        let cache_create = u.cache_creation_input_tokens.unwrap_or(0);
+        let base = u.input_tokens.unwrap_or_else(|| {
+            entry
+                .input_tokens
+                .saturating_sub(entry.cached_tokens)
+                .saturating_sub(entry.cache_creation_input_tokens)
+        });
+        let cache_read = u.cache_read_input_tokens.unwrap_or(entry.cached_tokens);
+        let cache_create = u
+            .cache_creation_input_tokens
+            .unwrap_or(entry.cache_creation_input_tokens);
+        entry.cache_creation_input_tokens = cache_create;
         entry.input_tokens = base.saturating_add(cache_read).saturating_add(cache_create);
         if u.cache_read_input_tokens.is_some() {
             entry.cached_tokens = cache_read;
@@ -252,6 +294,7 @@ fn apply_usage(target: &mut Option<Usage>, u: &AnthropicUsage) {
 
 pub(super) async fn parse_anthropic_sse_stream(
     resp: reqwest::Response,
+    route: String,
     tx: mpsc::UnboundedSender<StreamEvent>,
     source: &str,
 ) -> Result<()> {
@@ -260,6 +303,7 @@ pub(super) async fn parse_anthropic_sse_stream(
     let mut stop_reason = String::new();
     let mut usage: Option<Usage> = None;
     let mut tool_delta_seen = false;
+    let mut native = BTreeMap::<usize, Value>::new();
     let mut message_stopped = false;
 
     let _ = tx.send(StreamEvent::Transport {
@@ -298,6 +342,20 @@ pub(super) async fn parse_anthropic_sse_stream(
             "content_block_start" => {
                 let idx = parsed.index.unwrap_or(0);
                 if let Some(block) = parsed.content_block {
+                    let item = match block.block_type.as_str() {
+                        "thinking" => {
+                            json!({"type":"thinking","thinking":block.thinking.as_deref().unwrap_or(""),"signature":block.signature.unwrap_or_default()})
+                        }
+                        "redacted_thinking" => {
+                            json!({"type":"redacted_thinking","data":block.data})
+                        }
+                        "text" => {
+                            json!({"type":"text","bytes":block.text.as_deref().unwrap_or("").len()})
+                        }
+                        "tool_use" => json!({"type":"tool_use"}),
+                        _ => continue,
+                    };
+                    native.insert(idx, item);
                     match block.block_type.as_str() {
                         "text" => {
                             if let Some(t) = block.text.filter(|s| !s.is_empty()) {
@@ -328,7 +386,29 @@ pub(super) async fn parse_anthropic_sse_stream(
             "content_block_delta" => {
                 let idx = parsed.index.unwrap_or(0);
                 if let Some(delta) = parsed.delta {
-                    match delta.delta_type.as_deref().unwrap_or("") {
+                    let kind = delta.delta_type.as_deref().unwrap_or("");
+                    if let Some(item) = native.get_mut(&idx) {
+                        match kind {
+                            "text_delta" => {
+                                item["bytes"] = json!(
+                                    item["bytes"].as_u64().unwrap_or(0)
+                                        + delta.text.as_deref().unwrap_or("").len() as u64
+                                )
+                            }
+                            "thinking_delta" | "signature_delta" => {
+                                let (key, part) = if kind == "thinking_delta" {
+                                    ("thinking", delta.thinking.as_deref())
+                                } else {
+                                    ("signature", delta.signature.as_deref())
+                                };
+                                if let Value::String(s) = &mut item[key] {
+                                    s.push_str(part.unwrap_or(""));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    match kind {
                         "text_delta" => {
                             if let Some(t) = delta.text.filter(|s| !s.is_empty()) {
                                 let _ = tx.send(StreamEvent::TextDelta(t));
@@ -438,6 +518,20 @@ pub(super) async fn parse_anthropic_sse_stream(
     if !completed.is_empty() {
         stop_reason = "tool_calls".into();
     }
+    native.retain(|_, b| match b["type"].as_str() {
+        Some("thinking") => b["signature"].as_str().is_some_and(|s| !s.is_empty()),
+        Some("redacted_thinking") => b["data"].as_str().is_some_and(|s| !s.is_empty()),
+        _ => true,
+    });
+    if native
+        .values()
+        .any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+    {
+        let _ = tx.send(StreamEvent::AnthropicReplay(AnthropicReplay {
+            route,
+            blocks: native.into_values().collect(),
+        }));
+    }
     for tc in completed {
         let _ = tx.send(StreamEvent::ToolCallDone(tc));
     }
@@ -500,6 +594,7 @@ mod tests {
                         name: "read".into(),
                         arguments: r#"{"path":"a.rs"}"#.into(),
                     }],
+                    anthropic: None,
                     responses: None,
                 },
                 ChatMessage::Tool {
@@ -554,11 +649,10 @@ mod tests {
     }
 
     #[test]
-    fn replay_reasoning_includes_thinking_block_when_enabled() {
+    fn legacy_unsigned_thinking_is_never_synthesized() {
         let body = build_anthropic_messages_body(&sample_req(), 4096, true);
         let assistant_blocks = body["messages"][1]["content"].as_array().unwrap();
-        assert_eq!(assistant_blocks[0]["type"], "thinking");
-        assert_eq!(assistant_blocks[0]["thinking"], "plan");
+        assert_eq!(assistant_blocks[0]["type"], "text");
     }
 
     #[test]

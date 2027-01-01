@@ -254,6 +254,10 @@ fn parse_one_spec(v: &Value, index: usize, shared: &SharedTaskDefaults) -> Resul
     // Ergonomic inference: auto_merge implies worktree=true unless explicitly disabled;
     // worktree=true implies mode='worker' when mode is omitted (still rejects explicit mode='explore').
     let worktree = explicit_worktree.or(shared.worktree).unwrap_or(auto_merge);
+    anyhow::ensure!(
+        !worktree || super::sandbox::root().is_none(),
+        "workspace-write does not permit external worktrees"
+    );
     let mode_str = explicit_mode.unwrap_or_else(|| {
         if worktree {
             "worker".to_owned()
@@ -607,6 +611,7 @@ fn sanitize_branch_part(raw: &str) -> String {
 
 fn git_command(root: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
+    super::secrets::strip(&mut cmd);
     cmd.current_dir(root);
     for key in [
         "GIT_DIR",
@@ -2489,6 +2494,7 @@ mod tests {
                     content: content.clone(),
                     thinking: String::new(),
                     tool_calls: Vec::new(),
+                    anthropic: None,
                     responses: None,
                 },
             })
@@ -2715,6 +2721,7 @@ mod tests {
                                 .to_string(),
                             },
                         ],
+                        anthropic: None,
                         responses: None,
                     },
                 },

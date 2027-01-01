@@ -86,21 +86,73 @@ struct ModelSpec {
     vision: Option<bool>,
     replay_reasoning: Option<bool>,
     prompt_cache_key: Option<bool>,
+    prompt_caching: Option<bool>,
+    thinking_mode: Option<ThinkingMode>,
     extra_body: Option<Fields>,
 }
 
 /// What each thinking level adds to the request, in canonical order.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "Value")]
-struct Efforts(Vec<(String, Fields)>);
+struct Efforts(Vec<(String, Effort)>);
+
+#[derive(Debug, Clone, PartialEq)]
+enum Effort {
+    Level(String),
+    Patch(Fields),
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum ThinkingMode {
+    Adaptive,
+    Budget,
+}
+
+struct AnthropicProfile {
+    adaptive: bool,
+    xhigh: bool,
+    output: u32,
+}
+
+fn anthropic_profile(id: &str) -> AnthropicProfile {
+    let normalized = id.to_ascii_lowercase().replace('.', "-");
+    let name = normalized.rsplit('/').next().unwrap_or("");
+    let mut parts = name.split('-');
+    let claude = parts.next() == Some("claude");
+    let family = parts.next().unwrap_or("");
+    let major = parts
+        .next()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .filter(|v| v.len() <= 2)
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let modern = claude && (major >= 5 || (major == 4 && minor >= 7));
+    let adaptive =
+        modern || (claude && matches!(family, "opus" | "sonnet") && (major, minor) == (4, 6));
+    let output = if adaptive {
+        32_768
+    } else if claude && major == 4 {
+        16_384
+    } else {
+        DEFAULT_ANTHROPIC_MAX_TOKENS
+    };
+    AnthropicProfile {
+        adaptive,
+        xhigh: modern,
+        output,
+    }
+}
 
 impl TryFrom<Value> for Efforts {
     type Error = anyhow::Error;
 
-    /// `["low", "high"]` sends the level as `reasoning_effort`. An object maps a
-    /// level to another `reasoning_effort` value or to the fields to send.
+    /// Resolve level names only once the route and protocol are known.
     fn try_from(value: Value) -> Result<Self> {
-        let mut given: BTreeMap<String, Fields> = BTreeMap::new();
+        let mut given: BTreeMap<String, Effort> = BTreeMap::new();
         match value {
             Value::Array(levels) => {
                 for level in levels {
@@ -108,21 +160,21 @@ impl TryFrom<Value> for Efforts {
                         .as_str()
                         .context("efforts must be level names")?
                         .to_owned();
-                    let fields = effort_fields(&level);
+                    let fields = Effort::Level(level.clone());
                     given.insert(level, fields);
                 }
             }
             Value::Object(map) => {
                 for (level, spec) in map {
                     let fields = match spec {
-                        Value::Object(fields) => fields,
-                        Value::String(name) => {
-                            Fields::from_iter([("reasoning_effort".into(), json!(name))])
+                        Value::Object(fields) => {
+                            check_fields(&fields)?;
+                            Effort::Patch(fields)
                         }
-                        Value::Null => effort_fields(&level),
+                        Value::String(name) => Effort::Level(name),
+                        Value::Null => Effort::Level(level.clone()),
                         _ => bail!("effort '{level}' must be a string, an object or null"),
                     };
-                    check_fields(&fields)?;
                     given.insert(level, fields);
                 }
             }
@@ -153,7 +205,21 @@ fn effort_fields(level: &str) -> Fields {
     Fields::from_iter([("reasoning_effort".into(), json!(level))])
 }
 
-fn anthropic_effort_fields(level: &str) -> Fields {
+fn anthropic_effort_fields(level: &str, adaptive: bool, xhigh: bool) -> Fields {
+    if adaptive && level != "off" {
+        let effort = match level {
+            "minimal" => "low",
+            "xhigh" if !xhigh => "high",
+            v => v,
+        };
+        return Fields::from_iter([
+            (
+                "thinking".into(),
+                json!({"type":"adaptive","budget_tokens":null}),
+            ),
+            ("output_config".into(), json!({"effort":effort})),
+        ]);
+    }
     let thinking = match level {
         "off" => json!({ "type": "disabled" }),
         "minimal" | "low" => json!({ "type": "enabled", "budget_tokens": 2048 }),
@@ -423,9 +489,16 @@ impl Endpoint {
                 .or(discovered_window)
                 .or(self.defaults.context_window)
                 .unwrap_or_else(|| ProviderKind::Custom.default_context_window()),
-            max_output_tokens: route
-                .pick(|s| s.max_output_tokens)
-                .map_or(DEFAULT_MAX_OUTPUT_TOKENS, |n| n as usize),
+            max_output_tokens: route.pick(|s| s.max_output_tokens).map_or_else(
+                || {
+                    if self.protocol == Protocol::Anthropic {
+                        anthropic_profile(route.id).output as usize
+                    } else {
+                        DEFAULT_MAX_OUTPUT_TOKENS
+                    }
+                },
+                |n| n as usize,
+            ),
             supports_reasoning: route.levels().len() > 1,
         }
     }
@@ -458,19 +531,39 @@ impl Route<'_> {
     }
 
     fn efforts(&self) -> Vec<(String, Fields)> {
-        self.pick(|s| s.efforts.clone())
+        let profile = anthropic_profile(self.id);
+        let adaptive = self
+            .pick(|s| s.thinking_mode)
+            .map_or(profile.adaptive, |t| t == ThinkingMode::Adaptive);
+        let anthropic = self.endpoint.protocol == Protocol::Anthropic;
+        let entries = self
+            .pick(|s| s.efforts.clone())
             .map(|e| e.0)
             .unwrap_or_else(|| {
-                let mapper = match self.endpoint.protocol {
-                    Protocol::OpenAi => effort_fields,
-                    Protocol::Anthropic => anthropic_effort_fields,
-                };
                 THINKING_LEVELS
                     .iter()
                     .copied()
-                    .map(|l| (l.to_owned(), mapper(l)))
+                    .filter(|l| {
+                        !(anthropic
+                            && adaptive
+                            && (*l == "minimal" || (*l == "xhigh" && !profile.xhigh)))
+                    })
+                    .map(|l| (l.to_owned(), Effort::Level(l.to_owned())))
                     .collect()
+            });
+        entries
+            .into_iter()
+            .map(|(l, e)| {
+                let fields = match e {
+                    Effort::Patch(p) => p,
+                    Effort::Level(v) if anthropic => {
+                        anthropic_effort_fields(&v, adaptive, profile.xhigh)
+                    }
+                    Effort::Level(v) => effort_fields(&v),
+                };
+                (l, fields)
             })
+            .collect()
     }
 
     fn levels(&self) -> Vec<String> {
@@ -482,7 +575,7 @@ impl Route<'_> {
         }
     }
 
-    fn body(&self, mut req: ChatRequest) -> Value {
+    fn body(&self, mut req: ChatRequest) -> Result<Value> {
         let replay = self.pick(|s| s.replay_reasoning).unwrap_or(false);
         if self.pick(|s| s.vision) == Some(false) {
             drop_images(&mut req.messages);
@@ -493,10 +586,10 @@ impl Route<'_> {
             (wanted, limit) => wanted.or(limit),
         };
         let effort = req.reasoning_effort.take();
-        req.model = self.id.to_owned();
 
         let mut body = match self.endpoint.protocol {
             Protocol::OpenAi => {
+                req.model = self.id.to_owned();
                 let mut body = build_openai_completions_body(&req, replay);
                 let cache_key = req.effective_prompt_cache_key().trim();
                 if self.pick(|s| s.prompt_cache_key).unwrap_or(true) && !cache_key.is_empty() {
@@ -509,8 +602,18 @@ impl Route<'_> {
                 body
             }
             Protocol::Anthropic => {
-                let effective_max = max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
-                build_anthropic_messages_body(&req, effective_max, replay)
+                let effective_max = max_tokens.unwrap_or_else(|| anthropic_profile(self.id).output);
+                let mut body = build_anthropic_messages_body(&req, effective_max, replay);
+                body["model"] = json!(self.id);
+                let automatic = self.pick(|s| s.prompt_caching).unwrap_or_else(|| {
+                    reqwest::Url::parse(&self.endpoint.base_url).is_ok_and(|u| {
+                        u.scheme() == "https" && u.host_str() == Some("api.anthropic.com")
+                    })
+                });
+                if automatic {
+                    body["cache_control"] = json!({"type":"ephemeral"});
+                }
+                body
             }
         };
         for spec in [&self.endpoint.defaults, &self.spec] {
@@ -528,25 +631,49 @@ impl Route<'_> {
                 merge_patch(&mut body, fields);
             }
         }
-        if self.endpoint.protocol == Protocol::Anthropic
-            && let Some(budget) = body
-                .get("thinking")
-                .and_then(|t| t.get("budget_tokens"))
-                .and_then(Value::as_u64)
-            && let Some(cur_max) = body.get("max_tokens").and_then(Value::as_u64)
-            && cur_max <= budget
-        {
-            let needed = budget.saturating_add(4096);
-            let target = match limit {
-                Some(cap) => needed.min(cap as u64),
-                None => needed,
-            };
-            body["max_tokens"] = json!(target);
-            if target <= budget && target > 1024 {
-                body["thinking"]["budget_tokens"] = json!(target - 1024);
+        if self.endpoint.protocol == Protocol::Anthropic {
+            let mut max = body["max_tokens"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .context("Anthropic max_tokens must be positive")?;
+            if let Some(cap) = max_tokens {
+                max = max.min(cap as u64);
             }
+            let thinking = &body["thinking"];
+            if thinking["type"] == "enabled" {
+                let budget = thinking["budget_tokens"]
+                    .as_u64()
+                    .filter(|n| *n >= 1024)
+                    .context("Anthropic budget_tokens must be at least 1024")?;
+                if max <= budget
+                    && max_tokens.is_none()
+                    && ![&self.endpoint.defaults, &self.spec].iter().any(|s| {
+                        s.extra_body
+                            .as_ref()
+                            .is_some_and(|f| f.contains_key("max_tokens"))
+                    })
+                {
+                    max = budget
+                        .checked_add(4096)
+                        .context("thinking budget too large")?;
+                }
+                ensure!(
+                    max > 1024,
+                    "Anthropic max_tokens must exceed 1024 for budget thinking"
+                );
+                if max <= budget {
+                    body["thinking"]["budget_tokens"] =
+                        json!(budget.min(max.saturating_sub(1024).max(1024)));
+                }
+            } else {
+                ensure!(
+                    thinking.get("budget_tokens").is_none(),
+                    "budget_tokens requires thinking.type=enabled"
+                );
+            }
+            body["max_tokens"] = json!(max);
         }
-        body
+        Ok(body)
     }
 }
 
@@ -620,13 +747,15 @@ pub struct CustomProvider {
 }
 
 impl CustomProvider {
-    pub(crate) fn replays_reasoning(&self, model: &str) -> bool {
+    pub(crate) fn reasoning_replay(&self, model: &str) -> (bool, bool) {
         Config::load()
             .and_then(|c| {
-                c.route(model)
-                    .map(|r| r.pick(|s| s.replay_reasoning).unwrap_or(false))
+                c.route(model).map(|r| {
+                    let all = r.pick(|s| s.replay_reasoning).unwrap_or(false);
+                    (r.endpoint.protocol == Protocol::Anthropic || all, all)
+                })
             })
-            .unwrap_or(false)
+            .unwrap_or_default()
     }
 
     pub fn new() -> Result<Self> {
@@ -709,8 +838,9 @@ impl CustomProvider {
         let config = Config::load()?;
         let model = req.model.clone();
         let route = config.route(&model)?;
+        crate::agent::secrets::refresh();
         let headers = route.endpoint.request_headers(route.name)?;
-        let body = route.body(req);
+        let body = route.body(req)?;
         if let Some(probe) = probe {
             probe.observe(&body);
         }
@@ -747,7 +877,9 @@ impl CustomProvider {
         }
         match route.endpoint.protocol {
             Protocol::OpenAi => parse_openai_sse_stream(resp, tx, route.name).await,
-            Protocol::Anthropic => parse_anthropic_sse_stream(resp, tx, route.name).await,
+            Protocol::Anthropic => {
+                parse_anthropic_sse_stream(resp, model.clone(), tx, route.name).await
+            }
         }
     }
 }

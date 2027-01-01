@@ -309,7 +309,9 @@ impl AgentRuntime {
                     draft.clear();
                 }
                 StreamEvent::Usage(u) => self.compaction_usage.add(&u),
-                StreamEvent::ToolCallReady(_) | StreamEvent::ResponsesReplay(_) => {}
+                StreamEvent::ToolCallReady(_)
+                | StreamEvent::AnthropicReplay(_)
+                | StreamEvent::ResponsesReplay(_) => {}
                 StreamEvent::ToolCallDone(_) => {
                     tool_err = Some(anyhow::anyhow!("Compactor returned a tool call"));
                 }

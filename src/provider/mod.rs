@@ -44,11 +44,12 @@ impl ProviderClient {
         }
     }
 
-    pub(crate) fn replays_reasoning(&self, model: &str) -> bool {
+    /// Whether to count replayed thinking, and whether it covers earlier turns.
+    pub(crate) fn reasoning_replay(&self, model: &str) -> (bool, bool) {
         match self {
-            Self::CodeBuddy(p) => p.replays_reasoning(model),
-            Self::Codex(_) => false,
-            Self::Custom(p) => p.replays_reasoning(model),
+            Self::CodeBuddy(p) => (p.replays_reasoning(model), false),
+            Self::Codex(_) => (false, false),
+            Self::Custom(p) => p.reasoning_replay(model),
         }
     }
 

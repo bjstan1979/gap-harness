@@ -29,6 +29,10 @@ use std::sync::Arc;
     about = "Minimal Rust coding-agent harness with native pi-gap discipline"
 )]
 struct Cli {
+    /// Linux: restrict shell and native file tool writes to the working directory
+    #[arg(long,value_parser=["workspace-write"])]
+    sandbox: Option<String>,
+
     /// Print startup configuration sources as JSON without credentials or paths
     #[arg(long, exclusive = true)]
     config_sources: bool,
@@ -177,6 +181,11 @@ fn main() -> Result<()> {
 
 #[tokio::main]
 async fn run(mut cli: Cli) -> Result<()> {
+    agent::sandbox::init(
+        cli.cwd.as_deref().unwrap_or(std::path::Path::new(".")),
+        cli.sandbox.is_some(),
+    )?;
+    agent::secrets::refresh();
     if let Some(path) = cli.job_worker {
         #[cfg(windows)]
         if let Some(command) = cli.job_worker_cmd {

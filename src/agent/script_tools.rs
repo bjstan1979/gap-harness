@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::process::Command;
+
 use tokio::sync::watch;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
@@ -169,6 +169,10 @@ pub fn exec_tool_register(args: &Value) -> Result<String> {
         .filter(|s| !s.is_empty())
         .unwrap_or("register");
 
+    ensure!(
+        action == "list" || super::sandbox::root().is_none(),
+        "workspace-write disables tool registration"
+    );
     match action {
         "list" => {
             let reg = load_registry(&path)?;
@@ -435,7 +439,7 @@ pub async fn exec_script_call(
         None => cwd.to_path_buf(),
     };
 
-    let mut cmd = Command::new(&argv[0]);
+    let mut cmd = super::shell_launch::child(argv[0].as_ref(), super::sandbox::root());
     cmd.args(&argv[1..])
         .current_dir(&effective_cwd)
         .stdin(Stdio::null())
@@ -443,6 +447,8 @@ pub async fn exec_script_call(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     for (k, v) in &entry.env {
+        validate_env_ref_only(v, k)?;
+        super::secrets::check_reference(&v[6..v.len() - 1])?;
         let resolved = resolve_env_refs(v).with_context(|| format!("script.{name} env '{k}'"))?;
         cmd.env(k, resolved);
     }

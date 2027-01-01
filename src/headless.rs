@@ -401,6 +401,7 @@ async fn print_json(
                     "outputTokens": usage.output_tokens,
                     "cachedTokens": usage.cached_tokens,
                     "cachedTokensReported": usage.cached_tokens_reported,
+                    "cacheCreationInputTokens": usage.cache_creation_input_tokens,
                     "estContextTokens": est_context_tokens,
                     "prunedCount": 0
                 })
@@ -583,6 +584,7 @@ mod tests {
             input_tokens: 1000,
             output_tokens: 200,
             cached_tokens: 800,
+            cache_creation_input_tokens: 0,
             cached_tokens_reported: true,
         };
         // Without subagents: exact 4-key object (backward compatible).

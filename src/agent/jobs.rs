@@ -644,6 +644,9 @@ pub fn start(args: &Value, cwd: &Path, session: &SessionStore) -> Result<PathBuf
         });
     }
     // Jobs outlive the tool call, so they must not carry an outer call's marker.
+    if let Some(root) = crate::agent::sandbox::root() {
+        process.env("GAP_SHELL_WRITE_ROOT", root);
+    }
     process.env_remove(super::shell::CALL_ENV);
     // Explicitly cancelling this job still reaches its own linked descendants.
     // Keep the signal visible even after /jobs clear removes the job directory.
@@ -1237,6 +1240,7 @@ async fn run(
     let mut drain = None;
     let mut saved = None;
     let mut ending: Option<(&'static str, Instant)> = None;
+    let mut filter = super::secrets::Filter::new();
     let state = loop {
         let done = ending.map_or("exited", |(state, _)| state);
         // A launcher can exit while a child still writes workspace files, even
@@ -1302,8 +1306,9 @@ async fn run(
                 &buf[..n]
             }
         };
-        output.push(chunk, MAX_LOG_BYTES);
+        output.push(&filter.push(chunk, !open), MAX_LOG_BYTES);
     };
+    output.push(&filter.push(&[], true), MAX_LOG_BYTES);
     if exit.is_none() || open {
         signal_group(pid, Stop::Force);
         #[cfg(windows)]

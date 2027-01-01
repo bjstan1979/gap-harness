@@ -150,6 +150,9 @@ async fn supervise(job: &Job<'_>, id: &str, stream: &mut Option<output::Stream>)
     let run_before = seen.last_run.clone();
     loop {
         let mut cmd = Command::new(crate::agent::self_exe_for_spawn()?);
+        if let Some(root) = crate::agent::sandbox::root() {
+            cmd.env("GAP_SHELL_WRITE_ROOT", root);
+        }
         cmd.current_dir(job.cwd)
             .args(["-P", job.provider, "-m", job.model, "--session", id]);
         if let Some(effort) = job.effort {

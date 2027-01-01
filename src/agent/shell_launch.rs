@@ -22,6 +22,7 @@ fn use_login_shell_every_call() -> bool {
 fn cached_login_env(bash_program: &OsString) -> &'static HashMap<OsString, OsString> {
     LOGIN_ENV.get_or_init(|| {
         let mut probe = std::process::Command::new(bash_program);
+        super::secrets::strip(&mut probe);
         // On Windows Git Bash, `env -0` prints PATH in MSYS POSIX format (`:`-separated).
         // Emit a trailing `PATH=...` converted to native Win32 `;`-separated paths via
         // `cygpath -wp` so it overrides the POSIX entry without touching env lookup.
@@ -209,10 +210,10 @@ pub fn launch(command: &str) -> (OsString, Vec<OsString>) {
     )
 }
 
-/// cmd.exe parses a command string itself. CRT escaping would insert literal
-/// backslashes before every quote in e.g. type "some file.txt".
-pub fn command(script: &str, root: Option<&std::path::Path>) -> tokio::process::Command {
-    let (program, args) = launch(script);
+pub(super) fn child(
+    program: &std::ffi::OsStr,
+    root: Option<&std::path::Path>,
+) -> tokio::process::Command {
     let mut cmd = if let Some(dir) = root {
         // Keep argv separate. Never retry an unsuccessful sandbox launch on the host.
         let mut wrapper = tokio::process::Command::new("/usr/bin/bwrap");
@@ -231,11 +232,20 @@ pub fn command(script: &str, root: Option<&std::path::Path>) -> tokio::process::
             .args(["--setenv", "TMPDIR"])
             .arg(dir)
             .arg("--")
-            .arg(&program);
+            .arg(program);
         wrapper
     } else {
-        tokio::process::Command::new(&program)
+        tokio::process::Command::new(program)
     };
+    super::secrets::strip(cmd.as_std_mut());
+    cmd
+}
+
+/// cmd.exe parses a command string itself. CRT escaping would insert literal
+/// backslashes before every quote in e.g. type "some file.txt".
+pub fn command(script: &str, root: Option<&std::path::Path>) -> tokio::process::Command {
+    let (program, args) = launch(script);
+    let mut cmd = child(&program, root);
     if root.is_none()
         && !use_login_shell_every_call()
         && program
@@ -262,6 +272,8 @@ pub fn command(script: &str, root: Option<&std::path::Path>) -> tokio::process::
     {
         cmd.env("HOME", win_home);
     }
+    // Remove protected names a login profile may have added back.
+    super::secrets::strip(cmd.as_std_mut());
     // /proc/self/exe would identify the shell once the command starts. Pass
     // our path as data so spaces and quotes never become shell syntax.
     if let Ok(exe) = std::env::current_exe() {

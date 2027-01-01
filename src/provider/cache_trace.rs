@@ -291,6 +291,7 @@ mod tests {
         p.observe(&body);
         let usage = Usage {
             input_tokens: 123,
+            cache_creation_input_tokens: 0,
             cached_tokens_reported: true,
             ..Default::default()
         };

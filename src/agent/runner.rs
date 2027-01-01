@@ -379,6 +379,7 @@ struct StepOutput {
     thinking: String,
     tool_calls: Vec<ToolCall>,
     responses: Option<crate::provider::types::ResponsesReplay>,
+    anthropic: Option<crate::provider::types::AnthropicReplay>,
     stop_reason: Option<String>,
 }
 
@@ -972,6 +973,7 @@ impl AgentRuntime {
                     },
                     thinking: String::new(),
                     tool_calls: Vec::new(),
+                    anthropic: None,
                     responses: None,
                 };
                 let mut instruction = GOAL_CHECK.to_owned();
@@ -1093,6 +1095,7 @@ impl AgentRuntime {
                                 content: format!("{}\n\n{CUT_BY_USER}", output.text.trim_end()),
                                 thinking: String::new(),
                                 tool_calls: Vec::new(),
+                                anthropic: None,
                                 responses: None,
                             },
                         })?;
@@ -1346,6 +1349,7 @@ impl AgentRuntime {
                         thinking: output.thinking,
                         tool_calls: output.tool_calls.clone(),
                         responses: output.responses,
+                        anthropic: output.anthropic,
                     },
                 });
             }
@@ -1509,8 +1513,7 @@ impl AgentRuntime {
                     + estimate_tokens(APPROVAL_HINT)
                     + 8
             });
-        let replay_thinking = provider.replays_reasoning(&self.model);
-        let replay_all_turns = provider.kind() == ProviderKind::Custom;
+        let (replay_thinking, replay_all_turns) = provider.reasoning_replay(&self.model);
         let estimate = |items: &[(String, ChatMessage)]| {
             let thinking_toks = if replay_thinking {
                 let start = if replay_all_turns {
@@ -1873,10 +1876,12 @@ impl AgentRuntime {
                         span.mark_first_event();
                         out.tool_calls.push(dispatch::canonical_call(tc));
                     }
+                    Some(StreamEvent::AnthropicReplay(replay)) => out.anthropic = Some(replay),
                     Some(StreamEvent::ResponsesReplay(replay)) => {
                         out.responses = Some(replay);
                     }
                     Some(StreamEvent::Usage(u)) => {
+                        span.cache_creation_input_tokens+=u.cache_creation_input_tokens;
                         step_usage.add(&u);
                         if u.input_tokens > 0 {
                             self.last_observed_ctx = Some((u.input_tokens as usize, est_ctx));
@@ -1943,6 +1948,7 @@ impl AgentRuntime {
                 content: output.text,
                 thinking: output.thinking,
                 tool_calls: Vec::new(),
+                anthropic: None,
                 responses: None,
             },
         );

@@ -6,9 +6,7 @@ pub(super) struct Probe(Option<tempfile::NamedTempFile>);
 
 impl Probe {
     pub fn launch(script: &str) -> anyhow::Result<(tokio::process::Command, Self)> {
-        let root = std::env::var_os("GAP_SHELL_WRITE_ROOT").map(std::path::PathBuf::from);
-        let root = root.as_deref().map(write_root).transpose()?;
-        Ok(Self::build(script, root.as_deref()))
+        Ok(Self::build(script, super::sandbox::root()))
     }
 
     fn build(script: &str, root: Option<&std::path::Path>) -> (tokio::process::Command, Self) {
@@ -93,7 +91,7 @@ fn decode(buf: &str) -> Option<Vec<Vec<i32>>> {
     Some(rows)
 }
 
-fn write_root(path: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+pub(super) fn write_root(path: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
     use anyhow::{Context, ensure};
     ensure!(
         cfg!(target_os = "linux"),

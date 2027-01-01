@@ -96,6 +96,7 @@ fn dangling_tool_calls_and_recovery_detect_already_answered_and_mismatch() {
                 content: "done".into(),
                 thinking: String::new(),
                 tool_calls: Vec::new(),
+                anthropic: None,
                 responses: None,
             },
         })
@@ -119,6 +120,7 @@ fn dangling_tool_calls_and_recovery_detect_already_answered_and_mismatch() {
                     name: "bash".into(),
                     arguments: "{}".into(),
                 }],
+                anthropic: None,
                 responses: None,
             },
         })
@@ -150,6 +152,7 @@ fn recovery_tracks_pending_workers_across_turns_but_not_after_a_restart() -> Res
         content: "answer".into(),
         thinking: String::new(),
         tool_calls: Vec::new(),
+        anthropic: None,
         responses: None,
     };
     rt.session.append(SessionPayload::Message {
@@ -691,6 +694,7 @@ fn truncated_restored_plan_hint_supplies_valid_entry_id_and_dereferences() {
                     name: "update_plan".into(),
                     arguments: args.to_string(),
                 }],
+                anthropic: None,
                 responses: None,
             },
         })
@@ -707,6 +711,7 @@ fn truncated_restored_plan_hint_supplies_valid_entry_id_and_dereferences() {
                     name: "bash".into(),
                     arguments: serde_json::json!({"command": "true"}).to_string(),
                 }],
+                anthropic: None,
                 responses: None,
             },
         })
@@ -775,6 +780,7 @@ async fn post_compaction_read_progress_stays_in_stable_prefix_for_append_only_ca
                     name: "read".into(),
                     arguments: r#"{"path":"src/old.py"}"#.into(),
                 }],
+                anthropic: None,
                 responses: None,
             },
         })
@@ -826,6 +832,7 @@ async fn post_compaction_read_progress_stays_in_stable_prefix_for_append_only_ca
                     name: "read".into(),
                     arguments: r#"{"path":"src/new.py"}"#.into(),
                 }],
+                anthropic: None,
                 responses: None,
             },
         })

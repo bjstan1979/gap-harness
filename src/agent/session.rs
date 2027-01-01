@@ -698,7 +698,13 @@ impl SessionStore {
         let mut added = Vec::with_capacity(payloads.len());
         let mut buffer = String::from(if self.needs_newline { "\n" } else { "" });
         let count = payloads.len();
-        for (index, payload) in payloads.into_iter().enumerate() {
+        for (index, mut payload) in payloads.into_iter().enumerate() {
+            if let SessionPayload::Message {
+                message: ChatMessage::Tool { content, .. },
+            } = &mut payload
+            {
+                super::secrets::redact(content);
+            }
             let entry = SessionEntry {
                 id: format!("e_{next}"),
                 timestamp: timestamp.clone(),
@@ -1717,6 +1723,7 @@ mod tests {
                     name: "bash".into(),
                     arguments: arguments.clone(),
                 }],
+                anthropic: None,
                 responses: None,
             },
             ChatMessage::Tool {

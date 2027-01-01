@@ -73,7 +73,9 @@ fn rustfmt(path: &Path, edition: &str, draft: &str) -> Option<String> {
     input.write_all(draft.as_bytes()).ok()?;
     input.rewind().ok()?;
     let mut output = tempfile::tempfile().ok()?;
-    let mut child = Command::new("rustfmt")
+    let mut cmd = Command::new("rustfmt");
+    crate::agent::secrets::strip(&mut cmd);
+    let mut child = cmd
         .args(["--edition", edition, "--emit", "stdout"])
         .current_dir(path.parent()?)
         .stdin(input)

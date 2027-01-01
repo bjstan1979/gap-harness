@@ -143,6 +143,7 @@ async fn bound_archived_output(
     absorb_bytes: usize,
     text: &mut String,
 ) -> bool {
+    super::secrets::redact(text);
     let total = text.len();
     if total <= max_bytes.saturating_add(absorb_bytes) {
         return false;
@@ -407,19 +408,23 @@ impl Pipe {
         let sink = Arc::clone(&seen);
         let task = tokio::spawn(async move {
             let mut block = [0; 8192];
+            let mut filter = super::secrets::Filter::new();
             let mut saved = 0;
             loop {
                 let n = match stream.read(&mut block).await {
-                    Ok(0) => break,
                     Ok(n) => n,
                     Err(_) => {
                         sink.lock().unwrap().read_error = true;
                         break;
                     }
                 };
-                sink.lock().unwrap().push(&block[..n]);
+                let clean = filter.push(&block[..n], n == 0);
+                if clean.is_empty() && n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().push(&clean);
                 if let Some(file) = writer.as_mut() {
-                    match output::Archive::append(file, &block[..n], saved).await {
+                    match output::Archive::append(file, &clean, saved).await {
                         Ok(n) => {
                             saved += n as u64;
                             sink.lock().unwrap().saved = saved;
@@ -429,6 +434,9 @@ impl Pipe {
                             writer = None;
                         }
                     }
+                }
+                if n == 0 {
+                    break;
                 }
             }
         });

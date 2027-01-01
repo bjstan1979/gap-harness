@@ -248,6 +248,7 @@ impl Registry {
 impl Plugin {
     async fn invoke(&self, payload: String) -> Result<()> {
         let mut cmd = Command::new(&self.command[0]);
+        super::secrets::strip(cmd.as_std_mut());
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         let mut child = cmd

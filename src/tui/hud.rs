@@ -590,6 +590,7 @@ mod tests {
             input_tokens: 42_000,
             output_tokens: 1_500,
             cached_tokens: 33_600,
+            cache_creation_input_tokens: 0,
             cached_tokens_reported: true,
         };
         app.total_output_tokens = 1_500;

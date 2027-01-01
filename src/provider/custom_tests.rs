@@ -20,7 +20,11 @@ fn request(model: &str, effort: Option<&str>) -> ChatRequest {
 }
 
 fn body(config: &Config, model: &str, effort: Option<&str>) -> Value {
-    config.route(model).unwrap().body(request(model, effort))
+    config
+        .route(model)
+        .unwrap()
+        .body(request(model, effort))
+        .unwrap()
 }
 
 fn answer(thinking: &str) -> ChatMessage {
@@ -32,6 +36,7 @@ fn answer(thinking: &str) -> ChatMessage {
             name: "bash".into(),
             arguments: "{}".into(),
         }],
+        anthropic: None,
         responses: None,
     }
 }
@@ -146,7 +151,7 @@ fn output_limit_is_sent_capped_and_named_as_configured() {
     let sent = |m: &str, wanted: Option<u32>| {
         let mut req = request(m, None);
         req.max_tokens = wanted;
-        let b = c.route(m).unwrap().body(req);
+        let b = c.route(m).unwrap().body(req).unwrap();
         (b["max_tokens"].clone(), b["max_completion_tokens"].clone())
     };
     assert_eq!(sent("e/free", None), (Value::Null, Value::Null));
@@ -165,7 +170,7 @@ fn reasoning_is_replayed_without_gaps_when_the_endpoint_wants_it() {
     let sent = |m: &str, history: &[&str]| {
         let mut req = request(m, None);
         req.messages.extend(history.iter().map(|t| answer(t)));
-        let b = c.route(m).unwrap().body(req);
+        let b = c.route(m).unwrap().body(req).unwrap();
         b["messages"].as_array().unwrap()[1..]
             .iter()
             .map(|m| {
@@ -197,7 +202,7 @@ fn text_only_models_receive_a_note_instead_of_images() {
                 data: "AAAA".into(),
             }],
         });
-        c.route(m).unwrap().body(req)["messages"].to_string()
+        c.route(m).unwrap().body(req).unwrap()["messages"].to_string()
     };
     assert!(sent("e/sees").contains("image_url"));
     let blind = sent("e/blind");
@@ -314,12 +319,12 @@ fn prompt_cache_key_defaults_to_session_id_and_can_opt_out() {
     .unwrap();
     let mut req = request("e/default_on", None);
     req.session_id = "sess-42".into();
-    let on_body = c.route("e/default_on").unwrap().body(req);
+    let on_body = c.route("e/default_on").unwrap().body(req).unwrap();
     assert_eq!(on_body["prompt_cache_key"], "sess-42");
 
     let mut req2 = request("e/opt_out", None);
     req2.session_id = "sess-42".into();
-    let off_body = c.route("e/opt_out").unwrap().body(req2);
+    let off_body = c.route("e/opt_out").unwrap().body(req2).unwrap();
     assert!(off_body.get("prompt_cache_key").is_none());
 }
 
@@ -367,7 +372,7 @@ fn anthropic_protocol_sets_urls_headers_max_tokens_and_thinking() {
 
     let mut req = request("ds/deepseek-flash", None);
     req.system_prompt = "sys".into();
-    let default_body = c.route("ds/deepseek-flash").unwrap().body(req);
+    let default_body = c.route("ds/deepseek-flash").unwrap().body(req).unwrap();
     assert_eq!(default_body["model"], "deepseek-flash");
     assert_eq!(default_body["max_tokens"], 8192);
     assert_eq!(default_body["system"], "sys");
@@ -380,4 +385,57 @@ fn anthropic_protocol_sets_urls_headers_max_tokens_and_thinking() {
         json!({ "type": "enabled", "budget_tokens": 16384 })
     );
     assert!(high_body["max_tokens"].as_u64().unwrap() > 16384);
+}
+
+#[test]
+fn anthropic_capabilities_and_overrides() {
+    let c=config(json!({
+        "official":{"protocol":"anthropic","base_url":"https://api.anthropic.com",
+          "models":["claude-opus-4-7","claude-sonnet-4-6","claude-haiku-4-5-20251001",
+            {"id":"claude-opus-4-8","prompt_caching":false,"efforts":["high"]}]},
+        "gateway":{"protocol":"anthropic","base_url":"https://api.anthropic.com.example",
+          "models":[{"id":"alias","thinking_mode":"adaptive","prompt_caching":true,"efforts":{"high":"medium","low":null}},
+            {"id":"small","max_output_tokens":1024},{"id":"limited","max_output_tokens":4096},
+            {"id":"other","extra_body":{"cache_control":{"type":"ephemeral","ttl":"1h"}}}]}
+    })).unwrap();
+    let modern = body(&c, "official/claude-opus-4-7", Some("xhigh"));
+    assert_eq!(modern["cache_control"], json!({"type":"ephemeral"}));
+    assert_eq!(modern["thinking"], json!({"type":"adaptive"}));
+    assert_eq!(modern["output_config"]["effort"], "xhigh");
+    assert_eq!(modern["max_tokens"], 32768);
+    let sonnet = body(&c, "official/claude-sonnet-4-6", Some("high"));
+    assert_eq!(sonnet["thinking"]["type"], "adaptive");
+    assert!(
+        !c.route("official/claude-sonnet-4-6")
+            .unwrap()
+            .levels()
+            .contains(&"xhigh".to_string())
+    );
+    let legacy = body(&c, "official/claude-haiku-4-5-20251001", Some("low"));
+    assert_eq!(legacy["thinking"]["budget_tokens"], 2048);
+    let list = body(&c, "official/claude-opus-4-8", Some("high"));
+    assert_eq!(list["output_config"]["effort"], "high");
+    assert!(list.get("reasoning_effort").is_none() && list.get("cache_control").is_none());
+    let alias = body(&c, "gateway/alias", Some("high"));
+    assert_eq!(alias["output_config"]["effort"], "medium");
+    assert_eq!(alias["cache_control"]["type"], "ephemeral");
+    assert_eq!(
+        body(&c, "gateway/alias", Some("low"))["output_config"]["effort"],
+        "low"
+    );
+    assert_eq!(
+        body(&c, "gateway/other", None)["cache_control"]["ttl"],
+        "1h"
+    );
+    let limited = body(&c, "gateway/limited", Some("high"));
+    assert!(limited.get("cache_control").is_none());
+    assert_eq!(limited["max_tokens"], 4096);
+    assert_eq!(limited["thinking"]["budget_tokens"], 3072);
+    let id = "gateway/small";
+    assert!(
+        c.route(id)
+            .unwrap()
+            .body(request(id, Some("high")))
+            .is_err()
+    );
 }

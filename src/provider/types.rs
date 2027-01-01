@@ -108,6 +108,13 @@ pub enum ResponsesReplayItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnthropicReplay {
+    pub route: String,
+    /// Signed blocks and text boundaries in stream order. Tool inputs live on ToolCall.
+    pub blocks: Vec<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResponsesReplay {
     /// Model ID that produced these items; cross-model replays omit foreign
     /// `reasoning` items and `fc_...` IDs to avoid provider pairing validation errors.
@@ -137,6 +144,8 @@ pub enum ChatMessage {
         tool_calls: Vec<ToolCall>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         responses: Option<ResponsesReplay>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anthropic: Option<AnthropicReplay>,
     },
     Tool {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +175,8 @@ pub struct Usage {
     pub output_tokens: u64,
     pub cached_tokens: u64,
     #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+    #[serde(default)]
     pub cached_tokens_reported: bool,
 }
 
@@ -178,6 +189,7 @@ impl Usage {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
         self.cached_tokens += other.cached_tokens;
+        self.cache_creation_input_tokens += other.cache_creation_input_tokens;
     }
 }
 
@@ -240,6 +252,7 @@ pub enum StreamEvent {
     ToolCallDone(ToolCall),
     /// Provider-native Responses API replay envelope captured from the completed stream.
     ResponsesReplay(ResponsesReplay),
+    AnthropicReplay(AnthropicReplay),
     Usage(Usage),
     Done {
         stop_reason: String,

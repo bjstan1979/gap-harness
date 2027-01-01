@@ -196,18 +196,26 @@ impl FileUndoStack {
         }
 
         let after_hash = sha256_hex(new_bytes);
-        atomic_write_with_permissions(path, new_bytes, existing_perms, tool == "create", || {
-            if let Some(base) = expected_base {
-                let current = fs::read(path)
-                    .with_context(|| format!("Cannot verify {} before rename", path.display()))?;
-                ensure!(
-                    sha256_hex(&current) == base,
-                    "File changed on disk during write: {}",
-                    path.display()
-                );
-            }
-            Ok(())
-        })?;
+        let target = super::sandbox::target(path, true)?;
+        atomic_write_with_permissions(
+            &target.path,
+            new_bytes,
+            existing_perms,
+            tool == "create",
+            || {
+                if let Some(base) = expected_base {
+                    let current = fs::read(path).with_context(|| {
+                        format!("Cannot verify {} before rename", path.display())
+                    })?;
+                    ensure!(
+                        sha256_hex(&current) == base,
+                        "File changed on disk during write: {}",
+                        path.display()
+                    );
+                }
+                Ok(())
+            },
+        )?;
 
         // Record only if we had no size-limit skip.
         if note.is_none() {
@@ -344,6 +352,9 @@ impl FileUndoStack {
     }
 
     fn restore_selected(&self, entries: &[Arc<UndoEntry>], force: bool) -> Result<UndoOutcome> {
+        for entry in entries {
+            super::sandbox::check(&entry.path)?;
+        }
         // Pre-validate every file against external changes before mutating disk.
         if !force {
             // The next older snapshot must match what the newer undo restores.
@@ -448,6 +459,7 @@ impl UndoHistory {
 
 impl UndoEntry {
     fn restore(&self) -> Result<()> {
+        let target = super::sandbox::target(&self.path, self.before.is_some())?;
         if let Some(bytes) = &self.before {
             #[cfg(unix)]
             let perms = self.before_mode.map(|m| {
@@ -456,9 +468,9 @@ impl UndoEntry {
             });
             #[cfg(not(unix))]
             let perms = fs::metadata(&self.path).ok().map(|m| m.permissions());
-            atomic_write_with_permissions(&self.path, bytes, perms, false, || Ok(()))
+            atomic_write_with_permissions(&target.path, bytes, perms, false, || Ok(()))
         } else {
-            match fs::remove_file(&self.path) {
+            match fs::remove_file(&target.path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(e.into()),

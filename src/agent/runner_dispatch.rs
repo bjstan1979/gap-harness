@@ -1244,6 +1244,7 @@ impl AgentRuntime {
                                 )
                                 .await;
                             }
+                            crate::agent::secrets::redact(&mut out.content);
                             (idx, out)
                         }
                     })
@@ -1532,6 +1533,7 @@ impl AgentRuntime {
             ToolAdmission::Block { reason } => (blocked_tool_output(&reason), Vec::new()),
         };
 
+        crate::agent::secrets::redact(&mut out.content);
         let verify =
             item.tc.name == Tool::Edit.name() && !out.is_error && args["verify"].is_string();
         if item.tc.name == Tool::Edit.name() {
@@ -1623,6 +1625,7 @@ impl AgentRuntime {
             );
         }
         let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
+        crate::agent::secrets::redact(&mut out.content);
         emit_tool_end(event_tx, &self.telemetry, &item.tc, &out);
         if item.tc.name == Tool::Schedule.name() && !out.is_error {
             let _ = event_tx.send(AgentEvent::Alarms(self.alarms()));
@@ -2095,6 +2098,7 @@ mod tests {
                     content: String::new(),
                     thinking: String::new(),
                     tool_calls: calls.clone(),
+                    anthropic: None,
                     responses: None,
                 },
             })
@@ -2260,6 +2264,7 @@ mod tests {
                         content: String::new(),
                         thinking: String::new(),
                         tool_calls: vec![call.clone()],
+                        anthropic: None,
                         responses: None,
                     },
                 })
@@ -2374,6 +2379,7 @@ mod tests {
                         content: String::new(),
                         thinking: String::new(),
                         tool_calls: vec![call.clone()],
+                        anthropic: None,
                         responses: None,
                     },
                 })
@@ -2489,6 +2495,7 @@ mod tests {
                         content: String::new(),
                         thinking: String::new(),
                         tool_calls: vec![call.clone()],
+                        anthropic: None,
                         responses: None,
                     },
                 })

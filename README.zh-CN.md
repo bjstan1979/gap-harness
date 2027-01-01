@@ -40,6 +40,12 @@
 
 主模型每步沿用所选思考档位；未设置时交由提供商决定，不因工具出错自动切换档位。子代理默认继承父级档位（受目标模型支持列表限制）。
 
+### 限制工作区写入和凭据传递
+
+Linux 安装 bubblewrap 后可用 `gap-harness --sandbox workspace-write` 将 Shell、后台任务和原生文件工具的写入限制在工作目录（含 `-C` 指定的目录）。原有 `GAP_SHELL_WRITE_ROOT` 现在也约束 `write`、`edit` 和 `undo`。读取和网络访问仍然可用，详见[配置参考](docs/configuration.md#工作区写入范围)。
+
+工具子进程默认不继承模型服务的密钥变量。通过 Bash 启动另一个 CLI 时，如确有需要可设置 `GAP_TOOL_ENV_ALLOW=MYAPI_KEY`。该变量会放行给本次运行的所有工具进程，优先使用进程内子 Agent。
+
 ## 测试证据时效性
 
 详细设计见 [docs/evidence.md](docs/evidence.md)。跟踪器按本轮请求内的执行目录和检查命令，分别记录最近一次结果与适用状态，后续修改不会抹去原始结果；插话保留已有证据，无需单独调用工具复核。
@@ -390,7 +396,7 @@ git diff | gap-harness -p -
 }
 ```
 
-默认使用 OpenAI Chat Completions。接入 Anthropic Messages 时，在端点的 `base_url` 同级添加 `"protocol": "anthropic"`，地址可填写服务根地址或以 `/v1` 结尾。
+默认使用 OpenAI Chat Completions。接入 Anthropic Messages 时，在端点的 `base_url` 同级添加 `"protocol": "anthropic"`，地址可填写服务根地址或以 `/v1` 结尾。官方端点默认开启自动提示词缓存，第三方端点可用 `prompt_caching` 开启。使用模型别名时可通过 `thinking_mode` 指定思考模式。
 
 之后 `/model` 会列出这些模型，选中即可切换；`Shift+Tab` 循环切换 `efforts` 档位；省略 `models` 时从端点的 `/models` 自动发现。命令行用法为 `gap-harness -P custom -m myapi/some-model`。详见 [docs/custom-providers.md](docs/custom-providers.md)。
 

@@ -541,6 +541,7 @@ impl CodexStreamState {
                         input_tokens,
                         output_tokens,
                         cached_tokens: cached_tokens.unwrap_or(0),
+                        cache_creation_input_tokens: 0,
                         cached_tokens_reported: cached_tokens.is_some(),
                     }));
                 }

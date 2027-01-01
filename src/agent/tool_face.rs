@@ -709,6 +709,7 @@ mod tests {
                             arguments: "{}".into(),
                         },
                     ],
+                    anthropic: None,
                     responses: None,
                 },
             },

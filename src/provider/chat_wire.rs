@@ -352,6 +352,7 @@ pub(super) async fn parse_openai_sse_stream(
                 input_tokens: u.prompt_tokens.unwrap_or(0),
                 output_tokens: u.completion_tokens.unwrap_or(0),
                 cached_tokens: cached.unwrap_or(0),
+                cache_creation_input_tokens: 0,
                 cached_tokens_reported: cached.is_some(),
             });
         }
@@ -656,6 +657,7 @@ mod tests {
                 content: "ok".into(),
                 thinking: thinking.into(),
                 tool_calls: Vec::new(),
+                anthropic: None,
                 responses: None,
             }],
             tools: Vec::new(),
@@ -726,6 +728,7 @@ mod tests {
                     content: "done".into(),
                     thinking: "old reasoning".into(),
                     tool_calls: Vec::new(),
+                    anthropic: None,
                     responses: None,
                 },
                 ChatMessage::User {
@@ -740,6 +743,7 @@ mod tests {
                         name: "bash".into(),
                         arguments: "{}".into(),
                     }],
+                    anthropic: None,
                     responses: None,
                 },
                 ChatMessage::Tool {
@@ -757,6 +761,7 @@ mod tests {
                     content: "still working".into(),
                     thinking: "".into(),
                     tool_calls: Vec::new(),
+                    anthropic: None,
                     responses: None,
                 },
             ],

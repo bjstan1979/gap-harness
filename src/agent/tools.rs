@@ -552,6 +552,7 @@ fn exec_read(
         "read 'mode' must be 'lines' or 'outline'"
     );
     let path = resolve_path(cwd, raw_path);
+    super::secrets::check_read(&path)?;
     // Don't let a read publish its old view after a cooperating writer publishes
     // the new one. Reads need no undo lock.
     let _file = lock_read(&path);
@@ -837,6 +838,7 @@ fn exec_write(
         "Content contains NUL bytes or exceeds write size limit"
     );
     let path = resolve_path(cwd, raw);
+    super::sandbox::check(&path)?;
     let undo = undo.lock().unwrap_or_else(|e| e.into_inner()).clone();
     // Decide before locking: a concurrent creator must not turn a create into a rewrite.
     let create = match fs::symlink_metadata(&path) {
@@ -848,9 +850,7 @@ fn exec_write(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .snapshot(&path);
-    if create && let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+
     let file = lock_file(&path)?;
     let (mut report, warning) = if create {
         require_new_file(&path)?;
@@ -968,6 +968,7 @@ fn exec_edit(
         .ok_or_else(|| anyhow::anyhow!("edit requires 'edits' array"))?;
     let edits = parse_edit_ops(edits_val, 1)?;
     let path = resolve_path(cwd, raw_path);
+    super::sandbox::check(&path)?;
     let undo = (!dry_run).then(|| undo.lock().unwrap_or_else(|e| e.into_inner()).clone());
     let file = (!dry_run).then(|| lock_file(&path)).transpose()?;
     let view = views
@@ -1070,6 +1071,7 @@ fn exec_edit_batch(
             .to_owned();
         validate_file_target_path(&raw_path, "edit")?;
         let path = resolve_path(cwd, &raw_path);
+        super::sandbox::check(&path)?;
         let key = super::edit::file_key(&path);
         // A missing suffix cannot be canonicalized. Compare it using the
         // same case convention as Windows write locks, even in previews.

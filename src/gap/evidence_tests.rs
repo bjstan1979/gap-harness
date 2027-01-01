@@ -731,6 +731,7 @@ fn replay_keeps_pipeline_verdict_without_reparsing_display_text() {
                     name: name.into(),
                     arguments: args.to_string(),
                 }],
+                anthropic: None,
                 responses: None,
             },
             ChatMessage::Tool {

@@ -152,6 +152,8 @@ def main():
             exe = '"%GAP_HARNESS_EXE%"'
         elif "Run PowerShell " in bash["description"]:
             exe = "& $env:GAP_HARNESS_EXE"
+        # The nested CLI needs the scripted endpoint credential in its shell.
+        env["GAP_TOOL_ENV_ALLOW"] = "LOCAL_KEY"
         command = f'{exe} -P custom -m local/m -C . --session smoke-child --json --result-only -p finish'
         tool_result("parent", tool("bash", command=command))
         child = json.loads(model_tool_output())

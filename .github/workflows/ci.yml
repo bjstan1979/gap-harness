@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt && rustup default stable
-      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: sudo apt-get update && sudo apt-get install -y tmux bubblewrap
       - run: cargo fmt --check
       - run: python3 -B -m unittest discover -s evals
       - run: python3 -B evals/bench.py --check-tasks
@@ -38,6 +38,7 @@ jobs:
       - run: python3 tests/session_tui.py
       - run: python3 -B tests/tui_ux.py --report
       - run: python3 -B tests/custom_provider.py
+      - run: python3 -B tests/provider_boundaries.py
       - run: GAP_TEST_EXE=target/release/gap-harness python3 -B tests/no_tools.py
 
   windows:

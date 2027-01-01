@@ -482,6 +482,7 @@ mod tests {
                         name: "edit".into(),
                         arguments: draft_args.to_string(),
                     }],
+                    anthropic: None,
                     responses: None,
                 },
             ),
@@ -554,6 +555,7 @@ mod tests {
                 ChatMessage::Assistant {
                     content: String::new(),
                     thinking: String::new(),
+                    anthropic: None,
                     responses: None,
                     tool_calls: vec![ToolCall {
                         id: "worker".into(),

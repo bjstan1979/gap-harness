@@ -458,6 +458,7 @@ mod tests {
                         name: "bash".into(),
                         arguments: r#"{"command":"cargo test"}"#.into(),
                     }],
+                    anthropic: None,
                     responses: None,
                 },
             ),
@@ -561,6 +562,7 @@ mod tests {
                 name: "write".into(),
                 arguments: r#"{"path":"a.rs","content":"hello"}"#.into(),
             }],
+            anthropic: None,
             responses: None,
         }];
         let without_thinking = vec![ChatMessage::Assistant {
@@ -571,6 +573,7 @@ mod tests {
                 name: "write".into(),
                 arguments: r#"{"path":"a.rs","content":"hello"}"#.into(),
             }],
+            anthropic: None,
             responses: None,
         }];
         assert_eq!(
@@ -594,6 +597,7 @@ mod tests {
                         name: "write".into(),
                         arguments: format!(r#"{{"content":"{}"}}"#, "w".repeat(50_000)),
                     }],
+                    anthropic: None,
                     responses: None,
                 },
             ),
@@ -778,6 +782,7 @@ mod tests {
                 content: "done".into(),
                 thinking: "old reasoning words here".into(),
                 tool_calls: Vec::new(),
+                anthropic: None,
                 responses: None,
             },
             ChatMessage::user("second task"),
@@ -785,6 +790,7 @@ mod tests {
                 content: "working".into(),
                 thinking: "new reasoning".into(),
                 tool_calls: Vec::new(),
+                anthropic: None,
                 responses: None,
             },
         ];

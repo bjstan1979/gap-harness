@@ -145,9 +145,11 @@ pub fn recovery_context_at_level(
                 thinking,
                 tool_calls,
                 responses,
+                anthropic,
             } => {
                 thinking.clear();
                 *responses = None;
+                *anthropic = None;
                 if exceeds_chars(content, budget.assistant_content_chars) {
                     *content = truncate_for_summary(content, budget.assistant_content_chars);
                 }

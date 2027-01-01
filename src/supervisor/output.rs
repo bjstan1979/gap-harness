@@ -153,6 +153,7 @@ impl Stream {
             input_tokens: turn.usage[1],
             output_tokens: turn.usage[2],
             cached_tokens: turn.usage[3],
+            cache_creation_input_tokens: 0,
             cached_tokens_reported: false,
         };
         done["usage"] = crate::headless::build_done_usage(

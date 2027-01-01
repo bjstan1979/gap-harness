@@ -25,6 +25,7 @@ pub struct RequestSpan {
     pub ended_ms: u64,
     pub input_tokens: u64,
     pub cached_tokens: u64,
+    pub cache_creation_input_tokens: u64,
     pub output_tokens: u64,
     pub tool_calls: usize,
     pub retries: u32,
@@ -48,6 +49,7 @@ impl RequestSpan {
             "reasoning_tokens": self.reasoning_tokens,
             "input_tokens": self.input_tokens,
             "cached_tokens": self.cached_tokens,
+            "cache_creation_input_tokens":self.cache_creation_input_tokens,
             "output_tokens": self.output_tokens,
             "tool_calls": self.tool_calls,
             "retries": self.retries,
@@ -196,6 +198,7 @@ impl TelemetryHub {
             last_retry: None,
             attempts: Vec::new(),
             cache_row: None,
+            cache_creation_input_tokens: 0,
             finished: false,
         }
     }
@@ -277,6 +280,7 @@ impl TelemetryHub {
             "subagent_output_tokens": subagent_output,
             "total_input_tokens": total_input,
             "total_cached_tokens": total_cached,
+            "total_cache_creation_input_tokens":g.spans.iter().map(|s|s.cache_creation_input_tokens).sum::<u64>(),
             "total_output_tokens": total_output,
             "aggregate_tps": agg_tps,
             "peak_concurrent_streams": g.peak_concurrent,
@@ -315,6 +319,7 @@ pub struct SpanGuard {
     pub(super) ws_delta: Option<bool>,
     pub(super) reasoning_tokens: Option<u64>,
     pub(super) cache_row: Option<Value>,
+    pub(super) cache_creation_input_tokens: u64,
     finished: bool,
 }
 
@@ -382,6 +387,7 @@ impl SpanGuard {
             ended_ms,
             input_tokens,
             cached_tokens,
+            cache_creation_input_tokens: self.cache_creation_input_tokens,
             output_tokens,
             tool_calls,
             retries: self.retries,
