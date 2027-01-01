@@ -108,7 +108,10 @@ def rejected_stream_cannot_run_shell_or_authorize_line_edits(lab):
     assert target.read_text() == "original\n"
     edit = call("edit", path="file", edits=[{"startLine": 1, "endLine": 1, "newText": "changed"}])
     lab.run([partial(call("read", path="file")), [edit, DONE], OK], sid="read", GAP_NETWORK_RETRIES="3")
-    assert target.read_text() == "original\n" and "Stale or missing read view" in lab.output(), lab.output()
+    out = lab.output()
+    assert target.read_text() == "original\n" and (
+        "Stale or missing read view" in out or "No current read covers these lines" in out
+    ), out
 
 
 def expire_codebuddy(lab, margin_ms):

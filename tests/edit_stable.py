@@ -32,6 +32,7 @@ def main(lab):
     path = lab.wd / 'a'
     path.write_text('alpha\nbeta\ntarget\ndelta\n')
     edit = dict(path='a', edits=[dict(startLine=3, newText='NEW')])
+    lab.env['GAP_STABLE_VIEWS'] = '0'
     events = run(lab, 'off', ('read', {'path': 'a'}), ('edit', dict(edit, view='invalid')))
     assert events[-1]['isError']
     body = lab.alpha.bodies()[-1]
@@ -84,7 +85,7 @@ def main(lab):
 
 
 def automatic(lab):
-    lab.env['GAP_STABLE_VIEWS'] = 'auto'
+    lab.env.pop('GAP_STABLE_VIEWS', None)
     path = lab.wd / 'a'
     path.write_text('alpha\nbeta\ntarget\ndelta\n')
     change = dict(path='a', edits=[dict(startLine=3, newText='NEW')])
@@ -118,6 +119,12 @@ def automatic(lab):
         call('edit', 'batch_stale', files=[dict(path='b', edits=[dict(startLine=3, newText='x')])]),
     ], [False, False, True, True, False, True])
     assert path_b.read_text() == 'one\nTWO\nTHREE\n'
+    check(lab, 'auto_recovery', [
+        call('edit', 'missing', **change),
+        call('read', 'reread', path='a'),
+        call('edit', 'recover', retry='missing'),
+    ], [True, False, False])
+    assert path.read_text() == 'alpha\ninserted\nNEW\nNEW\ndelta\n'
 
 
 if __name__ == '__main__':

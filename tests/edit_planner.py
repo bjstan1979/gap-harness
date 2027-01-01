@@ -66,24 +66,32 @@ def repair(lab):
 
 def withheld(lab):
     # Abandoned or truncated diagnostic text cannot grant read coverage.
-    for sid in ("abandoned", "bounded"):
-        target = lab.wd / sid
-        target.write_text("first\nsecret\n")
-        initial = ("read", {"path": sid, "limit": 1})
-        files = [{"path": sid, "edits": [dict(startLine=1, endLine=2, newText="new")]}]
-        if sid == "abandoned":
-            files.append({"path": sid, "content": "duplicate path"})
+    prev = lab.env.get("GAP_STABLE_VIEWS")
+    lab.env["GAP_STABLE_VIEWS"] = "0"
+    try:
+        for sid in ("abandoned", "bounded"):
+            target = lab.wd / sid
+            target.write_text("first\nsecret\n")
+            initial = ("read", {"path": sid, "limit": 1})
+            files = [{"path": sid, "edits": [dict(startLine=1, endLine=2, newText="new")]}]
+            if sid == "abandoned":
+                files.append({"path": sid, "content": "duplicate path"})
+            else:
+                for i in range(5):
+                    path = lab.wd / f"large-{i}"
+                    path.write_text(("x" * 800 + "\n") * 5)
+                    files.append({"path": path.name, "edits": [dict(oldText="x" * 800, newText="y")]})
+            probe = ("edit", {"path": sid, "edits": [dict(startLine=2, newText="no")]})
+            events = run(lab, sid, initial, ("edit", {"files": files}), probe)
+            assert [e["isError"] for e in events] == [False, True, True], events
+            assert target.read_text() == "first\nsecret\n"
+            if sid == "bounded":
+                assert "Report too long" in events[1]["output"], events
+    finally:
+        if prev is None:
+            lab.env.pop("GAP_STABLE_VIEWS", None)
         else:
-            for i in range(5):
-                path = lab.wd / f"large-{i}"
-                path.write_text(("x" * 800 + "\n") * 5)
-                files.append({"path": path.name, "edits": [dict(oldText="x" * 800, newText="y")]})
-        probe = ("edit", {"path": sid, "edits": [dict(startLine=2, newText="no")]})
-        events = run(lab, sid, initial, ("edit", {"files": files}), probe)
-        assert [e["isError"] for e in events] == [False, True, True], events
-        assert target.read_text() == "first\nsecret\n"
-        if sid == "bounded":
-            assert "Report too long" in events[1]["output"], events
+            lab.env["GAP_STABLE_VIEWS"] = prev
     print("PASS dropped and truncated diagnostics preserve read guards")
 
 

@@ -89,20 +89,25 @@ impl FileViewTracker {
     /// preloaded context (e.g. `<context_files>`), granting full-read coverage
     /// for both line edits and small-file `content` rewrites while preserving
     /// hash-based staleness detection.
-    pub fn record_preloaded(&mut self, path: &Path, content: &[u8]) {
+    pub fn record_preloaded(&mut self, path: &Path, content: &[u8], prompt_hash: &str) {
         let key = file_key(path);
+        let hash = sha256_hex(content);
         let created_in_session = self.views.get(&key).is_some_and(|v| v.created_in_session);
         self.invalidate(&key);
+        let total_lines = std::str::from_utf8(content)
+            .map(|s| s.strip_prefix('\u{feff}').unwrap_or(s).lines().count())
+            .unwrap_or(0);
         self.views.insert(
-            key,
+            key.clone(),
             FileView {
-                hash: sha256_hex(content),
+                hash: hash.clone(),
                 full: true,
                 read_full: true,
                 created_in_session,
                 ranges: Vec::new(),
             },
         );
+        self.issue_preloaded(key, hash, total_lines, prompt_hash);
     }
 
     /// Record a freshly created file whose exact bytes were authored in this

@@ -1243,16 +1243,6 @@ async fn run_one_subagent(
         &target_dir,
         spec.worktree,
     );
-    // Pre-populate the child's FileViewTracker with untruncated files verified
-    // against run_cwd so direct edits (including whole-file `content` rewrites)
-    // work on Turn 1 without false "never been read" rejections while retaining
-    // full hash staleness protection.
-    if !capsule.full_disk_views.is_empty() {
-        let mut views = child.views.lock().unwrap_or_else(|e| e.into_inner());
-        for (path, bytes) in &capsule.full_disk_views {
-            views.record_preloaded(path, bytes);
-        }
-    }
     let inherited_files = capsule.inherited_files;
     // Keep request text out of file discovery: only the assignment may
     // implicitly preload paths. The explicit assignment stays last.
@@ -1271,6 +1261,15 @@ async fn run_one_subagent(
         final_prompt = format!(
             "[Harness: isolated git worktree — use relative paths inside your working directory so all edits stay isolated in this worktree.]\n\n{final_prompt}"
         );
+    }
+
+    // Bind untruncated, disk-verified files to the actual outgoing assignment.
+    if !capsule.full_disk_views.is_empty() {
+        let prompt_hash = super::edit::sha256_hex(final_prompt.as_bytes());
+        let mut views = child.views.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, bytes) in &capsule.full_disk_views {
+            views.record_preloaded(path, bytes, &prompt_hash);
+        }
     }
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();

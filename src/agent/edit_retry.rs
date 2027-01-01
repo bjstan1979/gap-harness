@@ -89,7 +89,10 @@ pub(super) fn hint(id: &str, args: &Value, file: usize, error: &str) -> String {
             "{PREFIX}{id}] Nothing written.{mode} Re-read the changed target with read (do not use bash), then send edit(retry={id:?}) alone to revalidate. Add fixes only if the content needs changes.\n{error}"
         );
     }
-    if error.contains("Stale or missing read view") || error.contains("Unread or truncated") {
+    if error.contains("Stale or missing read view")
+        || error.contains("Unread or truncated")
+        || error.contains("No current read covers these lines")
+    {
         return format!(
             "{PREFIX}{id}] Nothing written.{mode} Read missing lines with read, then send edit(retry={id:?}) alone to revalidate. Add fixes only if the content needs changes.\n{error}"
         );

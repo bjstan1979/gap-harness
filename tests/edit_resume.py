@@ -38,5 +38,6 @@ def case(lab, name, change, allowed):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         lab = Lab(root)
+        lab.env["GAP_STABLE_VIEWS"] = "0"
         for test in ["append", "text", "partial", "external", "blind", "rewrite", "other"]:
             case(lab, test, test, test in ("append", "text"))

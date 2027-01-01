@@ -8,7 +8,10 @@ pub(in crate::agent) fn enabled() -> bool {
 
 pub(in crate::agent) fn automatic() -> bool {
     static AUTO: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("GAP_STABLE_VIEWS").is_some_and(|v| v == "auto")
+        !explicit()
+            && !std::env::var_os("GAP_STABLE_VIEWS").is_some_and(|v| {
+                v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+            })
     });
     *AUTO
 }
@@ -43,6 +46,7 @@ pub(super) struct Receipt {
     ranges: Vec<(usize, usize)>,
     empty: bool,
     published: bool,
+    preloaded: bool,
     body_hash: String,
 }
 
@@ -76,8 +80,19 @@ impl FileViewTracker {
         use crate::provider::types::ChatMessage;
         self.auto_lines = automatic();
         if self.auto_lines {
+            let assignments = std::cell::LazyCell::new(|| {
+                messages
+                    .iter()
+                    .filter_map(|msg| match msg {
+                        ChatMessage::User { content, .. } => {
+                            Some(super::sha256_hex(content.as_bytes()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<std::collections::HashSet<_>>()
+            });
             for r in &mut self.receipts {
-                r.published = false;
+                r.published = r.preloaded && assignments.contains(&r.body_hash);
             }
         }
         self.publish_views(messages);
@@ -108,7 +123,7 @@ impl FileViewTracker {
         let mut pending: std::collections::HashMap<_, _> = self
             .receipts
             .iter_mut()
-            .filter(|r| !r.published)
+            .filter(|r| !r.published && !r.preloaded)
             .map(|r| (r.id.clone(), r))
             .collect();
         for msg in messages.iter().rev() {
@@ -168,9 +183,42 @@ impl FileViewTracker {
             ranges: ranges.to_vec(),
             empty,
             published: false,
+            preloaded: false,
             body_hash: super::sha256_hex(body.as_bytes()),
         });
         format!(", view {id}")
+    }
+
+    pub(super) fn issue_preloaded(
+        &mut self,
+        key: PathBuf,
+        hash: String,
+        total_lines: usize,
+        prompt_hash: &str,
+    ) {
+        if !automatic() {
+            return;
+        }
+        if self.receipts.len() >= 256 {
+            self.receipts.pop_front();
+        }
+        let empty = total_lines == 0;
+        let ranges = if empty {
+            Vec::new()
+        } else {
+            vec![(1, total_lines)]
+        };
+        self.receipts.push_back(Receipt {
+            id: String::new(),
+            key,
+            raw: String::new(),
+            hash,
+            ranges,
+            empty,
+            published: false,
+            preloaded: true,
+            body_hash: prompt_hash.to_owned(),
+        });
     }
 
     pub(in crate::agent) fn bind_lines(
@@ -188,7 +236,7 @@ impl FileViewTracker {
             .find(|r| {
                 r.published
                     && id.is_none_or(|id| r.id == id)
-                    && r.raw == raw
+                    && (r.preloaded || r.raw == raw)
                     && r.key == key
                     && (id.is_some() || ops.iter().all(|op| r.covers(op)))
             })
@@ -220,10 +268,15 @@ impl FileViewTracker {
 }
 
 fn line_range(op: &EditOp) -> Option<(usize, usize)> {
-    match (op.start_line, op.end_line, op.before_line, op.after_line) {
+    let start = op.start_line.filter(|&n| n > 0);
+    let end = op.end_line.filter(|&n| n > 0);
+    let before = op.before_line.filter(|&n| n > 0);
+    let after = op.after_line.filter(|&n| n > 0);
+    match (start, end, before, after) {
         (Some(n), end, None, None) => Some((n, end.unwrap_or(n))),
         (None, None, Some(n), None) => Some((n, n)),
-        (None, None, None, Some(n)) => Some((n.max(1), n.max(1))),
+        (None, None, None, Some(n)) => Some((n, n)),
+        (None, None, None, None) if op.after_line == Some(0) => Some((1, 1)),
         _ => None,
     }
 }
@@ -245,6 +298,25 @@ impl Receipt {
 mod tests {
     use super::*;
     use crate::provider::types::ChatMessage;
+
+    #[test]
+    fn preloaded_lines_require_visible_assignment() {
+        if !automatic() {
+            return;
+        }
+        let mut tracker = FileViewTracker::default();
+        let path = Path::new("a");
+        let prompt = "--- a ---\nfirst\n";
+        tracker.record_preloaded(
+            path,
+            b"first\n",
+            &super::super::sha256_hex(prompt.as_bytes()),
+        );
+        tracker.project_views(&mut [ChatMessage::user(prompt)]);
+        assert!(tracker.bind_lines(path, "a", None, &[]).is_ok());
+        tracker.project_views(&mut [ChatMessage::user("--- a ---\n...")]);
+        assert!(tracker.bind_lines(path, "a", None, &[]).is_err());
+    }
 
     #[test]
     fn receipt_lifecycle() {

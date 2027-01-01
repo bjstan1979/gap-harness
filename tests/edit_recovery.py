@@ -66,6 +66,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         lab = Lab(root)
         wait_then_retry(lab)
+        lab.env["GAP_STABLE_VIEWS"] = "0"
         tail(lab, "gap", {})
         tail(lab, "clear", {"fixes": [{"file": 1, "op": 2, "removeField": "endLine", "startLine": None}]})
         tail(lab, "conflict", {}, False, "new\nc\nd\ne")

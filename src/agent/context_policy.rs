@@ -68,10 +68,14 @@ pub fn read_progress(
         if tool_name != "read" || visible.contains(e.id.as_str()) {
             continue;
         }
-        let Some(header) = content.lines().next().filter(|line| {
+        let Some(raw_header) = content.lines().next().filter(|line| {
             line.starts_with("File: ") && line.contains(" lines, showing ") && line.len() <= 320
         }) else {
             continue;
+        };
+        let header = match crate::agent::edit::stable::header(raw_header) {
+            Some((path, tags)) => format!("File: {path} ({tags})"),
+            None => raw_header.to_owned(),
         };
         if budget_hit {
             omitted += 1;
