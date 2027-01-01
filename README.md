@@ -43,6 +43,8 @@ CodeBuddy supports `--login codebuddy`. For any OpenAI-compatible Chat Completio
 gap-harness -P custom -m team/example-model
 ```
 
+For Anthropic Messages, add `"protocol": "anthropic"` alongside `base_url` in the provider entry. Set the URL to the service root or its `/v1` endpoint.
+
 ## Work with a session
 
 | Goal | Command |
@@ -84,7 +86,8 @@ Deferred tools (`glob`, `history_ref`, `web_fetch`, `web_search`, `skill`, `mcp_
 
 ### Navigation, editing, and verification
 
-- **Zero-fork navigation**: `read` supports line ranges, images, directory summaries, and `mode="outline"` (file or directory declarations via lightweight lexical scanners with line-heuristic fallback over 512 KiB). `repo_map` renders nested module layout (no `path`) or scoped symbol maps (with `path`). `grep` supports `matches`, `files`, `count`, and `symbols` (declaration-name regex up to 512 KiB/file, 32 MiB total), reports unsearched/skipped files explicitly, and supports `after` trailing context.
+- **Navigation** uses three tools. Call `repo_map` without `path` for the module layout or pass a file or directory to see declarations and line numbers. The model sees `path`, `offset`, and `limit` for `read`, which handles text, images, and directory summaries. For `grep`, the available modes are `matches` (default), `files`, and `count`. Use `after` for trailing context. Results flag skipped or unsearched files.
+- **Compatibility** with older calls is preserved at runtime. The schemas sent to the model omit `read(mode="outline")` and `grep(mode="symbols")`. The former extracts declarations from files or directories, falling back to line-based scanning above 512 KiB per file. The latter matches declaration names by regex (512 KiB per file, 32 MiB total).
 - **`write`**: Create one UTF-8 file or replace a fully read file (≤16 KiB and ≤120 lines, or ≤400 lines if session-created). Codex uses a raw custom tool by default; `GAP_RAW_WRITE=0` selects the JSON `path` + `content` interface used by other providers. Verify separately with `bash`. Writes and patches are separate operations, not a single transaction.
 - **High-precision `edit`**: Patch existing files only. Use `edits` (`oldText` with optional `nearLine`, or freshly read line coordinates) for targeted patches, and `files` for up to 20 files preflight-validated before writing.
 - **Inline `verify` & draft `retry`**: Pass top-level `verify` on `edit` (with optional `verify_timeout_sec`) to run a foreground check immediately after successful writes (Bash runs inline checks with `pipefail`; failed checks leave edits on disk). For a single failed operation, send `edit({"retry":"<id>","oldText":"correct text"})` or a fresh edit. Use indexed `fixes` for multiple corrections. Apply a preview with `dryRun:false` and its retry ID.
@@ -107,9 +110,11 @@ Deferred tools (`glob`, `history_ref`, `web_fetch`, `web_search`, `skill`, `mcp_
 
 ## Documentation
 
+[Repository guide / 目录指南](docs/repository.md) covers source layout, offline checks and local build artifacts.
+
 - [中文使用指南 (README.zh-CN.md)](README.zh-CN.md) — Complete Chinese guide covering TUI controls, recovery, background tasks, alarms, MCP, and CLI worktree orchestration
 - [Configuration reference](docs/configuration.md) — Environment variables and config files. Run `gap-harness --config-sources` for startup limits and source labels without secret values or file paths.
-- [Custom OpenAI-compatible providers](docs/custom-providers.md) — `providers.json`, effort mapping, local endpoints
+- [Custom providers (OpenAI Chat Completions and Anthropic Messages)](docs/custom-providers.md) — `providers.json`, effort mapping, local endpoints
 - [Evidence & verification model](docs/evidence.md) — `ProcessStatus`, validity states, and quiet feedback rules
 - [Execution & network timing](docs/execution-timing.md) — Telemetry spans and cache trace diagnostics
 - [Optional turn plugins](plugins/README.md) — Interactive TUI turn hooks and Speech Bridge adapter

@@ -7,3 +7,8 @@
 __pycache__/
 *.py[cod]
 /evals/results/
+
+# Local release packaging and runtime state
+/dist/
+/.gap-harness/
+.ruff_cache/

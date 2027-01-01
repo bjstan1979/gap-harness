@@ -35,7 +35,7 @@ The undo experiment checks the final file and absence of the generated shell art
 
 [Reference measurements for 7bc5631](BASELINE.md) · [Review ablation and compaction stress follow-up](REVIEW_AB.md)
 
-`python3 -B -m evals.engineering --check` runs no model. It checks that all 12 initial workspaces fail grading. CI runs this and unit tests, not paid trials. The pinned commit must be present in Git history (deepen shallow clones first).
+`python3 -B -m evals.engineering --check` runs no model. It checks that all 12 initial workspaces fail grading. CI runs this and unit tests, not paid trials. Offline checks use `evals/fixtures/7bc5631.tar.gz` first and fall back to Git history if the archive is missing. To build the reference binary from source below, fetch the pinned commit if your clone lacks it.
 
 The suite combines four repository tasks at `7bc5631` (timeout and context-budget audits, session matching, tool batching), seven isolated fixtures (pagination, masked test failures, CRLF, BOM migration, undo, noisy logs and compaction pressure), and a two-worker warehouse repair. The audits produce JSON files, not prose; code graders run outside the model conversation. The parallel grade requires two worker journals, one subagent call and observed concurrent model streams in addition to correct merged files. It does not certify every worker instruction. Passing a long-input task does not prove compaction occurred: inspect `compactions` and `max_pruned_count`.
 

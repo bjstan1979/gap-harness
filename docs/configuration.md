@@ -20,7 +20,7 @@ Linux 和 macOS 默认使用 `~/.gap-harness/`。Windows GNU 和 MSVC 版默认�
 | 文件 | 内容 |
 |---|---|
 | `auth.json` | CodeBuddy 和 Codex 的登录凭据 |
-| `providers.json` | 自定义 OpenAI 兼容端点，见 [custom-providers.md](custom-providers.md) |
+| `providers.json` | 自定义 OpenAI Chat Completions 或 Anthropic Messages 端点，见 [custom-providers.md](custom-providers.md) |
 | `default-model.json` | `/model` 中按 `Ctrl+S` 保存的默认模型 |
 | `compaction-model.json` | `/compact-model` 保存的压缩模型 |
 | `model-thinking-levels.json` | 每个模型的思考强度 |

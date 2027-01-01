@@ -6,9 +6,9 @@
 ## 首次使用
 
 1. 在程序中输入 `/login codex` 或 `/login codebuddy` 并完成登录。
-   使用自己的 OpenAI 兼容服务时，可跳过登录。参考 `providers.example.json` 编辑
+   使用兼容 OpenAI Chat Completions 或 Anthropic Messages 的服务时，可跳过登录。参考 `providers.example.json` 编辑
    `providers.json`，填入真实地址、模型 ID 和上下文长度，启动前设置环境变量
-   `MYAPI_KEY`。示例文件不会被加载。
+   `MYAPI_KEY`。示例文件不会被加载。接入 Anthropic Messages 时，在 `base_url` 同级添加 `"protocol": "anthropic"`。
 2. 输入 `/model` 选择模型，按 Ctrl+S 保存默认模型。
 3. 可选：将 `user.md` 替换为个人偏好，重启后生效。未修改的示例不发送给模型。
 4. 可选：用 `/compact-model` 保存压缩模型，失败时会自动使用当前主模型。

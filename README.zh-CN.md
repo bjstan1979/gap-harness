@@ -1,6 +1,6 @@
 # Gap Harness 2.1
 
-[English](README.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [配置参考](docs/configuration.md) · [证据模型](docs/evidence.md) · [模型评测](evals/PLAN.md)
+[English](README.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [目录指南](docs/repository.md) · [配置参考](docs/configuration.md) · [证据模型](docs/evidence.md) · [模型评测](evals/PLAN.md)
 
 独立、轻量的纯 Rust Coding Agent Harness（Linux / Windows 单二进制约 **14 MB**，零 C 解析器依赖），适用于终端交互（TUI）、脚本与无人值守自动化，以及 ACP 编辑器接入。
 
@@ -22,10 +22,10 @@
   - **按需延迟工具（通过 `tool_search` 挂载，关联成对工具自动同载）**：`glob`、`history_ref`、`web_fetch`、`web_search`、`skill`、`mcp_search`、`mcp_call`、`tool_register`、`script_call`、`update_plan`、`undo`、`schedule`（设 `GAP_ALL_TOOLS_RESIDENT=1` 可首轮全量挂载）。
 - **独立凭据存储**：读写 `~/.gap-harness/auth.json`（可用 `GAP_AUTH_PATH` 指定路径，`0600` 原子写回 + 进程间文件锁 + 5 分钟预刷新），与 Pi 凭据完全隔离，避免单次有效 OAuth refresh token 并发冲突。Codex 模型目录与思考档位缓存仍会只读合并 `~/.pi/agent/`（存在时合并，不存在不影响运行）。
 - **无权限确认（薄框架边界）**：模型可直接读写宿主机文件系统并执行命令，不会弹出逐条审批；**无人值守或执行不可信任务时，请运行在容器或专用受限账户中**。
-- **内置双 Provider + 任意 OpenAI 兼容端点**：
+- **内置双 Provider + 自定义端点**：
   - `codebuddy`：Chat Completions SSE、IOA OAuth 轮询、动态请求头、401/403 刷新重试及 HTTP 400/11133 退避。
   - `codex`：Responses API WebSocket（连接复用 + `previous_response_id` 增量续传 + 取消安全槽位释放）与 SSE 回退、PKCE / Device Code 登录、401/403 刷新重试与 429/5xx 退避（区分终态配额错误快速失败）。
-  - `custom`：任意 OpenAI 兼容（Chat Completions）端点，在 `~/.gap-harness/providers.json` 中配置，见[自定义端点](#自定义-openai-兼容端点)。
+  - `custom`：支持 OpenAI Chat Completions 和 Anthropic Messages 协议，在 `~/.gap-harness/providers.json` 中配置，见[自定义端点](#自定义端点)。
 - **长程任务基础设施**：
   - **高精度编辑**：精确定位优先、有限空白容错、内容哈希防陈旧写、原子多文件预检、草稿 `retry` 与紧凑编号 diff。
   - **上下文与无损回查**：正常请求不对活动历史做局部剪枝。压缩输入按摘要模型窗口分配，优先保留用户原文和上一份摘要；放不下的可恢复记录整条省略并附 `history_ref`。必要内容放不下时保留原上下文。
@@ -169,7 +169,14 @@ python3 evals/cache_report.py events.jsonl
 
 单行扩展为多行时，建议 `oldText` 和 `newText` 都写全原始缩进，尤其是新增嵌套层级时。若单行 `oldText` 只省略了行首缩进、`newText` 首行顶格且其余非空行都已带有该缩进，工具只给首行补齐缩进；否则仍按整个块统一调整。大段 diff 和错误提示归档后可通过 `history_ref` 分页回查。
 
-用 `read` 读取目录可查看直接子项和模块统计。对文件或目录使用 `read(mode="outline")` 或 `repo_map` 可通过内置零依赖词法扫描器提取常见语言（Rust / Python / TS / JS / Go / Java / C / C++ / Ruby / PHP 及 Markdown 标题）的声明与行号；单文件超过 512 KiB 或未支持语言回退逐行提取。用 `grep(mode="symbols", pattern="^run$")` 按声明名称查找并跳过调用点（单文件上限 512 KiB，累计上限 32 MiB）；查引用或搜索未支持语言时用普通文本搜索。
+查看模块布局时直接调用 `repo_map`，传入文件或目录的 `path` 可查看声明与行号。内置词法扫描器支持 Rust、Python、TS、JS、Go、Java、C、C++、Ruby、PHP 和 Markdown 标题。查引用时用 `grep` 做文本搜索。
+
+模型收到的工具定义中，`read` 只列出 `path`、`offset` 和 `limit`，可读取文本、图片或目录摘要。`grep` 的 `mode` 只列出 `matches`（默认）、`files` 和 `count`。
+
+为兼容旧调用，运行时仍接受以下两种用法，模型收到的工具定义中已省略它们。
+
+- `read(mode="outline")` 提取文件或目录中的声明与行号。单文件超过 512 KiB 或语言不受支持时，回退到逐行提取。
+- `grep(mode="symbols", pattern="^run$")` 按声明名称查找并跳过调用点。单文件上限为 512 KiB，累计上限为 32 MiB。
 
 `grep` 可传 `after: 15` 直接查看命中行后的 15 行（每处最多 40 行，与 `context` 取较大值，整次搜索最多额外展示 120 行）。按行编辑仍需用 `read` 获取最新内容。
 
@@ -365,7 +372,7 @@ git diff | gap-harness -p -
 - `/session`、`/hotkeys`、`F2`（后台任务视图循环）、`F3`（切换 Subagents 面板）、`Ctrl+D`（直接退出）、`Ctrl+U`/`Ctrl+F`（半页滚动）
 - `/model [id]`（`Ctrl+L` 打开）、`/provider <codebuddy|codex|custom>`、`/login`、`/new`、`/quit`
 
-### 自定义 OpenAI 兼容端点
+### 自定义端点
 
 在 `~/.gap-harness/providers.json`（可用 `GAP_PROVIDERS_PATH` 指定路径）中添加端点：
 
@@ -382,6 +389,8 @@ git diff | gap-harness -p -
   }
 }
 ```
+
+默认使用 OpenAI Chat Completions。接入 Anthropic Messages 时，在端点的 `base_url` 同级添加 `"protocol": "anthropic"`，地址可填写服务根地址或以 `/v1` 结尾。
 
 之后 `/model` 会列出这些模型，选中即可切换；`Shift+Tab` 循环切换 `efforts` 档位；省略 `models` 时从端点的 `/models` 自动发现。命令行用法为 `gap-harness -P custom -m myapi/some-model`。详见 [docs/custom-providers.md](docs/custom-providers.md)。
 
