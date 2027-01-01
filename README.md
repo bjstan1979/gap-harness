@@ -1,6 +1,6 @@
 # Gap Harness
 
-[中文指南](README.zh-CN.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [Configuration](docs/configuration.en.md) · [Evidence](docs/evidence.md) · [Evaluation](evals/PLAN.md)
+[中文指南](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [Configuration](docs/configuration.en.md) · [Evidence](docs/evidence.md) · [Evaluation](evals/PLAN.md)
 
 Gap Harness is a deterministic, high-signal Rust coding-agent harness (~16 MiB single binary, zero C parser dependencies) built to help capable models complete real engineering tasks faster and more accurately across the terminal, scripts, and ACP editors.
 
@@ -149,5 +149,13 @@ python3 -B tests/smoke.py
 ```
 
 The smoke suite uses a local scripted endpoint. See [evals/PLAN.md](evals/PLAN.md) for live model trials.
+
+## Releases
+
+Record user-visible changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) with the change itself. Bump once per release, not per commit. Use `patch` for compatible fixes, `minor` for compatible features and `major` for breaking changes. Documentation-only edits normally need neither.
+
+1. With Python 3.11+, run `python3 scripts/release.py bump patch` (or `minor` / `major`). This updates the root Cargo package, lockfile and dated changelog section. It does not commit, tag or publish.
+2. Review the diff, run the checks above and `python3 scripts/release.py check vX.Y.Z` with the new version. Commit and push the release preparation.
+3. After CI passes, tag that exact commit with `git tag -a vX.Y.Z -m "vX.Y.Z"` and push only that tag with `git push origin vX.Y.Z`. The release workflow packages Linux and Windows binaries with the changelog and publishes the matching section as GitHub release notes.
 
 [MIT license](LICENSE)

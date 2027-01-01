@@ -1,6 +1,6 @@
 # Gap Harness 2.1
 
-[English](README.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [目录指南](docs/repository.md) · [配置参考](docs/configuration.md) · [证据模型](docs/evidence.zh-CN.md) · [模型评测](evals/PLAN.md)
+[English](README.md) · [更新日志](CHANGELOG.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [目录指南](docs/repository.md) · [配置参考](docs/configuration.md) · [证据模型](docs/evidence.zh-CN.md) · [模型评测](evals/PLAN.md)
 
 为高效、准确完成真实工程任务而设计的纯 Rust Coding Agent Harness（Linux / Windows 单二进制约 **16 MB**，零 C 解析器依赖），适用于终端交互（TUI）、脚本与无人值守自动化，以及 ACP 编辑器接入。
 
@@ -452,7 +452,17 @@ python3 -B tests/custom_provider.py
 
 ## 发布
 
-版本标签必须匹配 `Cargo.toml` 和 `Cargo.lock`。推送对应的 `v` 标签后，发布工作流运行检查并构建 Linux x86_64、Linux aarch64 和 Windows x86_64 安装包。
+用户可感知的改动随代码一起写入 [CHANGELOG.md](CHANGELOG.md) 的 `## [Unreleased]`，按新增、变更、修复、安全分类。**每次发布升一次版本，不是每个提交升一次**。纯文档调整通常无需记录或升版。
+
+| 改动范围 | 升版参数 | 从 2.2.0 举例 |
+|---|---|---|
+| 兼容性修复 | `patch` | 2.2.1 |
+| 向后兼容的新功能 | `minor` | 2.3.0 |
+| 不兼容变更 | `major` | 3.0.0 |
+
+1. 发布前用 Python 3.11+ 运行 `python3 scripts/release.py bump patch`（按上表选择参数，混合变更取最高级别）。脚本同步根包版本、`Cargo.lock` 和带日期的变更日志，保留空的 `Unreleased`。不会自动提交、打标签或推送。
+2. 检查差异并运行上面的测试，用 `python3 scripts/release.py check vX.Y.Z` 校验，`python3 scripts/release.py notes vX.Y.Z` 预览发布说明。把 `X.Y.Z` 换成目标版本。提交并推送升版改动。
+3. CI 通过后，在该提交执行 `git tag -a vX.Y.Z -m "vX.Y.Z"`，再执行 `git push origin vX.Y.Z`。发布工作流校验标签、版本和日志，构建 Linux x86_64、Linux aarch64 和 Windows x86_64 安装包，附带更新日志，并用该版本的条目生成 GitHub Release 说明。
 
 ## 许可证
 
