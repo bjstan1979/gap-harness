@@ -923,13 +923,8 @@ fn exec_edit(
     let (view, bound) = {
         let guard = views.lock().unwrap_or_else(|e| e.into_inner());
         let line_op = |op: &EditOp| op.old_text.as_deref().is_none_or(str::is_empty);
-        let auto = guard.auto_lines && edits.iter().any(line_op);
-        if auto {
-            anyhow::ensure!(
-                edits.iter().all(line_op),
-                "Use line edits or oldText separately"
-            );
-        }
+        let line_ops: Vec<EditOp> = edits.iter().filter(|op| line_op(op)).cloned().collect();
+        let auto = guard.auto_lines && !line_ops.is_empty();
         if receipt.is_some() {
             for op in edits_val.as_array().unwrap() {
                 anyhow::ensure!(
@@ -947,9 +942,14 @@ fn exec_edit(
                 );
             }
         }
-        if auto || receipt.is_some() {
+        if receipt.is_some() {
             (
                 Some(guard.bind_lines(&path, raw_path, receipt, &edits)?),
+                true,
+            )
+        } else if auto {
+            (
+                Some(guard.bind_lines(&path, raw_path, None, &line_ops)?),
                 true,
             )
         } else {
@@ -1098,10 +1098,24 @@ fn exec_edit_batch(
         if has_edits {
             let edits =
                 parse_edit_ops(&entry["edits"], file_index + 1).map_err(|e| e.at(&raw_path))?;
-            let view = views
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot(&path);
+            let (view, bound) = {
+                let guard = views.lock().unwrap_or_else(|e| e.into_inner());
+                let line_op = |op: &EditOp| op.old_text.as_deref().is_none_or(str::is_empty);
+                let line_ops: Vec<EditOp> =
+                    edits.iter().filter(|op| line_op(op)).cloned().collect();
+                if guard.auto_lines && !line_ops.is_empty() {
+                    (
+                        Some(
+                            guard
+                                .bind_lines(&path, &raw_path, None, &line_ops)
+                                .map_err(|e| anyhow::anyhow!("{raw_path}: {e}"))?,
+                        ),
+                        true,
+                    )
+                } else {
+                    (guard.snapshot(&path), false)
+                }
+            };
             let prepared = match plan_checked(
                 &path,
                 &edits,
@@ -1109,10 +1123,17 @@ fn exec_edit_batch(
                 view,
                 super::edit::format::edition(args, cwd, &path),
                 Some(views),
-                false,
+                bound,
             )
-            .map_err(|e| EditPreflight::problem(file_index + 1, &path, e).at(&raw_path))?
-            {
+            .map_err(|e| {
+                if bound {
+                    anyhow::anyhow!("{raw_path}: {e}")
+                } else {
+                    EditPreflight::problem(file_index + 1, &path, e)
+                        .at(&raw_path)
+                        .into()
+                }
+            })? {
                 EditPlan::Changed(edit) => edit,
                 EditPlan::Unchanged { base } => {
                     // Preserve preview and race checks, but never publish or record an undo.

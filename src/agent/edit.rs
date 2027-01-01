@@ -373,16 +373,32 @@ pub(crate) fn verify_context(
     targets: &[(String, PathBuf, String)],
 ) -> String {
     static LOCATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?:^|[\s("'])(?:res://)?([^\s()"']+?):([1-9][0-9]*)\b"#).unwrap()
+        regex::Regex::new(
+            r#"(?:File "([^"\n]+)", line ([1-9][0-9]*)\b)|(?:(?:^|[\s("'])(?:res://)?([^\s()"']+?):([1-9][0-9]*)\b)"#,
+        )
+        .unwrap()
     });
+    let target_keys: Vec<_> = targets.iter().map(|(_, path, _)| file_key(path)).collect();
     let mut context = String::new();
     let mut seen = Vec::new();
     for cap in LOCATION.captures_iter(output).take(32) {
-        let Ok(line) = cap[2].parse::<usize>() else {
+        let (raw_loc, line_str) = match (cap.get(1), cap.get(2)) {
+            (Some(p), Some(l)) => (p.as_str(), l.as_str()),
+            _ => match (cap.get(3), cap.get(4)) {
+                (Some(p), Some(l)) => (p.as_str(), l.as_str()),
+                _ => continue,
+            },
+        };
+        let Ok(line) = line_str.parse::<usize>() else {
             continue;
         };
-        let location = cwd.join(&cap[1]);
-        let Some((_, path, hash)) = targets.iter().find(|(_, path, _)| *path == location) else {
+        let location_key = file_key(&cwd.join(raw_loc));
+        let Some((_, path, hash)) = targets
+            .iter()
+            .zip(&target_keys)
+            .find(|(_, key)| **key == location_key)
+            .map(|(target, _)| target)
+        else {
             continue;
         };
         if seen.contains(&(path, line)) {
@@ -422,7 +438,7 @@ pub(crate) fn verify_context(
         {
             continue;
         }
-        context.push_str(&format!("\n[verify context: {}:{line}]\n", &cap[1]));
+        context.push_str(&format!("\n[verify context: {raw_loc}:{line}]\n"));
         for (i, source) in lines.iter().enumerate() {
             let n = start + i + 1;
             let marker = if n == line { '>' } else { ' ' };
@@ -695,6 +711,60 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn deserialize_opt_usize<'de, D>(deserializer: D) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptUsizeVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptUsizeVisitor {
+        type Value = Option<usize>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a non-negative integer or digit string")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> std::result::Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            usize::try_from(v)
+                .map(Some)
+                .map_err(|_| E::custom(format!("integer out of range: {v}")))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            usize::try_from(v)
+                .map(Some)
+                .map_err(|_| E::custom(format!("expected non-negative integer, got {v}")))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) {
+                v.parse::<usize>()
+                    .map(Some)
+                    .map_err(|_| E::custom(format!("integer out of range: {v}")))
+            } else {
+                Err(E::invalid_value(serde::de::Unexpected::Str(v), &self))
+            }
+        }
+    }
+
+    deserializer.deserialize_option(OptUsizeVisitor)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditOp {
@@ -702,7 +772,11 @@ pub struct EditOp {
     pub old_text: Option<String>,
     #[serde(alias = "new_text")]
     pub new_text: String,
-    #[serde(alias = "near_line")]
+    #[serde(
+        alias = "near_line",
+        default,
+        deserialize_with = "deserialize_opt_usize"
+    )]
     pub near_line: Option<usize>,
     #[serde(
         alias = "replace_all",
@@ -710,13 +784,29 @@ pub struct EditOp {
         deserialize_with = "deserialize_null_default"
     )]
     pub replace_all: bool,
-    #[serde(alias = "start_line")]
+    #[serde(
+        alias = "start_line",
+        default,
+        deserialize_with = "deserialize_opt_usize"
+    )]
     pub start_line: Option<usize>,
-    #[serde(alias = "end_line")]
+    #[serde(
+        alias = "end_line",
+        default,
+        deserialize_with = "deserialize_opt_usize"
+    )]
     pub end_line: Option<usize>,
-    #[serde(alias = "before_line")]
+    #[serde(
+        alias = "before_line",
+        default,
+        deserialize_with = "deserialize_opt_usize"
+    )]
     pub before_line: Option<usize>,
-    #[serde(alias = "after_line")]
+    #[serde(
+        alias = "after_line",
+        default,
+        deserialize_with = "deserialize_opt_usize"
+    )]
     pub after_line: Option<usize>,
 }
 
@@ -1711,10 +1801,23 @@ fn plan_edits_from_bytes(
 
     #[cfg(test)]
     let mut shadow = shadow::KeepMap::default();
+    let mut shifts: Vec<String> = Vec::new();
     let mut last_context = None;
     for (index, span) in spans.iter().enumerate() {
         #[cfg(test)]
         shadow.keep(cursor..span.start_line, new_lines.len());
+        if cursor < span.start_line && shifts.len() < 4 {
+            let delta = new_lines.len() as isize - cursor as isize;
+            if delta != 0 {
+                let s = cursor + 1;
+                let e = span.start_line;
+                if s == e {
+                    shifts.push(format!("old {s} moved {delta:+}"));
+                } else {
+                    shifts.push(format!("old {s}..={e} moved {delta:+}"));
+                }
+            }
+        }
         copy_coverage(&mut covered, cursor, span.start_line, new_lines.len());
         new_lines.extend_from_slice(&orig_lines[cursor..span.start_line]);
         new_endings.extend_from_slice(&endings[cursor..span.start_line]);
@@ -1806,6 +1909,12 @@ fn plan_edits_from_bytes(
     }
     #[cfg(test)]
     shadow.keep(cursor..orig_lines.len(), new_lines.len());
+    if cursor < orig_lines.len() && shifts.len() < 4 {
+        let delta = new_lines.len() as isize - cursor as isize;
+        if delta != 0 {
+            shifts.push(format!("old >={} moved {delta:+}", cursor + 1));
+        }
+    }
     copy_coverage(&mut covered, cursor, orig_lines.len(), new_lines.len());
     new_lines.extend_from_slice(&orig_lines[cursor..]);
     new_endings.extend_from_slice(&endings[cursor..]);
@@ -1834,7 +1943,10 @@ fn plan_edits_from_bytes(
     } else {
         format!("Applied {real_edits} edit(s) to {}:", path.display())
     };
-    let diff = format!("{header}\n{}{}", notices.concat(), diff_hunks.concat());
+    let mut diff = format!("{header}\n{}{}", notices.concat(), diff_hunks.concat());
+    if !dry_run && !shifts.is_empty() {
+        diff.push_str(&format!("[line shift: {}]\n", shifts.join(", ")));
+    }
     // Only a complete preview can grant additional coverage for unseen fragments.
     let known_ranges = covered.len();
     if diff.len() <= super::shell::EDIT_PREVIEW_BYTES {
@@ -3268,6 +3380,86 @@ mod tests {
             &["assert foo()", "work()"],
             0
         ));
+    }
+
+    #[test]
+    fn verify_context_matches_python_traceback_and_dot_slash_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("quota.py");
+        let source = "def allow(x):\n    if x < 0:\n        raise ValueError()\n    return True\n";
+        fs::write(&file, source).unwrap();
+        let targets = [(
+            "quota.py".into(),
+            file.clone(),
+            sha256_hex(source.as_bytes()),
+        )];
+        let py_tb = format!(
+            "Traceback (most recent call last):\n  File \"{}\", line 3, in allow\n    raise ValueError()\nValueError\n",
+            file.display()
+        );
+        let ctx = verify_context(&py_tb, dir.path(), &targets);
+        assert_eq!(ctx.matches("[verify context:").count(), 1, "{ctx}");
+        assert!(ctx.contains(">   3 |         raise ValueError()"), "{ctx}");
+
+        let dot_ctx = verify_context("error at ./quota.py:2", dir.path(), &targets);
+        assert_eq!(dot_ctx.matches("[verify context:").count(), 1, "{dot_ctx}");
+        assert!(dot_ctx.contains(">   2 |     if x < 0:"), "{dot_ctx}");
+    }
+
+    #[test]
+    fn diff_reports_deterministic_line_shift_only_when_lines_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shift.txt");
+        fs::write(&file, "a\nb\nc\nd\n").unwrap();
+        let mut views = FileViewTracker::default();
+        views.record(&file, b"a\nb\nc\nd\n");
+
+        let same_len: EditOp = serde_json::from_value(serde_json::json!({
+            "startLine": 2,
+            "endLine": 2,
+            "newText": "B"
+        }))
+        .unwrap();
+        let diff_same = apply_edits(&file, &[same_len], false, &mut views).unwrap();
+        assert!(!diff_same.contains("[line shift:"), "{diff_same}");
+
+        let insert: EditOp = serde_json::from_value(serde_json::json!({
+            "beforeLine": 2,
+            "newText": "x\ny"
+        }))
+        .unwrap();
+        let diff_shift = apply_edits(&file, &[insert], false, &mut views).unwrap();
+        assert!(
+            diff_shift.contains("[line shift: old >=2 moved +2]"),
+            "{diff_shift}"
+        );
+    }
+
+    #[test]
+    fn edit_op_accepts_digit_string_line_numbers_and_rejects_invalid_strings() {
+        let op: EditOp = serde_json::from_value(serde_json::json!({
+            "startLine": "44",
+            "endLine": "103",
+            "nearLine": null,
+            "newText": ""
+        }))
+        .unwrap();
+        assert_eq!(op.start_line, Some(44));
+        assert_eq!(op.end_line, Some(103));
+        assert_eq!(op.near_line, None);
+        assert_eq!(op.before_line, None);
+
+        for bad in [
+            serde_json::json!({"startLine": "abc", "newText": ""}),
+            serde_json::json!({"startLine": "", "newText": ""}),
+            serde_json::json!({"startLine": -1, "newText": ""}),
+            serde_json::json!({"beforeLine": "4.5", "newText": ""}),
+        ] {
+            assert!(
+                serde_json::from_value::<EditOp>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

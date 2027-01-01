@@ -107,6 +107,17 @@ def automatic(lab):
     check(lab, 'samewave', [[tool('read', call_id='r', path='a'),
                              tool('edit', index=1, call_id='e', **change), delta('tool_calls')]], [False, True])
     assert path.read_text() == 'alpha\ninserted\nbeta\nNEW\ndelta\n'
+    path_b = lab.wd / 'b'
+    path_b.write_text('one\ntwo\nthree\n')
+    check(lab, 'batch_auto', [
+        call('read', 'rb1', path='b', limit=1),
+        call('read', 'rb2', path='b', offset=2),
+        call('edit', 'batch_joined', files=[dict(path='b', edits=[dict(startLine=1, endLine=2, newText='bad')])]),
+        call('edit', 'batch_mixed_joined', files=[dict(path='b', edits=[dict(startLine=1, endLine=2, newText='bad'), dict(oldText='three', newText='THREE')])]),
+        call('edit', 'batch_mixed_ok', files=[dict(path='b', edits=[dict(startLine=2, newText='TWO'), dict(oldText='three', newText='THREE')])]),
+        call('edit', 'batch_stale', files=[dict(path='b', edits=[dict(startLine=3, newText='x')])]),
+    ], [False, False, True, True, False, True])
+    assert path_b.read_text() == 'one\nTWO\nTHREE\n'
 
 
 if __name__ == '__main__':
