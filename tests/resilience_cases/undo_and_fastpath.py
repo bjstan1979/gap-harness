@@ -73,8 +73,8 @@ def independent_file_edits_share_one_response(lab):
     system = initial["input"][0]["content"][0]["text"]
     assert "Batch known changes" not in system
     tools = {t["name"]: t["description"] for t in initial["tools"]}
-    assert "Patch UTF-8" in tools["edit"] and "startLine/endLine" in tools["edit"]
-    assert "content:" in tools["edit"] or "content only for new" in tools["edit"]
+    assert "Patch UTF-8" in tools["edit"] and "original lines" in tools["edit"]
+    assert "content only for new" in tools["edit"]
     for removed in ("parallel", "same response", "Start independent", "risky", "well-verified",
                     "depends_on for", "ALWAYS pair", "critical-path DAG"):
         assert removed not in " ".join(tools.values()), removed

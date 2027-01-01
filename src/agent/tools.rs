@@ -1,5 +1,5 @@
 use crate::agent::context_broker::ContextBroker;
-use crate::agent::edit::{EditOp, EditPlan, FileViewTracker, lock_file, lock_read, plan_checked};
+use crate::agent::edit::{EditOp, EditPlan, FileViewTracker, lock_file, lock_read, plan_edits};
 use crate::agent::fs_tools::{exec_glob, exec_grep, exec_repo_map, extract_outline};
 use crate::agent::image::{detect_supported_image_mime, process_image};
 use crate::agent::mcp_hub::{ClientServers, exec_mcp_call, exec_mcp_search};
@@ -574,15 +574,7 @@ fn exec_read(
         MAX_READ_BYTES
     );
 
-    let mime = detect_supported_image_mime(&bytes);
-    if super::edit::stable::enabled() && (mode == "outline" || mime.is_some() || bytes.contains(&0))
-    {
-        views
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .observe(&path, &bytes);
-    }
-    if let Some(mime) = mime {
+    if let Some(mime) = detect_supported_image_mime(&bytes) {
         return match process_image(&bytes, mime) {
             Ok(processed) => {
                 images.push(processed.attachment);
@@ -670,19 +662,14 @@ fn exec_read(
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     if total == 0 {
-        let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
-        guard.record_ranges(&path, &bytes, 0, &[], true);
-        let tag = guard.issue_view(&path, raw_path, &[], true, "");
-        return Ok(format!("File: {raw_path} (0 lines, empty{tag})\n"));
+        views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_ranges(&path, &bytes, 0, &[], true);
+        return Ok(format!("File: {} (0 lines, empty)\n", raw_path));
     }
     let start_idx = (offset - 1).min(total);
     if start_idx >= total {
-        if super::edit::stable::enabled() {
-            views
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .observe(&path, &bytes);
-        }
         return Ok(format!(
             "File: {} ({total} lines; offset {offset} exceeds file length)\n",
             raw_path
@@ -727,27 +714,30 @@ fn exec_read(
     {
         clean_ranges.push((rs, end_idx));
     }
-    let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
-    guard.record_ranges(
-        &path,
-        &bytes,
-        total,
-        &clean_ranges,
-        start_idx == 0 && end_idx == total && !any_line_truncated,
+    views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .record_ranges(
+            &path,
+            &bytes,
+            total,
+            &clean_ranges,
+            start_idx == 0 && end_idx == total && !any_line_truncated,
+        );
+    let mut out = format!(
+        "File: {} ({total} lines, showing {}..{}{format_suffix})\n{body}",
+        raw_path,
+        start_idx + 1,
+        end_idx
     );
     if end_idx < total {
-        body.push_str(&format!(
+        out.push_str(&format!(
             "… ({} more lines; call read with offset={} or mode='outline')\n",
             total - end_idx,
             end_idx + 1
         ));
     }
-    let tag = guard.issue_view(&path, raw_path, &clean_ranges, false, &body);
-    drop(guard);
-    Ok(format!(
-        "File: {raw_path} ({total} lines, showing {}..{end_idx}{format_suffix}{tag})\n{body}",
-        start_idx + 1
-    ))
+    Ok(out)
 }
 
 // Attach only before the first write. A commit or verification error must
@@ -818,19 +808,6 @@ fn exec_edit(
     let fields = args
         .as_object()
         .context("edit requires an argument object")?;
-    let receipt = if let Some(value) = fields.get("view") {
-        anyhow::ensure!(
-            super::edit::stable::explicit(),
-            "Stable views disabled. Read the file and send a fresh edit."
-        );
-        anyhow::ensure!(
-            !fields.contains_key("files") && !fields.contains_key("content"),
-            "view requires single-path line edits only"
-        );
-        Some(value.as_str().context("Expected a read view ID")?)
-    } else {
-        None
-    };
     for key in fields.keys() {
         anyhow::ensure!(
             matches!(
@@ -846,7 +823,6 @@ fn exec_edit(
                     | "dryRun"
                     | "dry_run"
                     | "_preview_base"
-                    | "view"
                     | "_create_only"
             ),
             "Unknown edit field '{key}'. Use dryRun for preview and put operations inside edits."
@@ -920,64 +896,19 @@ fn exec_edit(
     let path = resolve_path(cwd, raw_path);
     let undo = (!dry_run).then(|| undo.lock().unwrap_or_else(|e| e.into_inner()).clone());
     let file = (!dry_run).then(|| lock_file(&path)).transpose()?;
-    let (view, strict, explicit_view) = {
-        let guard = views.lock().unwrap_or_else(|e| e.into_inner());
-        let line_op = |op: &EditOp| op.old_text.as_deref().is_none_or(str::is_empty);
-        let line_ops: Vec<EditOp> = edits.iter().filter(|op| line_op(op)).cloned().collect();
-        let auto = guard.auto_lines && !line_ops.is_empty();
-        if receipt.is_some() {
-            for op in edits_val.as_array().unwrap() {
-                anyhow::ensure!(
-                    [
-                        "oldText",
-                        "old_text",
-                        "replaceAll",
-                        "replace_all",
-                        "nearLine",
-                        "near_line"
-                    ]
-                    .iter()
-                    .all(|k| op.get(k).is_none()),
-                    "view cannot accompany oldText, replaceAll or nearLine"
-                );
-            }
-        }
-        if receipt.is_some() {
-            (
-                Some(guard.bind_lines(&path, raw_path, receipt, &edits)?),
-                true,
-                true,
-            )
-        } else if auto {
-            (
-                Some(
-                    guard
-                        .bind_lines(&path, raw_path, None, &line_ops)
-                        .map_err(|e| EditPreflight::new(1, e.to_string()))?,
-                ),
-                true,
-                false,
-            )
-        } else {
-            (guard.snapshot(&path), false, false)
-        }
-    };
-    let mut prepared = match plan_checked(
+    let view = views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot(&path);
+    let mut prepared = match plan_edits(
         &path,
         &edits,
         dry_run,
         view,
         super::edit::format::edition(args, cwd, &path),
-        Some(views),
-        strict,
     )
-    .map_err(|e| {
-        if explicit_view {
-            e
-        } else {
-            EditPreflight::problem(1, &path, e).into()
-        }
-    })? {
+    .map_err(|e| EditPreflight::problem(1, &path, e))?
+    {
         EditPlan::Changed(edit) => edit,
         EditPlan::Unchanged { .. } => {
             return Err(
@@ -1007,9 +938,6 @@ fn exec_edit(
         if let Some(w) = warn {
             prepared.diff.push_str(&format!("\n[note: {w}]"));
         }
-    }
-    if receipt.is_some() {
-        prepared.diff.push_str("\n[Read view expired after edit.]");
     }
     Ok(prepared.diff)
 }
@@ -1104,34 +1032,16 @@ fn exec_edit_batch(
         if has_edits {
             let edits =
                 parse_edit_ops(&entry["edits"], file_index + 1).map_err(|e| e.at(&raw_path))?;
-            let (view, strict) = {
-                let guard = views.lock().unwrap_or_else(|e| e.into_inner());
-                let line_op = |op: &EditOp| op.old_text.as_deref().is_none_or(str::is_empty);
-                let line_ops: Vec<EditOp> =
-                    edits.iter().filter(|op| line_op(op)).cloned().collect();
-                if guard.auto_lines && !line_ops.is_empty() {
-                    (
-                        Some(
-                            guard
-                                .bind_lines(&path, &raw_path, None, &line_ops)
-                                .map_err(|e| {
-                                    EditPreflight::new(file_index + 1, e.to_string()).at(&raw_path)
-                                })?,
-                        ),
-                        true,
-                    )
-                } else {
-                    (guard.snapshot(&path), false)
-                }
-            };
-            let prepared = match plan_checked(
+            let view = views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(&path);
+            let prepared = match plan_edits(
                 &path,
                 &edits,
                 dry_run,
                 view,
                 super::edit::format::edition(args, cwd, &path),
-                Some(views),
-                strict,
             )
             .map_err(|e| EditPreflight::problem(file_index + 1, &path, e).at(&raw_path))?
             {
@@ -2891,7 +2801,7 @@ mod tests {
         views
             .lock()
             .unwrap()
-            .record_preloaded(&preloaded, b"old = 1\n", "test");
+            .record_preloaded(&preloaded, b"old = 1\n");
         exec_edit(
             &json!({"path": "preloaded.py", "content": "new = 2\n"}),
             dir.path(),

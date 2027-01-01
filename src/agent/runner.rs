@@ -729,10 +729,6 @@ impl AgentRuntime {
             self.channels.cancel_all_workers();
         }
         if status == RunStatus::Cancelled {
-            self.views
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .revoke_views();
             if let Err(err) = std::fs::write(super::cancel_chain::scope(&self.session), []) {
                 let _ = event_tx.send(AgentEvent::Error {
                     kind: ErrorKind::Persistence,
@@ -1763,14 +1759,6 @@ impl AgentRuntime {
             first_event_us: None,
             events: event_tx,
         });
-        let mut req = req;
-        // Bind receipts before projecting the request and before speculative reads.
-        if crate::agent::edit::stable::enabled() {
-            self.views
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .project_views(&mut req.messages);
-        }
         let probe = self
             .cache_trace
             .as_ref()

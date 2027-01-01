@@ -55,7 +55,7 @@ def edit_does_not_make_the_rest_of_a_file_read(lab):
              edit(startLine=3, newText="BLIND"),
              [call("read", path=path.name, offset=3, limit=1), DONE],
              edit(startLine=3, newText="verified"),
-             edit(startLine=1, newText="again"), OK], GAP_STABLE_VIEWS="0")
+             edit(startLine=1, newText="again"), OK])
     assert "Unread or truncated" in lab.output(-4), lab.output(-4)
     assert path.read_text() == "again\nsecond\nverified\n"
 
@@ -128,8 +128,7 @@ def edit_large_diff_recall_does_not_mark_a_hidden_line_as_read(lab):
     lab.run([[call("edit", path=path.name, edits=[dict(oldText="MARK", newText="NEW")]), DONE],
              recall, [call("edit", path=path.name, edits=[dict(startLine=1, newText="blind")]), DONE], OK])
     assert "MIDDLE-ONLY" in lab.output(-2)
-    out = lab.output()
-    assert "Unread or truncated" in out or "No current read covers these lines" in out, out[:200]
+    assert "Unread or truncated" in lab.output(), lab.output()[:200]
     assert path.read_text().endswith("NEW\n")
 
 
