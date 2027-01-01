@@ -1410,6 +1410,10 @@ impl AgentRuntime {
                     // Completion is a live notification of the bounded body output.
                     // Ordered finalization below owns evidence processing on the
                     // model/journal result; never send a second completion event.
+                    // Inline verification always runs in the exclusive wave.
+                    if wave[idx].tc.name == Tool::Edit.name() && out.is_error {
+                        self.telemetry.record_edit_error(false);
+                    }
                     emit_tool_end(event_tx, &self.telemetry, &wave[idx].tc, &out);
                     outputs[idx] = Some((out, terminated));
                 }
@@ -1782,6 +1786,9 @@ impl AgentRuntime {
                 persist,
             );
         });
+        if item.tc.name == Tool::Edit.name() && out.is_error {
+            self.telemetry.record_edit_error(false);
+        }
         if verify {
             let verify_targets = crate::agent::edit::snapshot_verify_targets(
                 &self.views,
@@ -1843,6 +1850,7 @@ impl AgentRuntime {
             out.process = result.process.take();
             out.is_error = verify_err;
             if verify_err {
+                self.telemetry.record_edit_error(true);
                 let context =
                     crate::agent::edit::verify_context(&result.content, &self.cwd, &verify_targets);
                 if !context.is_empty() {

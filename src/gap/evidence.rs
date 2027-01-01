@@ -58,7 +58,8 @@ impl ProcessStatus {
         rows: Vec<Vec<i32>>,
         text: &str,
     ) -> Self {
-        let cmd = parse::without_pipefail(cmd);
+        let original = cmd.trim();
+        let cmd = parse::without_pipefail(original);
         let verification = is_check(cmd).then(|| {
             if interruption.is_some() || signal.is_some() {
                 return Outcome::Unknown;
@@ -69,7 +70,7 @@ impl ProcessStatus {
             exit_code: code,
             signal,
             interruption: interruption.map(str::to_owned),
-            nonzero_steps: if verification.is_some() && code == Some(0) {
+            nonzero_steps: if (cmd != original || verification.is_some()) && code == Some(0) {
                 rows.iter()
                     .filter_map(|row| match row.as_slice() {
                         [n] if *n != 0 => Some(*n),
@@ -940,6 +941,10 @@ impl EvidenceTracker {
 
 // Length framing keeps shell output separate from diffs even if either contains
 // arbitrary newlines or text resembling a verification header.
+const COMMAND_FAILED: &str = "command failed. Check outcome unknown. Inspect the command error before changing the applied edit";
+const COMMAND_TIMEOUT: &str = "command timed out. Check outcome unknown";
+const EARLIER_NONZERO: &str = "exit 0 with earlier nonzero steps. Check outcome unknown";
+
 pub(crate) fn verified_edit_output(
     failed: bool,
     process: Option<&ProcessStatus>,
@@ -947,9 +952,14 @@ pub(crate) fn verified_edit_output(
     diff: &str,
 ) -> String {
     let status = match process.and_then(|s| s.verification) {
-        Some(Outcome::Unknown) => "unknown",
+        _ if process.and_then(|p| p.interruption.as_deref()) == Some("timed_out") => {
+            COMMAND_TIMEOUT
+        }
+        Some(Outcome::Failed) => "failed",
         Some(Outcome::Passed) if failed => "check passed, command failed",
-        _ if failed => "failed",
+        _ if failed => COMMAND_FAILED,
+        None if process.is_some_and(|p| !p.nonzero_steps.is_empty()) => EARLIER_NONZERO,
+        Some(Outcome::Unknown) => "unknown",
         _ => "exit 0",
     };
     format!(
@@ -966,7 +976,13 @@ pub(crate) fn split_verification(content: &str) -> Option<(&str, &str)> {
         .split_once(" (")?;
     if !matches!(
         status,
-        "exit 0" | "failed" | "unknown" | "check passed, command failed"
+        "exit 0"
+            | "failed"
+            | "unknown"
+            | "check passed, command failed"
+            | COMMAND_FAILED
+            | COMMAND_TIMEOUT
+            | EARLIER_NONZERO
     ) {
         return None;
     }

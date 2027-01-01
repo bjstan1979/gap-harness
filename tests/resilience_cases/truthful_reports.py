@@ -839,7 +839,7 @@ def draft_correction_keeps_failed_pipeline_visible(lab):
     draft = lab.output(body=2)
     assert 'Edit #22:' in draft and '"removeField":".newText"' in draft, draft
     result = lab.output()
-    assert "Edits applied. Verification failed" in result and "code 7" in result, result
+    assert "Edits applied. Verification command failed" in result and "code 7" in result, result
     assert path.read_text() == "".join(op["newText"] + "\n" for op in edits)
 
 
@@ -985,3 +985,27 @@ def ledger_evidence_distinguishes_later_failure_and_masked_exit(lab):
     assert '[evidence]' not in tails[5], tails[5]
     assert 'command exited 0 but output reports test failures' in tails[6], tails[6]
     assert '[evidence]' not in tails[6], tails[6]
+
+
+@case
+def edit_verify_script_crash_preserves_edits_and_exposes_masked_exit(lab):
+    script = lab.wd / "check_tariffs.py"
+    script.write_text("initial\n")
+    proc = lab.run([
+        [call("edit", path=script.name, edits=[dict(oldText="initial", newText="print({}['Weight'])")],
+              verify="python3 check_tariffs.py"), DONE],
+        [call("edit", path=script.name, edits=[dict(oldText="Weight", newText="Rate")],
+              verify="python3 check_tariffs.py; echo done"), DONE],
+        [call("edit", path=script.name, edits=[dict(oldText="missing", newText="bad")]), DONE],
+        OK,
+    ])
+    first, second, rejected = events(proc, "tool_end")
+    stats = json.loads(proc.stdout.splitlines()[-1])["telemetry"]
+    assert rejected["isError"] and stats["edit_errors"] == stats["edit_verify_errors"] == 1, stats
+    assert first["isError"] and first["process"]["verification"] is None
+    assert "Edits applied. Verification command failed" in lab.output(0)
+    assert "Check outcome unknown" in lab.output(0) and "KeyError" in lab.output(0)
+    assert second["process"]["exit_code"] == 0
+    assert 1 in second["process"]["nonzero_steps"]
+    assert "earlier nonzero steps" in lab.output(1)
+    assert script.read_text() == "print({}['Rate'])\n"

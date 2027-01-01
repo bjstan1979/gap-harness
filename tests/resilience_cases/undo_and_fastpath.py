@@ -502,3 +502,29 @@ def grep_body_in_one_lookup(lab):
     ])
     assert len(lab.bodies) == 2
     assert 'engine.rs:2-     42' in json.dumps(lab.bodies[1]['input'])
+
+
+@case
+def freight_workspace_and_shared_context_reach_first_worker_request(lab):
+    (lab.wd / "freight/carriers").mkdir(parents=True)
+    (lab.wd / "freight/carriers/a.py").write_text("def quote(): pass\n")
+    (lab.wd / "docs").mkdir()
+    guide = "docs/HANDBOOK.md"
+    (lab.wd / guide).write_text("HANDBOOK_CONTENT\n")
+    (lab.wd / "docs/decisions.md").write_text("COMMON_DECISIONS\n")
+    lab.run([
+        [call("repo_map"), DONE],
+        [call("read", path=guide), DONE],
+        [call("subagent", context_files=["docs/decisions.md"], tasks=[
+            dict(name="auto", prompt="review-auto"),
+            dict(name="manual", prompt="review-manual", auto_context=False),
+        ]), DONE],
+        OK, OK, OK,
+    ], prompt="Audit every carrier by docs/HANDBOOK.md", GAP_FAST_MODEL="gpt-fast-lite")
+    assert "Top level: docs/, freight/" in str(lab.bodies[1]["input"])
+    children = [str(b["input"]) for b in lab.bodies if b.get("model") == "gpt-fast-lite"]
+    assert len(children) == 2
+    for prompt in children:
+        assert str(lab.wd) in prompt and "Top level: docs/, freight/" in prompt
+        assert prompt.count("COMMON_DECISIONS") == 1
+        assert prompt.count("HANDBOOK_CONTENT") == int("review-auto" in prompt)

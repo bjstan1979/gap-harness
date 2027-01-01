@@ -101,6 +101,8 @@ struct TelemetryInner {
     spans: Vec<RequestSpan>,
     cache_trace: Vec<Value>,
     shell_nonzero_exits: usize,
+    edit_errors: usize,
+    edit_verify_errors: usize,
     aborted_retries: u64,
     aborted_last_retry: Option<String>,
 }
@@ -116,6 +118,8 @@ impl Default for TelemetryInner {
             spans: Vec::new(),
             cache_trace: Vec::new(),
             shell_nonzero_exits: 0,
+            edit_errors: 0,
+            edit_verify_errors: 0,
             aborted_retries: 0,
             aborted_last_retry: None,
         }
@@ -151,8 +155,19 @@ impl TelemetryHub {
         g.network = NetworkStats::default();
         g.cache_trace.clear();
         g.shell_nonzero_exits = 0;
+        g.edit_errors = 0;
+        g.edit_verify_errors = 0;
         g.aborted_retries = 0;
         g.aborted_last_retry = None;
+    }
+
+    pub fn record_edit_error(&self, applied: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if applied {
+            g.edit_verify_errors += 1;
+        } else {
+            g.edit_errors += 1;
+        }
     }
 
     pub fn record_shell_nonzero_exit(&self) {
@@ -273,6 +288,8 @@ impl TelemetryHub {
             "parent_solo_requests": parent_solo_requests,
             "parent_tool_calls": parent_tool_calls,
             "shell_nonzero_exits": g.shell_nonzero_exits,
+            "edit_errors": g.edit_errors,
+            "edit_verify_errors": g.edit_verify_errors,
             "subagent_requests": subagent_requests,
             "subagent_successful_requests": successful.count(),
             "subagent_input_tokens": subagent_input,
@@ -494,6 +511,24 @@ mod tests {
         assert_eq!(summary["parent_tool_requests"], 2);
         assert_eq!(summary["parent_solo_requests"], 1);
         assert_eq!(summary["parent_tool_calls"], 4);
+    }
+
+    #[test]
+    fn edit_error_counts_reset_and_exclude_applied_edits() {
+        let hub = TelemetryHub::new();
+        for count in [1, 0] {
+            hub.begin_span(false, "root".into(), "test".into(), None)
+                .finish(1, 0, 1, 1, true);
+            if count == 1 {
+                hub.record_edit_error(false);
+                hub.record_edit_error(true);
+                hub.record_edit_error(true);
+            }
+            let summary = hub.summary_json().unwrap();
+            assert_eq!(summary["edit_errors"], count);
+            assert_eq!(summary["edit_verify_errors"], count * 2);
+            hub.reset_turn();
+        }
     }
 
     #[test]

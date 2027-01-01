@@ -351,7 +351,7 @@ def run(args, provider, *, cases=CASES, prompt=None, timeout=100):
                     )
                 )
             if case == "verify":
-                exercise = any("Verification failed" in err for err in errors) and any(
+                exercise = any("Verification command failed" in err for err in errors) and any(
                     "Verification exit 0" in e["output"] for e in edits
                 )
             ok = (

@@ -67,6 +67,50 @@ fn build_walker(target: &Path) -> WalkBuilder {
     wb
 }
 
+/// Bounded orientation independent of the symbol index. Keep filenames on
+/// one line even when the filesystem allows control characters.
+pub(in crate::agent) fn top_level(root: &Path) -> String {
+    let mut entries = Vec::new();
+    let mut partial = false;
+    for item in build_walker(root)
+        .max_depth(Some(1))
+        .build()
+        .skip(1)
+        .take(257)
+    {
+        let Ok(entry) = item else {
+            partial = true;
+            continue;
+        };
+        let dir = entry.file_type().is_some_and(|t| t.is_dir());
+        let name = entry.file_name().to_string_lossy();
+        if name.len() > 120 {
+            partial = true;
+            continue;
+        }
+        entries.push((
+            !dir,
+            format!("{}{}", name.escape_debug(), if dir { "/" } else { "" }),
+        ));
+    }
+    entries.sort();
+    let mut line = String::new();
+    for (i, (_, name)) in entries.into_iter().enumerate() {
+        if i >= 32 || line.len() + name.len() > 600 {
+            partial = true;
+            break;
+        }
+        if !line.is_empty() {
+            line.push_str(", ");
+        }
+        line.push_str(&name);
+    }
+    if partial {
+        line.push_str(" … (partial)");
+    }
+    line
+}
+
 fn list_files(root: &Path, target: &Path) -> WalkResult {
     if target.is_file() {
         return WalkResult {

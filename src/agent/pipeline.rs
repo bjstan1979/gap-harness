@@ -13,7 +13,8 @@ impl Probe {
         let plain = || (super::shell_launch::command(script, root), Self(None));
         let body = crate::gap::evidence::without_pipefail(script);
         let compound = body.contains([';', '\n']) || body.contains("&&") || body.contains("||");
-        if !(body.contains('|') || compound && crate::gap::evidence::is_check(body))
+        if !(body.contains('|')
+            || compound && (body != script.trim() || crate::gap::evidence::is_check(body)))
             || !matches!(super::shell_launch::name(), "bash" | "Git Bash")
         {
             return plain();

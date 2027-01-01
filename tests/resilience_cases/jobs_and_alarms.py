@@ -628,7 +628,7 @@ def shell_yield_preserves_deadline_and_verification(lab):
     assert any("timed_out" in s for s in user_texts(lab))
     (lab.wd / "f").write_text("before")
     lab.run([[call("edit", path="f", edits=[dict(oldText="before", newText="ok")], verify="echo CHECK; exit 7; npm ci"), DONE], OK])
-    assert "Verification failed" in lab.output() and "CHECK" in lab.output()
+    assert "Verification command failed" in lab.output() and "CHECK" in lab.output()
     assert len(background(lab, "list")) == 1
 
 

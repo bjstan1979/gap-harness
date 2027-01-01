@@ -13,6 +13,7 @@ mod repomap;
 use globset::{GlobBuilder, GlobMatcher};
 pub use grep::exec_grep;
 use ignore::WalkBuilder;
+pub(super) use repomap::top_level;
 use serde_json::Value;
 use std::fs;
 use std::io::Read;
@@ -327,10 +328,20 @@ pub fn exec_repo_map(args: &Value, cwd: &Path) -> Result<String> {
         .map(|n| (n as usize).min(repomap::MAX_FILES_CAP))
         .unwrap_or(repomap::DEFAULT_MAX_FILES);
 
-    match raw_path {
-        None => repomap::build_dir_tree(cwd),
-        Some(scope) => repomap::build_repo_map(cwd, scope, max_files),
+    let mut map = match raw_path {
+        None => repomap::build_dir_tree(cwd)?,
+        Some(scope) => repomap::build_repo_map(cwd, scope, max_files)?,
+    };
+    let root = raw_path
+        .map(|scope| crate::agent::tools::resolve_path(cwd, scope))
+        .unwrap_or_else(|| cwd.to_owned());
+    if root.is_dir() {
+        let entries = top_level(&root);
+        if !entries.is_empty() {
+            map.insert_str(0, &format!("Top level: {entries}\n"));
+        }
     }
+    Ok(map)
 }
 
 fn is_declaration_line(trimmed: &str, ext: &str) -> bool {
@@ -516,7 +527,12 @@ mod tests {
         )
         .unwrap();
 
+        fs::create_dir(dir.path().join("docs")).unwrap();
+        fs::create_dir(dir.path().join("target")).unwrap();
+        fs::write(dir.path().join("docs/HANDBOOK.md"), "guide").unwrap();
         let skeleton = exec_repo_map(&json!({}), dir.path()).unwrap();
+        assert!(skeleton.contains("Top level: docs/, src/"));
+        assert!(!skeleton.contains("target/"));
         assert!(
             skeleton.contains("Repository layout (1 module, 2 files):"),
             "{skeleton}"

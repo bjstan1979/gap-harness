@@ -1248,6 +1248,7 @@ async fn run_one_subagent(
 
     let capsule = parent.context_broker.compose_subagent_prompt(
         &spec.prompt,
+        &parent.parent_request,
         &spec.context_files,
         spec.auto_context,
         contract.as_ref(),

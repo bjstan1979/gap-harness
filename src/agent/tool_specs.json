@@ -219,7 +219,7 @@
       "type": "object",
       "properties": {
         "path": {"type": "string"},
-        "verify": {"type": "string", "description": "Shell after edits (Bash pipefail). Omit with dryRun. Leading cargo fmt/rustfmt checks may autoformat numbered Rust edits only."},
+        "verify": {"type": "string", "description": "Post-edit shell (Bash pipefail). Failure keeps edits. Use &&. Omit with dryRun. Leading cargo fmt/rustfmt checks may autoformat numbered Rust edits only."},
         "retry": {"type":"string","description":"Draft ID. For one failed operation send only retry and changed fields at top level, e.g. {\"retry\":\"id\",\"nearLine\":42}. Omit path/edits/files. Apply preview with dryRun:false."},
         "oldText":{"type":"string"},"newText":{"type":"string"},"nearLine":{"type":"integer"},"replaceAll":{"type":"boolean"},
         "startLine":{"type":"integer"},"endLine":{"type":"integer"},"beforeLine":{"type":"integer","minimum":1},"afterLine":{"type":"integer"},"removeField":{"type":"string"},
@@ -376,7 +376,7 @@
   },
   {
     "name": "subagent",
-    "description": "Run 1..12 tasks concurrently. run waits; start returns IDs for status/wait/cancel. Default explore is read-only. Set mode=worker for implementation or edits. Task mode overrides top-level mode; worktree defaults to worker. Inherits active user text. auto_context=false disables automatic file selection, not explicit context_files.",
+    "description": "1..12 parallel tasks. run waits, start returns IDs for status/wait/cancel. Default explore reads only. Use worker for edits (worktree default). Inherits user text and cwd listing. auto_context reuses parent reads. Shared context_files load even when disabled.",
     "parameters": {
       "type": "object",
       "properties": {

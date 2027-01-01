@@ -1270,3 +1270,44 @@ fn note_exception_is_specific_to_each_check_and_never_applies_during_execution()
     t.record_tool_result("bash", &args, false, "1 passed", cwd);
     assert!(t.live_status_line().unwrap().contains("during check:"));
 }
+
+#[test]
+fn applied_edit_distinguishes_command_errors_from_check_failures() {
+    let output = "Traceback\nKeyError: 'Weight'";
+    for (cmd, code, interruption, rows, status) in [
+        (
+            "python3 check_tariffs.py",
+            Some(1),
+            None,
+            vec![],
+            COMMAND_FAILED,
+        ),
+        (
+            "python3 check_tariffs.py",
+            None,
+            Some("timed_out"),
+            vec![],
+            COMMAND_TIMEOUT,
+        ),
+        (
+            "set -o pipefail\npython3 check_tariffs.py; cut -c1 report",
+            Some(0),
+            None,
+            vec![vec![1], vec![0]],
+            EARLIER_NONZERO,
+        ),
+        ("python3 check_tariffs.py", Some(0), None, vec![], "exit 0"),
+    ] {
+        let p = ProcessStatus::new(cmd, code, None, interruption, rows, output);
+        let text = verified_edit_output(p.failed(), Some(&p), output, "diff");
+        assert!(
+            text.starts_with(&format!("Edits applied. Verification {status} (")),
+            "{text}"
+        );
+        assert_eq!(split_verification(&text), Some((output, "diff")));
+    }
+    assert_eq!(
+        split_verification("Edits applied. Verification failed (1 bytes)\nx\ndiff"),
+        Some(("x", "diff"))
+    );
+}

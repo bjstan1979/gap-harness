@@ -201,6 +201,8 @@ fn merge(total: &mut Option<Value>, next: Value) {
         "parent_solo_requests",
         "parent_tool_calls",
         "shell_nonzero_exits",
+        "edit_errors",
+        "edit_verify_errors",
         "subagent_requests",
         "subagent_successful_requests",
         "subagent_input_tokens",

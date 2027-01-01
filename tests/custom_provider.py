@@ -359,7 +359,7 @@ def edit_drafts(lab):
     events = lab.ask("alpha/think", sid="drafts")
     edits = [e for e in events if e["type"] == "tool_end" and e["name"] == "edit"]
     assert [e["isError"] for e in edits] == [True, False, True, True], edits
-    assert "verified" in edits[1]["output"] and "Verification failed" in edits[2]["output"], edits
+    assert "verified" in edits[1]["output"] and "Verification command failed" in edits[2]["output"], edits
     assert path.read_text() == payload + "\n"
     assert (lab.wd / "new-draft").read_text() == "created"
     assert not (lab.wd / "invalid-replay").exists()

@@ -118,6 +118,7 @@ impl ContextBroker {
     pub fn compose_subagent_prompt(
         &self,
         raw_prompt: &str,
+        parent_request: &str,
         explicit_context_files: &[String],
         auto_context: bool,
         contract: Option<&Value>,
@@ -126,7 +127,11 @@ impl ContextBroker {
         fallback_parent_cwd: &Path,
         is_worktree: bool,
     ) -> PreloadedCapsule {
-        let mut blocks: Vec<String> = Vec::new();
+        let mut blocks = vec![format!(
+            "<workspace>\nRelative paths start at cwd: {:?}\nTop level: {}\n</workspace>",
+            run_cwd,
+            super::fs_tools::top_level(run_cwd)
+        )];
 
         if let Some(contract_val) = contract {
             let formatted = format_contract(contract_val);
@@ -199,7 +204,7 @@ impl ContextBroker {
 
         // 2. Auto-inherit parent-read files verified against `run_cwd` bytes.
         let candidates = if auto_context {
-            self.ranked_candidates(raw_prompt)
+            self.ranked_candidates(raw_prompt, parent_request)
         } else {
             Vec::new()
         };
@@ -353,11 +358,7 @@ impl ContextBroker {
             }
         }
 
-        let prompt = if blocks.is_empty() {
-            raw_prompt.to_owned()
-        } else {
-            format!("{}\n\n{raw_prompt}", blocks.join("\n\n"))
-        };
+        let prompt = format!("{}\n\n{raw_prompt}", blocks.join("\n\n"));
         PreloadedCapsule {
             prompt,
             inherited_files: inherited_names,
@@ -365,11 +366,14 @@ impl ContextBroker {
         }
     }
 
-    fn ranked_candidates(&self, prompt: &str) -> Vec<CachedFile> {
+    fn ranked_candidates(&self, prompt: &str, parent_request: &str) -> Vec<CachedFile> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<CachedFile> = g.files.values().cloned().collect();
         drop(g);
         let prompt_lower = prompt.to_ascii_lowercase();
+        // Rank only parent-read files. Never open paths from the parent request.
+        // A common first section also keeps sibling prompt prefixes reusable.
+        let shared = parent_request.to_ascii_lowercase();
         items.sort_by(|a, b| {
             let score = |f: &CachedFile| -> (u8, u64) {
                 let rel_l = f.rel_path.to_ascii_lowercase();
@@ -389,7 +393,9 @@ impl ContextBroker {
                         | "pyproject.toml"
                         | "tsconfig.json"
                 ) || base_l.ends_with(".md");
-                let tier = if mentioned {
+                let tier = if shared.contains(&rel_l) {
+                    4
+                } else if mentioned {
                     3
                 } else if is_spec_like {
                     2
@@ -515,6 +521,7 @@ mod tests {
         });
         let capsule = broker.compose_subagent_prompt(
             "Implement parser module",
+            "",
             &[],
             true,
             Some(&contract),
@@ -554,6 +561,7 @@ mod tests {
         }];
         let capsule = broker.compose_subagent_prompt(
             "Write tests for core",
+            "",
             &["SPEC.md".into()],
             true,
             None,
@@ -591,6 +599,7 @@ mod tests {
         );
         let capsule = broker.compose_subagent_prompt(
             "Update `pkg/api.py`.",
+            "",
             &["SPEC.md".into(), "absent.md".into(), "bin.dat".into()],
             false,
             Some(&json!(contract)),
@@ -607,10 +616,39 @@ mod tests {
                 .prompt
                 .contains("bin.dat (not loaded: not a UTF-8 text file)")
         );
+        assert!(capsule.prompt.contains(&format!("cwd: {ws:?}")));
+        assert!(capsule.prompt.contains("Top level: pkg/"));
         assert!(!capsule.prompt.contains("inherited body"));
         assert!(!capsule.prompt.contains("implicit reference"));
         assert!(capsule.inherited_files.is_empty());
         assert_eq!(capsule.full_disk_views.len(), 1);
+    }
+
+    #[test]
+    fn sibling_prompts_share_verified_parent_references_before_task_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let broker = ContextBroker::new();
+        for path in ["HANDBOOK.md", "a.py", "b.py"] {
+            std::fs::write(ws.join(path), path).unwrap();
+            broker.record_read(ws, &ws.join(path), path.as_bytes());
+        }
+        std::fs::write(ws.join("other.txt"), "unread").unwrap();
+        for task in ["a.py", "b.py"] {
+            let capsule = broker.compose_subagent_prompt(
+                task,
+                "Use HANDBOOK.md and other.txt",
+                &[],
+                true,
+                None,
+                &[],
+                ws,
+                ws,
+                false,
+            );
+            assert_eq!(capsule.inherited_files[..2], ["HANDBOOK.md", task]);
+            assert!(!capsule.prompt.contains("unread"));
+        }
     }
 
     #[test]
@@ -623,6 +661,7 @@ mod tests {
         let broker = ContextBroker::new();
         let capsule = broker.compose_subagent_prompt(
             "Update `pkg/api.py` to support greeting names.",
+            "",
             &[],
             true,
             None,

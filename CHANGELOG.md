@@ -8,6 +8,11 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 
 ### Changed
 
+- Inline edit checks now distinguish a failed command from a failed check,
+  flag earlier nonzero steps observed in Bash, and report edit and verification
+  errors separately in turn statistics.
+- Repository maps and subagent prompts show top-level entries including docs.
+  Automatic context prioritizes files the parent read and named in the request.
 - Speech Bridge now stages a spoken summary through a tool and plays it only
   after the turn succeeds. Update the host and plugin together.
 
