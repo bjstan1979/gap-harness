@@ -8,6 +8,11 @@ use std::{
     sync::{Arc, LazyLock, RwLock},
 };
 
+/// Minimum byte length for substring redaction in tool outputs and logs.
+/// Shorter placeholders (e.g. `"r"`, `"fake"`, `"none"`) would corrupt ordinary
+/// text and JSON replies; env stripping and credential file blocking still apply.
+const MIN_REDACT_LEN: usize = 8;
+
 #[derive(Default, Clone)]
 struct Secrets {
     names: BTreeSet<String>,
@@ -29,6 +34,12 @@ fn collect_tokens(json: &serde_json::Value, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+fn normalize_values(values: &mut Vec<String>) {
+    values.retain(|s| s.len() >= MIN_REDACT_LEN);
+    values.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    values.dedup();
 }
 
 pub fn refresh() {
@@ -76,10 +87,7 @@ pub fn refresh() {
     }
     next.values
         .extend(next.names.iter().filter_map(|k| std::env::var(k).ok()));
-    next.values.retain(|s| !s.is_empty());
-    next.values
-        .sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-    next.values.dedup();
+    normalize_values(&mut next.values);
     *state = Arc::new(next);
 }
 fn current() -> Arc<Secrets> {
@@ -180,16 +188,35 @@ impl Filter {
 }
 
 #[cfg(test)]
-#[test]
-fn split_credentials_are_filtered_before_archiving() {
-    let mut filter = Filter {
-        secrets: Arc::new(Secrets {
-            values: vec!["fixture-key".into()],
-            ..Default::default()
-        }),
-        pending: vec![],
-    };
-    assert_eq!(filter.push(b"ok fixt", false), b"ok ");
-    assert_eq!(filter.push(b"ure-key f", false), b"*********** ");
-    assert_eq!(filter.push(b"", true), b"f");
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_credentials_are_filtered_before_archiving() {
+        let mut filter = Filter {
+            secrets: Arc::new(Secrets {
+                values: vec!["fixture-key".into()],
+                ..Default::default()
+            }),
+            pending: vec![],
+        };
+        assert_eq!(filter.push(b"ok fixt", false), b"ok ");
+        assert_eq!(filter.push(b"ure-key f", false), b"*********** ");
+        assert_eq!(filter.push(b"", true), b"f");
+    }
+
+    #[test]
+    fn short_placeholders_are_excluded_from_output_redaction() {
+        let mut values = vec![
+            String::new(),
+            "r".into(),
+            "fake".into(),
+            "1234567".into(),
+            "sk-12345".into(),
+            "sk-1234567890".into(),
+            "sk-12345".into(),
+        ];
+        normalize_values(&mut values);
+        assert_eq!(values, vec!["sk-1234567890", "sk-12345"]);
+    }
 }
