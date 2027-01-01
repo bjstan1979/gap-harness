@@ -2304,6 +2304,7 @@ impl PluginHost {
     /// Execute a plugin-registered tool via `tool/execute`.
     pub async fn execute_tool(
         &self,
+        turn_id: uuid::Uuid,
         tool_call_id: &str,
         tool_name: &str,
         args: &Value,
@@ -2337,6 +2338,7 @@ impl PluginHost {
             .client
             .register_progress(tool_call_id.to_owned(), Arc::new(on_progress));
         let params = json!({
+            "turn_id": turn_id.to_string(),
             "tool_call_id": tool_call_id,
             "name": tool_name,
             "arguments": args,

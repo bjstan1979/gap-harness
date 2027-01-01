@@ -6,6 +6,11 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 
 ## [Unreleased]
 
+### Changed
+
+- Speech Bridge now stages a spoken summary through a tool and plays it only
+  after the turn succeeds. Update the host and plugin together.
+
 ## [2.2.0] - 2027-01-01
 
 ### Added

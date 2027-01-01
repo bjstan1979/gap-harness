@@ -268,7 +268,7 @@ Requires `capabilities.ui` to include `"status"`.
 ### 5.3 Phase 2 Methods (Implemented — Tools, Gates, Commands, Dialogs)
 
 - **Tool Registration**: `initialize` returns `tools: [{ name, description, parameters, tier: "deferred"|"resident", prompt_snippet, prompt_guidelines, concurrency: "parallel"|"sequential" }]` → registered into `ToolFaceState` (`tool_search`). Built-in tool shadowing is rejected.
-- **Tool Execution**: `tool/execute` (Request, supports `$/cancelRequest` & `tool/progress` notifications, returns `{ content, is_error?, terminate? }`).
+- **Tool Execution**: `tool/execute` receives `{ turn_id, tool_call_id, name, arguments }`. Use the host-provided `turn_id` to correlate calls with `agent.settled`. The tool request supports `$/cancelRequest` & `tool/progress` notifications, and returns `{ content, is_error?, terminate? }`.
 - **Tool Interception**:
   - `event/tool_before_call`: `{ tool_call_id, tool_name, input }` → `{ block: true, reason, terminate? }` or `{ input: patched }`. **Fail-closed on timeout/error.** Disables speculative execution for subscribed tools and runs sequentially in preflight.
   - `event/tool_after_result`: `{ tool_call_id, tool_name, input, content, is_error, process? }` → partial patch `{ content?, is_error?, process? }` preserving `process` unless explicitly replaced.

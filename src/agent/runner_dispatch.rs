@@ -1245,6 +1245,7 @@ impl AgentRuntime {
                     mcp_servers: &self.mcp_servers,
                 };
                 let plugins_arc = Arc::clone(&self.plugins);
+                let turn_id = self.session.turn_id;
                 let is_root = self.subagent_mode == SubagentMode::Root;
                 let mut pending: FuturesUnordered<_> = wave
                     .iter()
@@ -1309,6 +1310,7 @@ impl AgentRuntime {
                                         let call_id_prog = item.tc.id.clone();
                                         match plugins_ref
                                             .execute_tool(
+                                                turn_id,
                                                 &item.tc.id,
                                                 &item.tc.name,
                                                 args,
@@ -1578,6 +1580,7 @@ impl AgentRuntime {
                 let res = self
                     .plugins
                     .execute_tool(
+                        self.session.turn_id,
                         &item.tc.id,
                         &item.tc.name,
                         &args,

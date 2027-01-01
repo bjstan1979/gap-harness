@@ -628,18 +628,44 @@ else:
     .await;
     assert!(!log_file.exists());
 
-    // Valid speech output -> calls mock bridge speak.
-    host.dispatch_settled(SettledEvent {
-        turn_id: turn,
-        session_id: ctx.session_id.clone(),
-        status: RunStatus::Completed,
-        final_text: "ok".into(),
-        outputs: Outputs::from([
-            ("speech".into(), "完成。".into()),
-            ("other".into(), "private".into()),
-        ]),
-    })
-    .await;
+    assert!(host.is_plugin_tool("submit_speech_summary"));
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let cancelled = uuid::Uuid::new_v4();
+    let completed = uuid::Uuid::new_v4();
+    for (id, text) in [
+        (completed, "初稿"),
+        (cancelled, "取消"),
+        (completed, "完成。"),
+    ] {
+        let result = host
+            .execute_tool(
+                id,
+                "call",
+                "submit_speech_summary",
+                &json!({"text": text}),
+                cancel_rx.clone(),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(!result.output.is_error);
+    }
+    assert!(!log_file.exists());
+    for (id, status) in [
+        (cancelled, RunStatus::Cancelled),
+        (cancelled, RunStatus::Completed),
+        (completed, RunStatus::Completed),
+        (completed, RunStatus::Completed),
+    ] {
+        host.dispatch_settled(SettledEvent {
+            turn_id: id,
+            session_id: ctx.session_id.clone(),
+            status,
+            final_text: "ok".into(),
+            outputs: Outputs::new(),
+        })
+        .await;
+    }
 
     // /speech mute -> sets HUD badge and suppresses subsequent speech.
     let mute_out = host
@@ -652,12 +678,25 @@ else:
         statuses.lock().unwrap().get("agent-speech-bridge:mode"),
         Some(&Some("speech:muted".into()))
     );
+    let muted = uuid::Uuid::new_v4();
+    let result = host
+        .execute_tool(
+            muted,
+            "muted-call",
+            "submit_speech_summary",
+            &json!({"text": "静音时不应朗读"}),
+            cancel_rx,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(result.output.content.contains("muted"));
     host.dispatch_settled(SettledEvent {
-        turn_id: uuid::Uuid::new_v4(),
+        turn_id: muted,
         session_id: ctx.session_id.clone(),
         status: RunStatus::Completed,
         final_text: "ok".into(),
-        outputs: Outputs::from([("speech".into(), "静音时不应朗读".into())]),
+        outputs: Outputs::new(),
     })
     .await;
 
@@ -980,9 +1019,16 @@ for raw in sys.stdin:
     let progress_seen = Arc::new(Mutex::new(Vec::new()));
     let p_clone = Arc::clone(&progress_seen);
     let mut outcome = host
-        .execute_tool("c2", "demo_echo", &patched, cancel_rx.clone(), move |t| {
-            p_clone.lock().unwrap().push(t);
-        })
+        .execute_tool(
+            uuid::Uuid::new_v4(),
+            "c2",
+            "demo_echo",
+            &patched,
+            cancel_rx.clone(),
+            move |t| {
+                p_clone.lock().unwrap().push(t);
+            },
+        )
         .await
         .unwrap();
     assert_eq!(outcome.output.content, "echo:patched!");
@@ -1007,7 +1053,14 @@ for raw in sys.stdin:
 
     // 6. Blocking ui/confirm dialog works inside tool/execute!
     let ask_out = host
-        .execute_tool("c3", "demo_ask", &json!({}), cancel_rx.clone(), |_| {})
+        .execute_tool(
+            uuid::Uuid::new_v4(),
+            "c3",
+            "demo_ask",
+            &json!({}),
+            cancel_rx.clone(),
+            |_| {},
+        )
         .await
         .unwrap();
     assert_eq!(ask_out.output.content, "confirmed=True cancelled=False");
@@ -1024,7 +1077,14 @@ for raw in sys.stdin:
     );
     headless_host.start_session("startup", &ctx).await;
     let headless_ask = headless_host
-        .execute_tool("c4", "demo_ask", &json!({}), cancel_rx, |_| {})
+        .execute_tool(
+            uuid::Uuid::new_v4(),
+            "c4",
+            "demo_ask",
+            &json!({}),
+            cancel_rx,
+            |_| {},
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1342,6 +1402,7 @@ plugin.run()
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let r1 = host
         .execute_tool(
+            uuid::Uuid::new_v4(),
             "t1",
             "remember",
             &json!({"value": "alpha"}),
@@ -1384,6 +1445,7 @@ plugin.run()
     host2.start_session("resume", &ctx).await;
     let r2 = host2
         .execute_tool(
+            uuid::Uuid::new_v4(),
             "t2",
             "remember",
             &json!({"value": "beta"}),

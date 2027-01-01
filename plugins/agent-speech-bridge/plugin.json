@@ -18,13 +18,9 @@
     "GAP_SPEECH_BRIDGE": "${ENV?:GAP_SPEECH_BRIDGE}",
     "GAP_SPEECH_WINDOWS_USER": "${ENV?:GAP_SPEECH_WINDOWS_USER}"
   },
-  "output": {
-    "name": "speech",
-    "max_chars": 400,
-    "instruction": "Completed tasks only: briefly speak outcome and next step in user's language. Online TTS: omit secrets, private data, commands and paths. Skip questions, progress and silence requests."
-  },
   "capabilities": {
-    "events": ["session.start", "agent.settled"],
+    "events": ["session.start", "before_turn", "agent.settled"],
+    "tools": true,
     "commands": true,
     "ui": ["notify", "status"]
   }

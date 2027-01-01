@@ -55,6 +55,8 @@ Copy-Item -Recurse .\plugins\agent-speech-bridge "$root\plugins\"
 - `/speech replay`：重播上一条语音摘要
 - `/speech say <text>`：手动朗读一段测试文本（上限 400 字）
 
+请同时更新宿主和插件。主会话通过常驻工具 `submit_speech_summary` 提交最多 400 字的摘要。工具参数随会话记录保存。插件按 `turn_id` 在内存中暂存最后一次有效提交，成功结束后播报一次。取消、失败或静音会丢弃摘要。模型漏调工具时，可在 `/plugin logs agent-speech-bridge` 查看跳过记录。
+
 语音摘要可能经在线 TTS 发送，敏感会话请关闭；提示词不是脱敏保证。只在模型给出有效摘要时提交，不朗读整篇回复，不重试、不打断播放。成功只表示已接收。
 
 - Linux 使用 `/usr/bin/python3`。WSL 再调用 `/mnt/c/Users/Administrator/AppData/Local/Programs/Python/Python311/python.exe`；其他用户名设置 `GAP_SPEECH_WINDOWS_USER`。
