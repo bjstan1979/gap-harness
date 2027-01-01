@@ -39,6 +39,8 @@ pub struct Job<'a> {
     pub stay: bool,
     /// Start nothing and resume nothing; just be there when an alarm rings.
     pub only_wait: bool,
+    pub plugins: &'a [std::path::PathBuf],
+    pub no_plugins: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,6 +195,13 @@ async fn supervise(job: &Job<'_>, id: &str, stream: &mut Option<output::Stream>)
         }
         if job.json {
             cmd.arg("--json").stdout(std::process::Stdio::piped());
+        }
+        if job.no_plugins {
+            cmd.arg("--no-plugins");
+        } else {
+            for plugin in job.plugins {
+                cmd.arg("--plugin").arg(plugin);
+            }
         }
         let started = Instant::now();
         let mut child = cmd.spawn().context("Cannot start worker")?;

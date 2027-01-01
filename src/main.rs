@@ -144,6 +144,14 @@ struct Cli {
     /// Run OAuth login flow (codebuddy | codex | codex-device) and exit
     #[arg(long)]
     login: Option<String>,
+
+    /// Load an explicit plugin directory or plugin.json for this run (repeatable)
+    #[arg(long = "plugin", value_name = "PATH", conflicts_with = "no_plugins")]
+    plugins: Vec<std::path::PathBuf>,
+
+    /// Disable all user plugins for this run (safe mode)
+    #[arg(long = "no-plugins")]
+    no_plugins: bool,
 }
 
 fn parse_effort(raw: &str) -> std::result::Result<String, String> {
@@ -341,6 +349,8 @@ async fn run(mut cli: Cli) -> Result<()> {
             prompt: cli.prompt.as_deref().filter(|_| !cli.recover),
             stay: cli.stay,
             only_wait,
+            plugins: &cli.plugins,
+            no_plugins: cli.no_plugins,
         })
         .await?;
         std::process::exit(code);
@@ -376,9 +386,23 @@ async fn run(mut cli: Cli) -> Result<()> {
         .map(|spec| gap::prompt::load_goal_text(spec, &cwd))
         .transpose()?;
 
+    let plugin_options = agent::plugins::PluginOptions {
+        extra_paths: cli.plugins,
+        disabled: cli.no_plugins,
+    };
+
     if cli.acp {
         let client = Arc::new(ProviderClient::new(provider_kind, auth_store.clone())?);
-        return acp::run_acp_server(cwd, auth_store, client, model, cli.effort, goal).await;
+        return acp::run_acp_server(
+            cwd,
+            auth_store,
+            client,
+            model,
+            cli.effort,
+            goal,
+            plugin_options,
+        )
+        .await;
     }
 
     if cli.prompt.is_some() || cli.recover || cli.stay {
@@ -411,10 +435,13 @@ async fn run(mut cli: Cli) -> Result<()> {
             runtime,
             &client,
             start,
-            cli.json_output,
-            cli.result_only,
-            cli.stay,
-            cli.timeout,
+            headless::RunOptions {
+                json_mode: cli.json_output,
+                result_only: cli.result_only,
+                stay: cli.stay,
+                timeout_secs: cli.timeout,
+                plugins: plugin_options,
+            },
         )
         .await?;
         if let Some(text) = agent::storage::prune_if_due() {
@@ -430,7 +457,7 @@ async fn run(mut cli: Cli) -> Result<()> {
         goal,
         (cli.continue_session, cli.session_id, startup_session),
         saved,
-        (cli.message, notice),
+        (cli.message, notice, plugin_options),
     )
     .await?;
     if let Some(text) = agent::storage::prune_if_due() {
@@ -459,5 +486,25 @@ mod tests {
         assert!(Cli::try_parse_from(["gap-harness", "--prune", "-p", "-"]).is_err());
         assert!(Cli::try_parse_from(["gap-harness", "--prune", "-p", "hi"]).is_err());
         assert!(Cli::try_parse_from(["gap-harness", "--prune"]).is_ok());
+    }
+
+    #[test]
+    fn plugin_cli_flags_parse_and_reject_conflicts() {
+        let cli = Cli::try_parse_from([
+            "gap-harness",
+            "--plugin",
+            "/tmp/a",
+            "--plugin",
+            "/tmp/b/plugin.json",
+        ])
+        .unwrap();
+        assert_eq!(cli.plugins.len(), 2);
+        assert!(!cli.no_plugins);
+
+        let safe = Cli::try_parse_from(["gap-harness", "--no-plugins"]).unwrap();
+        assert!(safe.no_plugins);
+        assert!(
+            Cli::try_parse_from(["gap-harness", "--no-plugins", "--plugin", "/tmp/a"]).is_err()
+        );
     }
 }

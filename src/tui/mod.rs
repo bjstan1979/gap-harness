@@ -52,6 +52,10 @@ const QUOTA_PROBE_EVERY: Duration = Duration::from_secs(30);
 
 enum UiAsyncMsg {
     Notice(String),
+    PluginStatus {
+        key: String,
+        text: Option<String>,
+    },
     Compacted {
         result: Result<(String, usize), String>,
         cancelled: bool,
@@ -144,6 +148,8 @@ type RuntimeConfigUpdate = Box<dyn FnOnce(&mut AgentRuntime) + Send>;
 struct Frontend {
     app: AppState,
     runtime: Arc<Mutex<AgentRuntime>>,
+    plugins: Arc<crate::agent::plugins::PluginHost>,
+    ui_prompt_active: bool,
     pending_config: Arc<std::sync::Mutex<Vec<RuntimeConfigUpdate>>>,
     provider: Arc<ProviderClient>,
     auth_store: AuthStore,
@@ -168,7 +174,11 @@ pub async fn run_tui(
     initial_goal: Option<GapState>,
     (continue_session, session_id, startup_session): (bool, Option<String>, Option<SessionStore>),
     saved: Option<ModelDefault>,
-    (first_prompt, notice): (Option<String>, Option<String>),
+    (first_prompt, notice, plugin_options): (
+        Option<String>,
+        Option<String>,
+        crate::agent::plugins::PluginOptions,
+    ),
 ) -> Result<()> {
     let guard = terminal::Guard::new()?;
     let frame_writer = FrameWriter::new(io::stdout());
@@ -180,7 +190,7 @@ pub async fn run_tui(
         saved.as_ref(),
         initial_effort.as_deref(),
     );
-    let (rt_instance, resumed) = AgentRuntime::start(
+    let (mut rt_instance, resumed) = AgentRuntime::start(
         cwd,
         models.clone(),
         initial_goal,
@@ -228,9 +238,44 @@ pub async fn run_tui(
 
     let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (ui_tx, mut ui_rx) = mpsc::unbounded_channel::<UiAsyncMsg>();
+    let plugin_ui_tx = ui_tx.clone();
+    let plugin_sink = crate::agent::plugins::PluginUiSink::from_fn(move |ev| match ev {
+        crate::agent::plugins::PluginUiEvent::Notify {
+            plugin_id,
+            level,
+            message,
+        } => {
+            let prefix = match level {
+                crate::agent::plugins::UiNotifyLevel::Info => "",
+                crate::agent::plugins::UiNotifyLevel::Warning => "Warning · ",
+                crate::agent::plugins::UiNotifyLevel::Error => "Error · ",
+            };
+            let text = if plugin_id == "plugins" {
+                format!("{prefix}{message}")
+            } else {
+                format!("[{plugin_id}] {prefix}{message}")
+            };
+            let _ = plugin_ui_tx.send(UiAsyncMsg::Notice(text));
+        }
+        crate::agent::plugins::PluginUiEvent::Status { key, text, .. } => {
+            let _ = plugin_ui_tx.send(UiAsyncMsg::PluginStatus { key, text });
+        }
+    });
+    let plugins = Arc::new(crate::agent::plugins::PluginHost::new(
+        crate::agent::plugins::PluginMode::Tui,
+        plugin_options,
+        plugin_sink,
+    ));
+    let pctx = rt_instance.plugin_session_context(provider.kind().as_str());
+    plugins
+        .start_session(if resumed { "resume" } else { "startup" }, &pctx)
+        .await;
+    rt_instance.plugins = Arc::clone(&plugins);
     let mut ui = Frontend {
         app,
         runtime: Arc::new(Mutex::new(rt_instance)),
+        plugins,
+        ui_prompt_active: false,
         pending_config: Arc::new(std::sync::Mutex::new(Vec::new())),
         provider,
         auth_store,
@@ -368,6 +413,7 @@ pub async fn run_tui(
             }
         }
         ui.want_files();
+        ui.sync_ui_prompt_state();
         if matches!(flow, Flow::OpenEditor | Flow::Suspend | Flow::Redraw) {
             if flow != Flow::Redraw {
                 // The event reader would compete with the editor for keys.
@@ -403,6 +449,8 @@ pub async fn run_tui(
         }
         Err(_) => true,
     };
+    let plugin_drain = Duration::from_millis(if flow == Flow::QuitNow { 300 } else { 1500 });
+    ui.plugins.shutdown_session("quit", plugin_drain).await;
     let alarms_left = ui.app.alarms.len();
     let exit_sid = ui.app.session_id;
     drop(screen);
@@ -773,7 +821,7 @@ impl Frontend {
             KeyAction::Choose(kind, value) => {
                 self.app.overlay = None;
                 match kind {
-                    ListKind::Plugins => self.plugin(&value),
+                    ListKind::Plugins => self.plugin(&value).await,
                     ListKind::History => self.app.set_input(value),
                     ListKind::Restore => self.restore(&value).await,
                 }
@@ -861,7 +909,6 @@ impl Frontend {
         let pending = Arc::clone(&self.pending_config);
         let prov = Arc::clone(&self.provider);
         let ev_tx = self.agent_tx.clone();
-        let ui = self.ui_tx.clone();
         tokio::spawn(async move {
             let mut guard = rt.lock().await;
             let updates: Vec<_> = pending
@@ -874,23 +921,9 @@ impl Frontend {
             if let Some(level) = adjusted {
                 guard.reasoning_effort = Some(level);
             }
-            guard.plugins = crate::agent::plugins::Registry::load().unwrap_or_else(|err| {
-                let _ = ui.send(UiAsyncMsg::Notice(format!("Plugins disabled: {err:#}")));
-                Default::default()
-            });
-            let result = guard
+            let _ = guard
                 .run_turn_with_steer(&prov, text, ev_tx, cancel_rx, Some(steer_rx))
                 .await;
-            let plugins = std::mem::take(&mut guard.plugins);
-            let (turn_id, outputs) = guard.take_plugin_event();
-            drop(guard);
-            if matches!(result, Ok(RunStatus::Completed)) {
-                plugins
-                    .dispatch(turn_id, outputs, |msg| {
-                        let _ = ui.send(UiAsyncMsg::Notice(msg));
-                    })
-                    .await;
-            }
         });
     }
 
@@ -1351,10 +1384,50 @@ impl Frontend {
         true
     }
 
+    fn sync_ui_prompt_state(&mut self) {
+        let prompt = match &self.app.overlay {
+            Some(Overlay::ModelPicker { .. }) => Some(("picker", "Select model")),
+            Some(Overlay::AccountPicker { .. }) => Some(("picker", "Select account")),
+            Some(Overlay::SessionPicker { .. }) => Some(("picker", "Select session")),
+            Some(Overlay::ThemePicker { .. }) => Some(("picker", "Select theme")),
+            Some(Overlay::List(list)) => {
+                let title = match list.kind {
+                    ListKind::Plugins => "Select plugin",
+                    ListKind::History => "Search history",
+                    ListKind::Restore => "Restore checkpoint",
+                };
+                Some(("picker", title))
+            }
+            _ => None,
+        };
+        match (self.ui_prompt_active, prompt) {
+            (false, Some((kind, title))) => {
+                self.ui_prompt_active = true;
+                self.plugins.notify_ui_prompt_start(kind, title);
+            }
+            (true, None) => {
+                self.ui_prompt_active = false;
+                self.plugins.notify_ui_prompt_end();
+            }
+            _ => {}
+        }
+    }
+
     async fn on_message(&mut self, msg: UiAsyncMsg) -> bool {
         match msg {
             UiAsyncMsg::Notice(s) => {
                 self.app.push_system(s);
+                true
+            }
+            UiAsyncMsg::PluginStatus { key, text } => {
+                match text {
+                    Some(v) => {
+                        self.app.plugin_statuses.insert(key, v);
+                    }
+                    None => {
+                        self.app.plugin_statuses.remove(&key);
+                    }
+                }
                 true
             }
             UiAsyncMsg::LoginCompleted(s) => {

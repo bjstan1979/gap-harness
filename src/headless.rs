@@ -26,9 +26,50 @@ pub enum Start {
     Wait,
 }
 
+pub struct RunOptions {
+    pub json_mode: bool,
+    pub result_only: bool,
+    pub stay: bool,
+    pub timeout_secs: Option<u64>,
+    pub plugins: crate::agent::plugins::PluginOptions,
+}
+
 /// Returns the process exit code. With `stay` the process remains after a turn
 /// for as long as an alarm or a background job is going to wake the agent.
 pub async fn run(
+    mut runtime: AgentRuntime,
+    client: &ProviderClient,
+    start: Start,
+    options: RunOptions,
+) -> Result<i32> {
+    if let Some(text) = runtime.session.torn_notice() {
+        note(&format!("[session] {text}"));
+    }
+    let plugins = Arc::new(crate::agent::plugins::PluginHost::new(
+        crate::agent::plugins::PluginMode::Headless,
+        options.plugins,
+        crate::agent::plugins::PluginUiSink::stderr(),
+    ));
+    let ctx = runtime.plugin_session_context(client.kind().as_str());
+    plugins.start_session("startup", &ctx).await;
+    runtime.plugins = Arc::clone(&plugins);
+    let code = run_inner(
+        runtime,
+        client,
+        start,
+        options.json_mode,
+        options.result_only,
+        options.stay,
+        options.timeout_secs,
+    )
+    .await;
+    plugins
+        .shutdown_session("quit", Duration::from_secs(5))
+        .await;
+    code
+}
+
+async fn run_inner(
     mut runtime: AgentRuntime,
     client: &ProviderClient,
     start: Start,
@@ -37,9 +78,6 @@ pub async fn run(
     stay: bool,
     timeout_secs: Option<u64>,
 ) -> Result<i32> {
-    if let Some(text) = runtime.session.torn_notice() {
-        note(&format!("[session] {text}"));
-    }
     if stay {
         schedule::process_will_wake();
         // Two processes must not both wait for the same alarms.

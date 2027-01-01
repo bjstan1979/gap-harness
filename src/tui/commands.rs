@@ -74,7 +74,7 @@ impl Frontend {
                 self.app.overlay = Some(Overlay::Hotkeys);
             }
             "/tools" => self.tools(),
-            "/plugin" => self.plugin(arg),
+            "/plugin" => self.plugin(arg).await,
             "/undo" if arg.is_empty() => self.choose_restore_point().await,
             "/undo" => self.undo(arg).await,
             "/continue" => self.continue_turn().await,
@@ -339,7 +339,13 @@ impl Frontend {
     }
 
     async fn new_session(&mut self) {
-        let Self { app, runtime, .. } = self;
+        let Self {
+            app,
+            runtime,
+            plugins,
+            provider,
+            ..
+        } = self;
         if app.runtime_busy() {
             app.push_system(
                 "Cannot switch session while streaming or compacting; press Esc first.",
@@ -353,6 +359,8 @@ impl Frontend {
             Ok(mut fresh) => {
                 let sid = fresh.session.session_id.clone();
                 fresh.compaction_model = saved_compact;
+                fresh.plugins = Arc::clone(plugins);
+                let pctx = fresh.plugin_session_context(provider.kind().as_str());
                 let left_behind = app.alarms.len();
                 app.attach(&fresh);
                 {
@@ -361,6 +369,11 @@ impl Frontend {
                     let _ = cancels.apply(&mut old.session);
                     *old = fresh;
                 }
+                plugins
+                    .shutdown_session("switch", std::time::Duration::from_millis(1_000))
+                    .await;
+                app.plugin_statuses.clear();
+                plugins.start_session("new", &pctx).await;
                 app.session_id = sid;
                 reset_session_view(app);
                 reset_history(app);
@@ -405,9 +418,18 @@ impl Frontend {
 
     /// Opens a saved session and goes on with the model it used last.
     pub(super) async fn open_session(&mut self, path: PathBuf) {
-        if !switch_to_session_path(path, &mut self.app, &self.runtime).await {
+        if !switch_to_session_path(path, &mut self.app, &self.runtime, &self.plugins).await {
             return;
         }
+        self.plugins
+            .shutdown_session("switch", std::time::Duration::from_millis(1_000))
+            .await;
+        self.app.plugin_statuses.clear();
+        let pctx = {
+            let rt = self.runtime.lock().await;
+            rt.plugin_session_context(self.provider.kind().as_str())
+        };
+        self.plugins.start_session("resume", &pctx).await;
         let last = self
             .runtime
             .lock()
@@ -1291,36 +1313,176 @@ impl Frontend {
         });
     }
 
-    pub(super) fn plugin(&mut self, arg: &str) {
-        if let Err(err) = self.manage_plugins(arg) {
+    pub(super) async fn plugin(&mut self, arg: &str) {
+        if let Err(err) = self.manage_plugins(arg).await {
             self.app.push_system(format!("Plugin: {err:#}"));
         }
     }
 
-    fn manage_plugins(&mut self, arg: &str) -> anyhow::Result<()> {
+    async fn manage_plugins(&mut self, arg: &str) -> anyhow::Result<()> {
         use crate::agent::plugins;
-        let root = plugins::root()?;
-        match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
+        let parts: Vec<&str> = arg.split_whitespace().collect();
+        match parts.as_slice() {
             [] | ["list"] => {}
-            [op @ ("enable" | "disable"), id] => {
-                plugins::set_enabled(&root, id, *op == "enable")?;
-                self.app
-                    .push_system(format!("Plugin {id} {op}d · effective next turn"));
+            ["status"] => {
+                if self.plugins.is_disabled() {
+                    self.app.push_system("Plugins disabled (--no-plugins).");
+                    return Ok(());
+                }
+                let snaps = self.plugins.snapshots();
+                if snaps.is_empty() {
+                    self.app.push_system("No active plugins loaded.");
+                } else {
+                    let mut lines = vec![format!("Active plugins ({}):", snaps.len())];
+                    for s in snaps {
+                        let origin = if s.from_cli { " · cli" } else { "" };
+                        let evs = if s.events.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · events: {}", s.events.join(", "))
+                        };
+                        lines.push(format!(
+                            "  {} (v{} {}{}) — {}{}",
+                            s.id,
+                            s.api_version,
+                            s.transport,
+                            origin,
+                            s.state.label(),
+                            evs
+                        ));
+                    }
+                    self.app.push_system(lines.join("\n"));
+                }
                 return Ok(());
             }
-            _ => anyhow::bail!("Usage: /plugin [list|enable <id>|disable <id>]"),
+            ["reload"] => {
+                if self.plugins.is_disabled() {
+                    self.app
+                        .push_system("Plugins are disabled for this run (--no-plugins).");
+                    return Ok(());
+                }
+                if self.app.runtime_busy() {
+                    self.app
+                        .push_system("Cannot reload plugins while a turn is running; try again when idle.");
+                    return Ok(());
+                }
+                let pctx = {
+                    let rt = self.runtime.lock().await;
+                    rt.plugin_session_context(self.provider.kind().as_str())
+                };
+                self.app.plugin_statuses.clear();
+                let snaps = self.plugins.reload(&pctx).await;
+                let ok_count = snaps
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s.state,
+                            plugins::PluginRuntimeState::Ready
+                                | plugins::PluginRuntimeState::Running
+                        )
+                    })
+                    .count();
+                let err_count = snaps
+                    .iter()
+                    .filter(|s| matches!(s.state, plugins::PluginRuntimeState::Errored(_)))
+                    .count();
+                self.app.push_system(format!(
+                    "Plugins reloaded: {ok_count} active{}",
+                    if err_count > 0 {
+                        format!(", {err_count} errored (use /plugin logs <id>)")
+                    } else {
+                        String::new()
+                    }
+                ));
+                return Ok(());
+            }
+            ["logs", id] => {
+                let Some((err, log_lines)) = self.plugins.logs(id) else {
+                    self.app
+                        .push_system(format!("No runtime logs recorded for plugin '{id}'."));
+                    return Ok(());
+                };
+                let mut lines = Vec::new();
+                if let Some(e) = err {
+                    lines.push(format!("Last error: {e}"));
+                    lines.push(String::new());
+                }
+                if log_lines.is_empty() {
+                    lines.push("(no stderr output captured)".into());
+                } else {
+                    lines.extend(log_lines);
+                }
+                self.app.overlay = Some(Overlay::Pager {
+                    title: format!("Plugin logs: {id}"),
+                    lines,
+                    scroll: 0,
+                    hscroll: 0,
+                });
+                return Ok(());
+            }
+            [op @ ("enable" | "disable"), id] => {
+                let root = plugins::root()?;
+                plugins::set_enabled(&root, id, *op == "enable")?;
+                if !self.plugins.is_disabled() && !self.app.runtime_busy() {
+                    let pctx = {
+                        let rt = self.runtime.lock().await;
+                        rt.plugin_session_context(self.provider.kind().as_str())
+                    };
+                    self.app.plugin_statuses.clear();
+                    self.plugins.reload(&pctx).await;
+                    self.app.push_system(format!("Plugin {id} {op}d · active now"));
+                } else {
+                    self.app
+                        .push_system(format!("Plugin {id} {op}d · run /plugin reload when idle"));
+                }
+                return Ok(());
+            }
+            _ => anyhow::bail!(
+                "Usage: /plugin [list|status|reload|logs <id>|enable <id>|disable <id>]"
+            ),
         }
-        let entries: Vec<_> = plugins::installed(&root)?
+        let root = plugins::root()?;
+        let live: std::collections::HashMap<String, plugins::PluginSnapshot> = self
+            .plugins
+            .snapshots()
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        let mut entries: Vec<_> = plugins::installed(&root)?
             .into_iter()
             .map(|(id, on)| {
                 let action = if on { "disable" } else { "enable" };
+                let detail = match (on, live.get(&id)) {
+                    (true, Some(snap)) => format!(
+                        "Enabled · v{} {} · {}",
+                        snap.api_version,
+                        snap.transport,
+                        snap.state.label()
+                    ),
+                    (true, None) => "Enabled".into(),
+                    (false, _) => "Disabled".into(),
+                };
                 ListEntry {
-                    detail: if on { "Enabled" } else { "Disabled" }.into(),
+                    detail,
                     value: format!("{action} {id}"),
                     label: id,
                 }
             })
             .collect();
+        for snap in live.values().filter(|s| s.from_cli) {
+            if !entries.iter().any(|e| e.label == snap.id) {
+                entries.push(ListEntry {
+                    detail: format!(
+                        "CLI · v{} {} · {}",
+                        snap.api_version,
+                        snap.transport,
+                        snap.state.label()
+                    ),
+                    value: format!("logs {}", snap.id),
+                    label: snap.id.clone(),
+                });
+            }
+        }
         if entries.is_empty() {
             self.app.push_system(format!(
                 "No plugins installed in {}",
@@ -1473,12 +1635,14 @@ async fn switch_to_session_path(
     path: PathBuf,
     app: &mut AppState,
     runtime: &Arc<Mutex<AgentRuntime>>,
+    plugins: &Arc<crate::agent::plugins::PluginHost>,
 ) -> bool {
     let cwd = app.cwd.clone();
     let saved_compact = app.compaction_model.clone();
     match AgentRuntime::open_session_at(cwd, app.settings(), path, None) {
         Ok(mut next_rt) => {
             next_rt.compaction_model = saved_compact;
+            next_rt.plugins = Arc::clone(plugins);
             app.cwd = next_rt.cwd.clone();
             app.vcs = hud::probe_vcs(&app.cwd);
             app.saved_history = super::history::load(&app.cwd);

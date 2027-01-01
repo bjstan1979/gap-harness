@@ -269,8 +269,9 @@ pub struct AgentRuntime {
     pub(crate) mcp_servers: Arc<super::mcp_hub::ClientServers>,
     pub user_prefs: Option<String>,
     project_instructions: String,
-    pub(crate) plugins: super::plugins::Registry,
+    pub(crate) plugins: Arc<super::plugins::PluginHost>,
     plugin_outputs: super::plugins::Outputs,
+    plugin_turn_sections: Vec<super::plugins::PromptSection>,
     pub gate: GapGate,
     pub session: SessionStore,
     pub views: Arc<Mutex<FileViewTracker>>,
@@ -515,8 +516,9 @@ impl AgentRuntime {
             env_context,
             user_prefs: None,
             project_instructions: crate::gap::prompt::project_instructions(&cwd),
-            plugins: Default::default(),
+            plugins: Arc::new(super::plugins::PluginHost::disabled()),
             plugin_outputs: Default::default(),
+            plugin_turn_sections: Vec::new(),
             cwd,
             model,
             context_window: ProviderKind::CodeBuddy.default_context_window(),
@@ -618,8 +620,9 @@ impl AgentRuntime {
             mcp_servers: Arc::default(),
             user_prefs: load_user_preferences(),
             project_instructions: crate::gap::prompt::project_instructions(&cwd),
-            plugins: Default::default(),
+            plugins: Arc::new(super::plugins::PluginHost::disabled()),
             plugin_outputs: Default::default(),
+            plugin_turn_sections: Vec::new(),
             cwd,
             model,
             context_window: ProviderKind::CodeBuddy.default_context_window(),
@@ -657,11 +660,14 @@ impl AgentRuntime {
         })
     }
 
-    pub(crate) fn take_plugin_event(&mut self) -> (uuid::Uuid, super::plugins::Outputs) {
-        (
-            self.session.turn_id,
-            std::mem::take(&mut self.plugin_outputs),
-        )
+    pub(crate) fn plugin_session_context(&self, provider: &str) -> super::plugins::SessionContext {
+        super::plugins::SessionContext {
+            cwd: self.cwd.clone(),
+            session_id: self.session.session_id.clone(),
+            session_file: self.session.path.clone(),
+            model: self.model.clone(),
+            provider: provider.to_owned(),
+        }
     }
 
     fn system_prompt(&self) -> String {
@@ -688,6 +694,12 @@ impl AgentRuntime {
         }
         base.push_str(&self.project_instructions);
         self.plugins.append_prompt(&mut base);
+        for sec in &self.plugin_turn_sections {
+            base.push_str(&format!(
+                "\n<plugin-section plugin=\"{}\" tag=\"{}\">\n{}\n</plugin-section>",
+                sec.plugin_id, sec.tag, sec.content
+            ));
+        }
         build_system_prompt(&base, self.goal.as_ref())
     }
 
@@ -711,11 +723,25 @@ impl AgentRuntime {
         steer_rx: Option<mpsc::UnboundedReceiver<String>>,
     ) -> Result<RunStatus> {
         self.plugin_outputs.clear();
+        self.plugin_turn_sections.clear();
         if self.resume_entry.is_none() {
             self.session.turn_id = uuid::Uuid::new_v4();
         }
         if self.subagent_mode == SubagentMode::Root {
             self.telemetry.reset_turn();
+        }
+        let mut user_input = user_input;
+        if self.subagent_mode == SubagentMode::Root && !self.plugins.is_disabled() {
+            let pctx = self.plugin_session_context(provider.kind().as_str());
+            let additions = self
+                .plugins
+                .on_before_turn(self.session.turn_id, &pctx, &user_input)
+                .await;
+            self.plugin_turn_sections = additions.prompt_sections;
+            if !additions.messages.is_empty() {
+                user_input.push_str("\n\n[Plugin context]\n");
+                user_input.push_str(&additions.messages.join("\n\n"));
+            }
         }
         let journal_start = self.session.entries.len();
         let result = self
@@ -806,6 +832,36 @@ impl AgentRuntime {
                 status
             },
         });
+        self.plugin_turn_sections.clear();
+        if self.subagent_mode == SubagentMode::Root && !self.plugins.is_disabled() {
+            let final_text = self
+                .session
+                .entries
+                .get(journal_start..)
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .find_map(|entry| match &entry.payload {
+                    SessionPayload::Message {
+                        message: ChatMessage::Assistant { content, .. },
+                    } if !content.trim().is_empty() => Some(content.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let final_status = if saved.is_err() {
+                RunStatus::Failed
+            } else {
+                status
+            };
+            self.plugins
+                .dispatch_settled_background(super::plugins::SettledEvent {
+                    turn_id: self.session.turn_id,
+                    session_id: self.session.session_id.clone(),
+                    status: final_status,
+                    final_text,
+                    outputs: std::mem::take(&mut self.plugin_outputs),
+                });
+        }
         saved?;
         result
     }

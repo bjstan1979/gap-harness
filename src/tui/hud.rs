@@ -342,6 +342,20 @@ pub fn build_hud_lines(
         ));
     }
 
+    if cols >= 75 && !app.plugin_statuses.is_empty() {
+        let mut budget = usize::from(cols).saturating_div(3).max(16);
+        for text in app.plugin_statuses.values() {
+            if budget < 6 {
+                break;
+            }
+            let clipped = crate::tui::render::clip_text(text, budget);
+            let w = clipped.len().min(budget);
+            l1.push(sep_slash.clone());
+            l1.push(Span::styled(clipped, dim_hud_style(t.accent, t.muted)));
+            budget = budget.saturating_sub(w + 3);
+        }
+    }
+
     // ── Line 2: Context Bar · Cache Hit Rate · Tokens · Turn Timer ──
     let bar_len = if cols >= 90 {
         12
@@ -777,5 +791,20 @@ mod tests {
         assert_eq!(fmt_tokens(1_250_000), "1.2M");
         assert_eq!(make_bar_string(0.0, 4), "····");
         assert_eq!(make_bar_string(100.0, 4), "████");
+    }
+
+    #[test]
+    fn hud_displays_plugin_status_badges_when_present() {
+        let mut app = AppState::new(
+            PathBuf::from("/work"),
+            ProviderKind::Codex,
+            "gpt-5.4".into(),
+            "gap: auto".into(),
+        );
+        app.plugin_statuses
+            .insert("herdr:state".into(), "watch:2".into());
+        let (l1, _, _) = build_hud_lines(&app, 120);
+        let text: String = l1.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("watch:2"), "expected plugin status in HUD: {text}");
     }
 }

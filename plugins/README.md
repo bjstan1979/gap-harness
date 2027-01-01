@@ -1,8 +1,22 @@
-# Gap Harness 插件 v1
+# Gap Harness 插件系统（v1 & v2 Phase 1）
 
-仅交互式主会话支持。每回合开始时读取用户数据目录的 `plugins.json`（无 BOM UTF-8 数组）。缺省或 `[]` 不启用插件。仅加载列出的 `plugins/<id>/plugin.json`，不扫描项目。清单无效时当回合禁用所有插件并提示。插件以你的账户权限运行，继承环境变量，**没有沙箱**；仅安装信任的代码，保护好配置目录。
+完整协议规范见 [docs/plugin-v2-rfc.md](../docs/plugin-v2-rfc.md)。
 
-## 安装 Agent Speech Bridge 示例
+插件宿主运行在主会话的 `AgentRuntime` 中，支持 **TUI**、**Headless**（`-p` / `--json` / `--supervise` / `--stay`）与 **ACP**（`--acp`）三种模式，按插件清单的 `modes` 过滤（v1 默认仅 `["tui"]`，v2 默认全模式）。子代理不重复加载主会话插件。
+
+插件以你的账户权限运行，**没有沙箱**，默认剥离模型提供方密钥环境变量（需要传递环境变量请使用 `${ENV:VAR}` 或 `${ENV?:VAR}` 引用）；仅安装信任的代码，不自动扫描项目目录。
+
+- 配置文件：用户数据目录下的 `plugins.json`（兼容 v1 数组 `["id"]` 与 v2 对象 `{"enabled":["id"],"config":{"id":{...}}}`）。
+- 故障隔离：单个插件清单损坏、启动失败或崩溃只将该插件标记为 `errored` 并提示，不影响其他健康插件。
+- CLI 调试选项：`--plugin <PATH>`（可重复，直接加载目录或 `plugin.json`）与 `--no-plugins`（安全模式）。
+- TUI 管理命令：
+  - `/plugin` 或 `/plugin list`：筛选并启用/停用已安装插件，同时显示运行态与版本。
+  - `/plugin status`：查看已加载插件的版本、传输方式、状态与订阅事件。
+  - `/plugin reload`：优雅停止当前插件、重新加载清单并重启 v2 常驻进程。
+  - `/plugin logs <id>`：在分页器中查看该插件捕获的 `stderr` 日志与最近错误。
+  - `/plugin enable <id>` / `/plugin disable <id>`：启用或停用插件（空闲时立即重载生效）。
+
+## 安装 Agent Speech Bridge 示例（v1）
 
 先启动 Windows 托盘。从仓库根目录复制示例：
 
@@ -20,15 +34,13 @@ New-Item -Type Directory -Force "$root\plugins" | Out-Null
 Copy-Item -Recurse .\plugins\agent-speech-bridge "$root\plugins\"
 ```
 
-在 TUI 输入 `/plugin` 或 `/plugin list`，输入文字筛选，方向键选择，回车启用或停用，Esc 退出。也可直接输入 `/plugin enable agent-speech-bridge` 或 `/plugin disable agent-speech-bridge`。设置保存到当前平台的数据目录，下一回合生效。
-
-也可以手工在上述 `$root/plugins.json` 中加入插件 ID，保留其他已启用项：
+在 TUI 输入 `/plugin enable agent-speech-bridge`（或 `/plugin` 打开列表回车切换），也可手工编辑 `$root/plugins.json`：
 
 ```json
 ["agent-speech-bridge"]
 ```
 
-移除 ID 即停用。语音摘要可能经在线 TTS 发送，敏感会话请关闭；提示词不是脱敏保证。只在模型给出有效摘要时提交，不朗读整篇回复，不重试、不打断播放。成功只表示已接收。
+语音摘要可能经在线 TTS 发送，敏感会话请关闭；提示词不是脱敏保证。只在模型给出有效摘要时提交，不朗读整篇回复，不重试、不打断播放。成功只表示已接收。
 
 - Linux 使用 `/usr/bin/python3`。WSL 再调用 `/mnt/c/Users/Administrator/AppData/Local/Programs/Python/Python311/python.exe`；其他用户名设置 `GAP_SPEECH_WINDOWS_USER`。
 - Windows 使用用户目录下的 Python 3.11。解释器位置不同可修改已安装清单中的 `command` 或 `windows_command`。两端均调用 Windows 用户目录下的 `Tools/listen-hotkey/dist/listen_cli.py`。
@@ -36,14 +48,24 @@ Copy-Item -Recurse .\plugins\agent-speech-bridge "$root\plugins\"
 
 ## 开发插件
 
-参考 [plugin.json](agent-speech-bridge/plugin.json)。`id` 与目录同名，字段名全局唯一，均限 1–64 个小写 ASCII 字母、数字或连字符。`api_version` 为 1，`event` 为 `turn.completed`。命令是参数数组，首项必须是绝对路径；Windows 可用 `windows_command` 覆盖，支持 `${USERPROFILE}/` 前缀。工作目录为插件目录，不经过 shell。`timeout_ms` 为 1–30000。
+### v1 一次性钩子（`api_version: 1`）
 
-省略 `output` 时不注入指令，每次成功结束收到空 `output`。声明 `output` 时，`instruction`（最多 2048 字节）会加入模型提示，模型可在正文末尾另起一行输出 `<gap-name>内容</gap-name>`（将 name 替换为字段名）。每个字段一行，连续放在末尾，内容不含 `<`。识别出的尾行不显示、不写入助手正文。空值、缺失、超过 `max_chars`（1–4096）的值不触发该插件。不要依赖此机制传递机密或授权操作。
+参考 [plugin.json](agent-speech-bridge/plugin.json)。`id` 与目录同名，字段名全局唯一，均限 1–64 个小写 ASCII 字母、数字或连字符。`event` 为 `turn.completed`。命令是参数数组，首项必须是绝对路径；Windows 可用 `windows_command` 覆盖，支持 `${USERPROFILE}/` 前缀。工作目录为插件目录，不经过 shell。`timeout_ms` 为 1–30000。
 
-成功结束后，按启用顺序异步执行，每个插件只接收自己的字段。标准输入为一个 UTF-8 JSON 对象，以 EOF 结束：
+省略 `output` 时不注入指令，每次成功结束收到空 `output`。声明 `output` 时，`instruction`（最多 2048 字节）会加入模型提示，模型可在正文末尾另起一行输出 `<gap-name>内容</gap-name>`（将 name 替换为字段名）。识别出的尾行不显示、不写入助手正文。空值、缺失、超过 `max_chars`（1–4096）的值不触发该插件。
+
+标准输入为一个 UTF-8 JSON 对象，以 EOF 结束：
 
 ```json
 {"api_version":1,"event":"turn.completed","turn_id":"uuid","output":{"speech":"任务完成。"}}
 ```
 
-标准输出仅写 `{"ok":true}`（最多 8192 字节），退出码 0；其他结果或超时显示提示，不重试。标准错误被丢弃。提交为尽力而为，退出 TUI 可能中断投递。
+标准输出仅写 `{"ok":true}`（最多 8192 字节），退出码 0；标准错误被捕获到插件日志缓冲，可通过 `/plugin logs <id>` 查看。
+
+### v2 常驻 JSON-RPC 插件（`api_version: 2`, `transport: "stdio"`）
+
+详见 [docs/plugin-v2-rfc.md](../docs/plugin-v2-rfc.md)。Phase 1 已支持：
+
+- 双向 LF 分隔 JSONL（JSON-RPC 2.0）常驻进程，自动捕获 `stderr` 日志与优雅退出。
+- 清单能力路由 `capabilities.events`：`session.start`、`session.shutdown`、`before_turn`（支持返回 `prompt_sections` / `message`）、`agent.settled`（含 `status` / `aborted` / `final_text` / `outputs`）、`ui_prompt.start` / `ui_prompt.end`。
+- 双向 UI 回调 `capabilities.ui`：`ui/notify`（info/warning/error 系统通知）、`ui/status`（HUD 紧凑状态徽标，重载或崩溃自动清理）。

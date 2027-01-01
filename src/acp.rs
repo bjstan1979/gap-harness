@@ -250,6 +250,7 @@ pub async fn run_acp_server(
     default_model: String,
     initial_effort: Option<String>,
     initial_goal: Option<GapState>,
+    plugin_options: crate::agent::plugins::PluginOptions,
 ) -> Result<()> {
     let with_effort = |mut settings: Settings| {
         if let Some(level) = initial_effort.as_deref()
@@ -356,6 +357,14 @@ pub async fn run_acp_server(
                     Ok(mut rt) => {
                         let sid = rt.session.session_id.clone();
                         rt.mcp_servers = client_servers(&sid, &params);
+                        let plugins = Arc::new(crate::agent::plugins::PluginHost::new(
+                            crate::agent::plugins::PluginMode::Acp,
+                            plugin_options.clone(),
+                            crate::agent::plugins::PluginUiSink::stderr(),
+                        ));
+                        let pctx = rt.plugin_session_context(settings.provider.kind().as_str());
+                        plugins.start_session("startup", &pctx).await;
+                        rt.plugins = plugins;
                         let options = settings.options();
                         let settings = Arc::new(std::sync::Mutex::new(settings));
                         sessions.lock().await.insert(
@@ -407,6 +416,14 @@ pub async fn run_acp_server(
                             &auth_store,
                         );
                         let settings = with_effort(settings);
+                        let plugins = Arc::new(crate::agent::plugins::PluginHost::new(
+                            crate::agent::plugins::PluginMode::Acp,
+                            plugin_options.clone(),
+                            crate::agent::plugins::PluginUiSink::stderr(),
+                        ));
+                        let pctx = rt.plugin_session_context(settings.provider.kind().as_str());
+                        plugins.start_session("resume", &pctx).await;
+                        rt.plugins = plugins;
                         let options = settings.options();
                         let settings = Arc::new(std::sync::Mutex::new(settings));
                         let history: Vec<ChatMessage> = if method == "session/load" {
@@ -743,6 +760,10 @@ pub async fn run_acp_server(
                         if let Some(ctx) = entry.cancel_tx {
                             let _ = ctx.send(true);
                         }
+                        let plugins = Arc::clone(&entry.runtime.lock().await.plugins);
+                        plugins
+                            .shutdown_session("quit", std::time::Duration::from_millis(1_500))
+                            .await;
                     }
                     crate::agent::mcp_hub::close_scope(sid).await;
                 }
@@ -780,6 +801,18 @@ pub async fn run_acp_server(
             }
             running.await;
         }
+    }
+    let remaining: Vec<Arc<Mutex<AgentRuntime>>> = sessions
+        .lock()
+        .await
+        .drain()
+        .map(|(_, s)| s.runtime)
+        .collect();
+    for rt in remaining {
+        let plugins = Arc::clone(&rt.lock().await.plugins);
+        plugins
+            .shutdown_session("quit", std::time::Duration::from_millis(1_500))
+            .await;
     }
     drop(out_tx);
     let _ = writer_task.await;

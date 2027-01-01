@@ -369,7 +369,7 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     // ── Interface ────────────────────────────────────────────────────────────
     SlashCommandSpec {
         name: "/plugin",
-        usage: "[list|enable <id>|disable <id>]",
+        usage: "[list|status|reload|logs <id>|enable <id>|disable <id>]",
         description: "Manage installed plugins",
         category: CommandCategory::Interface,
         takes_arg: true,
@@ -378,6 +378,18 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
             SlashSubcommand {
                 name: "list",
                 description: "Show installed plugins",
+            },
+            SlashSubcommand {
+                name: "status",
+                description: "Show active plugin states and events",
+            },
+            SlashSubcommand {
+                name: "reload",
+                description: "Reload plugin manifests and restart v2 plugins",
+            },
+            SlashSubcommand {
+                name: "logs",
+                description: "View captured stderr logs for a plugin",
             },
             SlashSubcommand {
                 name: "enable",

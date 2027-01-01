@@ -420,6 +420,7 @@ pub struct AppState {
     pub last_key_at: Instant,
     pub tool_stats: std::collections::HashMap<String, ToolRunStats>,
     pub mounted_tools: std::collections::BTreeSet<String>,
+    pub plugin_statuses: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -543,6 +544,7 @@ impl AppState {
             last_key_at: Instant::now(),
             tool_stats: std::collections::HashMap::new(),
             mounted_tools: std::collections::BTreeSet::new(),
+            plugin_statuses: std::collections::BTreeMap::new(),
         }
     }
 
