@@ -152,6 +152,57 @@ fn a_named_line_break_matches_across_lines() {
 }
 
 #[test]
+fn explicit_newline_survives_class_and_alternation_folding() {
+    for source in [
+        r"a[ \n]b",
+        r"a(?: |\n)b",
+        "a[ \n]b",
+        r"a[ \x0a]b",
+        r"a[ \n]b(?=!)",
+        r"a(?: |\n)b(?=!)",
+    ] {
+        let p = pattern(source);
+        assert!(p.is_across_lines(), "{source:?}");
+        for text in ["a\nb!", "a\r\nb!"] {
+            let mut hits = Vec::new();
+            let outcome = p.search(text, &mut Budget::new(1_000_000), |hit| {
+                hits.push(hit);
+                true
+            });
+            assert_eq!(outcome, Default::default(), "{source:?}");
+            assert_eq!(hits, [Hit { line: 0, lines: 2 }], "{source:?}");
+        }
+    }
+    for source in [r"a\sb", r"a[^x]b", r"a[^\n]b", r"a\sb(?=!)", r"a[^x]b(?=!)"] {
+        let p = pattern(source);
+        assert!(!p.is_across_lines(), "{source:?}");
+        assert!(lines(&p, "a\nb!").is_empty(), "{source:?}");
+    }
+}
+
+#[test]
+fn explicitly_named_crlf_is_not_normalized_away() {
+    assert_eq!(lines(&pattern(r"a[^\r\n]*\nb"), "abc\r\nb"), [0]);
+    for source in [r"a\r\nb", "a\r\nb", r"a\x0d\x0ab", r"a\r\nb(?=!)"] {
+        let p = pattern(source);
+        assert!(p.is_across_lines(), "{source:?}");
+        assert_eq!(lines(&p, "a\r\nb!"), [0], "{source:?}");
+        assert!(lines(&p, "a\nb!").is_empty(), "{source:?}");
+    }
+    let p = Pattern::new(
+        "a\r\nb",
+        Options {
+            literal: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(p.is_across_lines());
+    assert_eq!(lines(&p, "a\r\nb"), [0]);
+    assert!(lines(&p, "a\nb").is_empty());
+}
+
+#[test]
 fn errors_tell_typos_from_missing_features() {
     for (source, kind) in [
         ("foo(", ErrorKind::Syntax),

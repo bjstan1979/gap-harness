@@ -600,7 +600,9 @@ impl Parser<'_> {
                     self.pos = (self.pos + n).min(self.chars.len());
                 }
                 let text: String = self.chars[start..self.pos].iter().collect();
-                self.leaf(&text)?
+                let node = self.leaf(&text)?;
+                self.crosses_lines |= matches!(node, Node::Char('\n'));
+                node
             }
             c if c.is_alphanumeric() => return syntax(format!("unrecognized escape '\\{c}'")),
             c => self.literal(c)?,
@@ -694,6 +696,10 @@ impl Parser<'_> {
                         c => text.push(c),
                     }
                 }
+                '\n' if !text.starts_with("[^") => {
+                    self.crosses_lines = true;
+                    text.push('\n');
+                }
                 c if self.flags.verbose && (c.is_whitespace() || c == '#') => {
                     // PCRE keeps whitespace inside a class.
                     text.push_str(&format!("\\x{{{:x}}}", c as u32));
@@ -705,7 +711,12 @@ impl Parser<'_> {
         let node = self.leaf(&text)?;
         // `[\s\S]` is how patterns spell "any character, line breaks included".
         if let Node::Set(set) = &node {
-            self.crosses_lines |= is_any_char(&set.to_class());
+            self.crosses_lines |= is_any_char(&set.to_class())
+                || !text.starts_with("[^")
+                    && set.contains('\n')
+                    && crate::names_character(&text, '\n');
+        } else if matches!(node, Node::Char('\n')) && !text.starts_with("[^") {
+            self.crosses_lines = true;
         }
         Ok(node)
     }

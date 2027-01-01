@@ -106,6 +106,8 @@ pub struct Pattern {
     /// Finds candidates. None: every line, or the whole text, is a candidate.
     driver: Option<meta::Regex>,
     across_lines: bool,
+    /// Preserve CRLF when the pattern explicitly refers to a carriage return.
+    names_cr: bool,
 }
 
 impl Pattern {
@@ -117,6 +119,7 @@ impl Pattern {
         } else {
             source
         };
+        let names_cr = names_character(source, '\r');
         let parse = |multi_line| {
             regex_syntax::ParserBuilder::new()
                 .case_insensitive(options.ignore_case)
@@ -134,11 +137,18 @@ impl Pattern {
                     .filter(|p| !syntax::is_regular(&p.node));
             }
             if extended.is_none() {
-                if options.across_lines || names_line_break(&hir) {
+                // HIR folds alternations and classes together, losing whether a
+                // newline was explicitly written (as opposed to part of \s).
+                if options.across_lines
+                    || names_line_break(&hir)
+                    || (names_character(source, '\n')
+                        && syntax::parse(source, options.ignore_case)
+                            .is_ok_and(|parsed| parsed.crosses_lines))
+                {
                     let hir = parse(true).unwrap_or(hir);
-                    return Self::regular(hir, true);
+                    return Self::regular(hir, true, names_cr);
                 }
-                return Self::regular(hir, false);
+                return Self::regular(hir, false, names_cr);
             }
         }
         let parsed = match extended {
@@ -147,7 +157,11 @@ impl Pattern {
         };
         let across_lines = options.across_lines || parsed.crosses_lines;
         if syntax::is_regular(&parsed.node) {
-            return Self::regular(syntax::over_approximate(&parsed.node), across_lines);
+            return Self::regular(
+                syntax::over_approximate(&parsed.node),
+                across_lines,
+                names_cr,
+            );
         }
         let compiled = program::compile(&parsed.node)?;
         let wide = syntax::over_approximate(&parsed.node);
@@ -167,10 +181,11 @@ impl Pattern {
             exact: Exact::Extended(compiled),
             driver,
             across_lines,
+            names_cr,
         })
     }
 
-    fn regular(hir: Hir, across_lines: bool) -> Result<Self, CompileError> {
+    fn regular(hir: Hir, across_lines: bool, names_cr: bool) -> Result<Self, CompileError> {
         let driver = if across_lines {
             build(&hir)?
         } else {
@@ -183,6 +198,7 @@ impl Pattern {
             },
             driver: Some(driver),
             across_lines,
+            names_cr,
         })
     }
 
@@ -263,7 +279,7 @@ impl Pattern {
             return self.search_lines(driver, text, budget, visit);
         }
         // `\n` in a pattern should also find CRLF line breaks.
-        if text.contains("\r\n") {
+        if !self.names_cr && text.contains("\r\n") {
             return self.search_text(driver, &text.replace("\r\n", "\n"), budget, visit);
         }
         self.search_text(driver, text, budget, visit)
@@ -535,6 +551,58 @@ fn build(hir: &Hir) -> Result<meta::Regex, CompileError> {
         .configure(config)
         .build_from_hir(hir)
         .map_err(|e| CompileError::new(ErrorKind::TooLarge, e.to_string()))
+}
+
+/// Detect explicitly spelled control characters, skipping escaped backslashes.
+fn names_character(source: &str, target: char) -> bool {
+    let mut chars = source.chars();
+    let mut excluded_depth = 0usize;
+    while let Some(c) = chars.next() {
+        // A CR excluded by [^\r\n] must not disable LF-to-CRLF matching.
+        if excluded_depth != 0 {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '[' => excluded_depth += 1,
+                ']' => excluded_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if c == '[' && chars.as_str().starts_with('^') {
+            excluded_depth = 1;
+            continue;
+        }
+        if c == target {
+            return true;
+        }
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            Some('r') if target == '\r' => return true,
+            Some('n') if target == '\n' => return true,
+            Some(kind @ ('x' | 'u' | 'U')) => {
+                let rest = chars.as_str();
+                let digits = if let Some(rest) = rest.strip_prefix('{') {
+                    rest.split('}').next().unwrap_or("")
+                } else {
+                    let n = match kind {
+                        'x' => 2,
+                        'u' => 4,
+                        _ => 8,
+                    };
+                    rest.get(..n).unwrap_or("")
+                };
+                if u32::from_str_radix(digits, 16).ok() == Some(target as u32) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The pattern can only mean a match across lines: it contains `\n` or a
