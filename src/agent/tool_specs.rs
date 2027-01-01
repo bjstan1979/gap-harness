@@ -2,13 +2,17 @@ use crate::provider::types::ToolSpec;
 use std::sync::LazyLock;
 
 // Keep static schemas as data rather than generating thousands of instructions
-// to construct JSON objects. Only the shell descriptions depend on the host.
+// to construct JSON objects. Apply host and experiment settings once.
 pub fn builtin_tool_specs() -> &'static [ToolSpec] {
     static SPECS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         let mut specs: Vec<ToolSpec> = serde_json::from_str(include_str!("tool_specs.json"))
             .expect("valid built-in tool definitions");
         let shell = crate::agent::shell_launch::name();
         for spec in &mut specs {
+            if spec.name == "edit" && crate::agent::edit::stable::enabled() {
+                spec.description = "Patch UTF-8 on original lines: inclusive startLine/endLine or beforeLine/afterLine. Prefer beforeLine at boundaries. Unique oldText unless nearLine or replaceAll; keep full indentation. Empty newText deletes. content: new, fully read <=120 lines or session-created <=400; rewrites <=16 KiB. Batch via files. Undo per file.".into();
+                spec.parameters["properties"]["view"] = serde_json::json!({"type":"string","description":"Prefer latest read ID for single-path line edits. Complete lines shown there only; expires on change. No oldText/nearLine/replaceAll/content/files."});
+            }
             spec.description = match spec.name.as_str() {
                 "bash" => format!(
                     "Run {} in the foreground (normally {}s, max {}s). background=true starts a managed bg_task. Detached daemons (e.g. browser sessions) survive normal exit; timeout/cancel kills the process tree. Current session env: GAP_SESSION_FILE (absolute JSONL path), GAP_SESSION_DIR, GAP_SESSION_ID.",

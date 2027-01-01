@@ -811,8 +811,7 @@ fn kept_tail_file_paths(
         match tool_name.as_str() {
             "read" => {
                 if let Some(first_line) = content.lines().next()
-                    && let Some(rest) = first_line.strip_prefix("File: ")
-                    && let Some((raw, _)) = rest.rsplit_once(" (")
+                    && let Some((raw, _)) = crate::agent::edit::stable::header(first_line)
                 {
                     paths.insert(crate::agent::tools::resolve_path(cwd, raw));
                 }

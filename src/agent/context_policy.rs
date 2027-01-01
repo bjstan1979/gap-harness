@@ -169,8 +169,7 @@ pub fn pressure_events(entries: &[SessionEntry]) -> Vec<serde_json::Value> {
 }
 
 fn returned_range(content: &str) -> Option<(&str, usize, usize)> {
-    let header = content.lines().next()?.strip_prefix("File: ")?;
-    let (path, total) = header.rsplit_once(" (")?;
+    let (path, total) = crate::agent::edit::stable::header(content.lines().next()?)?;
     let (total, range) = total.split_once(" lines, showing ")?;
     let (start, end) = range.split_once("..")?;
     let start = start.parse().ok()?;

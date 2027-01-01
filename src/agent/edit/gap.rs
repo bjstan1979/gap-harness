@@ -148,13 +148,10 @@ impl FileViewTracker {
             if tool_name != "read" {
                 continue;
             }
-            let Some((path, body)) = content
-                .strip_prefix("File: ")
-                .and_then(|s| s.split_once('\n'))
-            else {
+            let Some((path, body)) = content.split_once('\n') else {
                 continue;
             };
-            let Some((raw, header)) = path.rsplit_once(" (") else {
+            let Some((raw, header)) = super::stable::header(path) else {
                 continue;
             };
             if !crate::agent::session::receipt_args(&entries[..index], tool_name, tool_call_id)
@@ -176,9 +173,7 @@ impl FileViewTracker {
             if total == 0 || body.contains("… [line truncated:") || !body.ends_with('\n') {
                 continue;
             }
-            let Some(tags) = header
-                .strip_prefix(&format!("{total} lines, showing 1..{total}"))
-                .and_then(|s| s.strip_suffix(')'))
+            let Some(tags) = header.strip_prefix(&format!("{total} lines, showing 1..{total}"))
             else {
                 continue;
             };

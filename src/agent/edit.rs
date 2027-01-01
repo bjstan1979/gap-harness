@@ -2,6 +2,9 @@ pub(super) mod format;
 pub(super) mod gap;
 mod plan;
 pub(super) mod receipt;
+#[cfg(test)]
+mod shadow;
+pub(super) mod stable;
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -31,6 +34,7 @@ pub struct FileViewTracker {
     views: HashMap<PathBuf, FileView>,
     // Dormant until a real read authenticates both the canonical path and bytes.
     resumed: Vec<String>,
+    receipts: std::collections::VecDeque<stable::Receipt>,
 }
 
 const MAX_LINE_STAMPS: usize = 64;
@@ -86,6 +90,7 @@ impl FileViewTracker {
     pub fn record_preloaded(&mut self, path: &Path, content: &[u8]) {
         let key = file_key(path);
         let created_in_session = self.views.get(&key).is_some_and(|v| v.created_in_session);
+        self.invalidate(&key);
         self.views.insert(
             key,
             FileView {
@@ -103,8 +108,10 @@ impl FileViewTracker {
     /// `read_full` and `created_in_session` so an immediate `content` rewrite
     /// does not require a reread.
     pub fn record_created(&mut self, path: &Path, content: &[u8]) {
+        let key = file_key(path);
+        self.invalidate(&key);
         self.views.insert(
-            file_key(path),
+            key,
             FileView {
                 hash: sha256_hex(content),
                 full: true,
@@ -121,8 +128,10 @@ impl FileViewTracker {
         content: &[u8],
         created_in_session: bool,
     ) {
+        let key = file_key(path);
+        self.invalidate(&key);
         self.views.insert(
-            file_key(path),
+            key,
             FileView {
                 hash: sha256_hex(content),
                 full: true,
@@ -143,6 +152,7 @@ impl FileViewTracker {
             return;
         }
         let created_in_session = self.views.get(&key).is_some_and(|v| v.created_in_session);
+        self.invalidate(&key);
         self.views.insert(
             key,
             FileView {
@@ -169,11 +179,15 @@ impl FileViewTracker {
     ) {
         if is_complete_untruncated {
             let key = file_key(path);
+            let hash = sha256_hex(content);
+            if self.views.get(&key).is_some_and(|v| v.hash != hash) {
+                self.invalidate(&key);
+            }
             let created_in_session = self.views.get(&key).is_some_and(|v| v.created_in_session);
             self.views.insert(
                 key,
                 FileView {
-                    hash: sha256_hex(content),
+                    hash,
                     full: true,
                     read_full: true,
                     created_in_session,
@@ -195,6 +209,9 @@ impl FileViewTracker {
     ) {
         let hash = sha256_hex(content);
         let key = file_key(path);
+        if !from_read || self.views.get(&key).is_some_and(|v| v.hash != hash) {
+            self.invalidate(&key);
+        }
         let restored = from_read
             && !self.resumed.is_empty()
             && !clean_ranges.is_empty()
@@ -255,6 +272,7 @@ impl FileViewTracker {
     }
 
     pub fn clear(&mut self) {
+        self.revoke_views();
         self.views.clear();
         self.resumed.clear();
     }
@@ -286,6 +304,7 @@ impl FileViewTracker {
     ) {
         let keep_keys: std::collections::HashSet<PathBuf> =
             keep_paths.iter().map(|p| file_key(p)).collect();
+        self.revoke_views();
         let stamps = self.line_stamps();
         self.views.retain(|k, _| keep_keys.contains(k));
         self.resumed = stamps;
@@ -711,6 +730,8 @@ struct ResolvedSpan {
 }
 
 pub struct PreparedEdit {
+    #[cfg(test)]
+    shadow: Option<shadow::KeepMap>,
     pub diff: String,
     pub content: String,
     pub base: String,
@@ -846,6 +867,8 @@ pub(super) fn prepare_rewrite(
         }
     }
     Ok(PreparedEdit {
+        #[cfg(test)]
+        shadow: None,
         diff,
         content,
         base,
@@ -874,12 +897,25 @@ pub(super) enum EditPlan {
     Unchanged { base: String },
 }
 
-pub(super) fn plan_edits(
+#[cfg(test)]
+fn plan_edits(
     path: &Path,
     edits: &[EditOp],
     dry_run: bool,
     view: Option<FileView>,
     edition: Option<String>,
+) -> Result<EditPlan> {
+    plan_checked(path, edits, dry_run, view, edition, None, false)
+}
+
+pub(super) fn plan_checked(
+    path: &Path,
+    edits: &[EditOp],
+    dry_run: bool,
+    view: Option<FileView>,
+    edition: Option<String>,
+    tracker: Option<&Mutex<FileViewTracker>>,
+    strict: bool,
 ) -> Result<EditPlan> {
     if edits.is_empty() {
         bail!("edits array cannot be empty");
@@ -923,6 +959,15 @@ pub(super) fn plan_edits(
     // independently verifies the on-disk contents before replacement.
     let base = sha256_hex(&raw_bytes);
     let fresh_view = view.as_ref().is_none_or(|v| v.hash == base);
+    if !fresh_view && let Some(tracker) = tracker {
+        tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate(&file_key(path));
+    }
+    if strict && !fresh_view {
+        bail!("File changed since view. Read the target and send a fresh edit.");
+    }
     match plan_edits_from_bytes(
         path,
         &raw_bytes,
@@ -1044,6 +1089,8 @@ fn plan_edits_sequential(
         step_bodies.concat()
     );
     Some(Ok(EditPlan::Changed(PreparedEdit {
+        #[cfg(test)]
+        shadow: None,
         diff,
         content,
         base: base.to_owned(),
@@ -1660,8 +1707,12 @@ fn plan_edits_from_bytes(
     let mut diff_hunks: Vec<String> = Vec::new();
     let mut cursor = 0usize;
 
+    #[cfg(test)]
+    let mut shadow = shadow::KeepMap::default();
     let mut last_context = None;
     for (index, span) in spans.iter().enumerate() {
+        #[cfg(test)]
+        shadow.keep(cursor..span.start_line, new_lines.len());
         copy_coverage(&mut covered, cursor, span.start_line, new_lines.len());
         new_lines.extend_from_slice(&orig_lines[cursor..span.start_line]);
         new_endings.extend_from_slice(&endings[cursor..span.start_line]);
@@ -1751,6 +1802,8 @@ fn plan_edits_from_bytes(
         }
         cursor = span.end_line;
     }
+    #[cfg(test)]
+    shadow.keep(cursor..orig_lines.len(), new_lines.len());
     copy_coverage(&mut covered, cursor, orig_lines.len(), new_lines.len());
     new_lines.extend_from_slice(&orig_lines[cursor..]);
     new_endings.extend_from_slice(&endings[cursor..]);
@@ -1786,6 +1839,10 @@ fn plan_edits_from_bytes(
         covered.extend(replacements);
     }
     Ok(EditPlan::Changed(PreparedEdit {
+        #[cfg(test)]
+        shadow: (!dry_run && !formatted && edits.iter().all(|op| op.old_text.is_none()))
+            .then(|| shadow.checked(raw_bytes, &out, new_lines.len()))
+            .flatten(),
         diff,
         content: out,
         base,
