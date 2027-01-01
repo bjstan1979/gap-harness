@@ -377,6 +377,8 @@ pub struct AppState {
     pub cwd: PathBuf,
     pub vcs: VcsInfo,
     pub session_id: String,
+    /// Changes on every session attachment, including reopening the same session.
+    pub(super) session_generation: u64,
     pub session_path: PathBuf,
     pub jobs_dir: PathBuf,
     pub(super) monitor: super::monitor::Monitor,
@@ -520,6 +522,7 @@ impl AppState {
             cwd,
             vcs: VcsInfo::default(),
             session_id: String::new(),
+            session_generation: 0,
             session_path: PathBuf::new(),
             jobs_dir: PathBuf::new(),
             monitor: Default::default(),
@@ -652,6 +655,7 @@ impl AppState {
 
     /// What outlives turns but belongs to one session.
     pub fn attach(&mut self, rt: &AgentRuntime) {
+        self.session_generation = self.session_generation.wrapping_add(1);
         self.compaction_model = rt.compaction_model.clone();
         self.session_path = rt.session.path.clone();
         self.jobs_dir = crate::agent::jobs::root(&rt.session);

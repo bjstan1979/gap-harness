@@ -1477,6 +1477,13 @@ impl PluginHost {
         let mut any_context_transform = false;
 
         for p in &inner.plugins {
+            // A failed gate remains a policy constraint until the session is
+            // stopped or reloaded; losing its client must not remove the hook.
+            if !matches!(p.state, PluginRuntimeState::Stopped)
+                && let Some(filter) = p.subscribed_events.get("tool.before_call")
+            {
+                before_filters.push(filter.clone());
+            }
             let active = matches!(
                 p.state,
                 PluginRuntimeState::Ready | PluginRuntimeState::Running
@@ -1488,9 +1495,6 @@ impl PluginHost {
                 if p.client.is_some() {
                     tools.extend(p.tools.iter().cloned());
                     commands.extend(p.commands.iter().cloned());
-                    if let Some(filter) = p.subscribed_events.get("tool.before_call") {
-                        before_filters.push(filter.clone());
-                    }
                     if let Some(filter) = p.subscribed_events.get("tool.after_result") {
                         after_filters.push(filter.clone());
                     }
@@ -2101,30 +2105,36 @@ impl PluginHost {
         if !self.has_before_call_hook(tool_name) {
             return ToolBeforeCallOutcome::Allow { input };
         }
-        let targets: Vec<RpcTarget> = {
+        let targets: Vec<Result<RpcTarget, (String, String)>> = {
             let inner = self.inner.lock().await;
             inner
                 .plugins
                 .iter()
                 .filter(|p| {
-                    p.subscribed_events
-                        .get("tool.before_call")
-                        .is_some_and(|f| filter_matches(f, tool_name))
+                    !matches!(p.state, PluginRuntimeState::Stopped)
+                        && p.subscribed_events
+                            .get("tool.before_call")
+                            .is_some_and(|f| filter_matches(f, tool_name))
                 })
-                .filter_map(|p| {
-                    p.client.as_ref().map(|c| {
-                        let base_ms = p.spec.request_timeout_ms;
-                        let effective_ms = if p.spec.caps.ui.dialog {
-                            base_ms.max(60_000)
-                        } else {
-                            base_ms
+                .map(|p| {
+                    let Some(c) = p.client.as_ref() else {
+                        let reason = match &p.state {
+                            PluginRuntimeState::Errored(reason) => reason.clone(),
+                            _ => "plugin unavailable".to_owned(),
                         };
-                        RpcTarget {
-                            id: p.spec.id.clone(),
-                            client: Arc::clone(c),
-                            timeout: Duration::from_millis(effective_ms),
-                            logs: Arc::clone(&p.logs),
-                        }
+                        return Err((p.spec.id.clone(), reason));
+                    };
+                    let base_ms = p.spec.request_timeout_ms;
+                    let effective_ms = if p.spec.caps.ui.dialog {
+                        base_ms.max(60_000)
+                    } else {
+                        base_ms
+                    };
+                    Ok(RpcTarget {
+                        id: p.spec.id.clone(),
+                        client: Arc::clone(c),
+                        timeout: Duration::from_millis(effective_ms),
+                        logs: Arc::clone(&p.logs),
                     })
                 })
                 .collect()
@@ -2132,6 +2142,15 @@ impl PluginHost {
 
         let mut dead = Vec::new();
         for target in targets {
+            let target = match target {
+                Ok(target) => target,
+                Err((id, reason)) => {
+                    return ToolBeforeCallOutcome::Block {
+                        reason: format!("Plugin {id} gate unavailable: {reason}"),
+                        terminate: false,
+                    };
+                }
+            };
             let params = json!({
                 "tool_call_id": tool_call_id,
                 "tool_name": tool_name,

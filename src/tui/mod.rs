@@ -14,6 +14,8 @@ mod monitor;
 mod mouse;
 #[cfg(any(windows, test))]
 mod paste_burst;
+#[cfg(test)]
+mod plugin_command_tests;
 pub mod render;
 mod selection;
 pub(crate) mod slash;
@@ -62,6 +64,11 @@ enum UiAsyncMsg {
     },
     PluginDialog(crate::agent::plugins::PluginDialogRequest),
     PluginCommands(Vec<crate::agent::plugins::PluginCommandDef>),
+    PluginCommandFinished {
+        generation: u64,
+        cmd: String,
+        result: Option<anyhow::Result<crate::agent::plugins::CommandOutcome>>,
+    },
     PluginMessage(crate::agent::plugins::PluginSendMessage),
     Compacted {
         result: Result<(String, usize), String>,
@@ -1598,6 +1605,11 @@ impl Frontend {
                 self.app.plugin_commands = cmds;
                 true
             }
+            UiAsyncMsg::PluginCommandFinished {
+                generation,
+                cmd,
+                result,
+            } => self.finish_plugin_command(generation, cmd, result),
             UiAsyncMsg::PluginMessage(msg) => {
                 if self.app.runtime_busy() {
                     match msg.deliver_as {

@@ -103,7 +103,7 @@ impl Frontend {
             "/account" => self.account(arg).await,
             "/login" => self.login(arg),
             _ if self.plugins.find_command(cmd).is_some() => {
-                self.run_plugin_command(cmd, arg).await;
+                self.run_plugin_command(cmd, arg);
             }
             _ => self
                 .app
@@ -111,7 +111,7 @@ impl Frontend {
         }
     }
 
-    async fn run_plugin_command(&mut self, cmd: &str, arg: &str) {
+    fn run_plugin_command(&mut self, cmd: &str, arg: &str) {
         let pctx = crate::agent::plugins::SessionContext {
             cwd: self.app.cwd.clone(),
             session_id: self.app.session_id.clone(),
@@ -119,7 +119,32 @@ impl Frontend {
             model: self.app.model.clone(),
             provider: self.app.provider.as_str().to_owned(),
         };
-        match self.plugins.execute_command(cmd, arg, &pctx).await {
+        let generation = self.app.session_generation;
+        let plugins = Arc::clone(&self.plugins);
+        let tx = self.ui_tx.clone();
+        let cmd = cmd.to_owned();
+        let arg = arg.to_owned();
+        tokio::spawn(async move {
+            let result = plugins.execute_command(&cmd, &arg, &pctx).await;
+            let _ = tx.send(UiAsyncMsg::PluginCommandFinished {
+                generation,
+                cmd,
+                result,
+            });
+        });
+    }
+
+    pub(super) fn finish_plugin_command(
+        &mut self,
+        generation: u64,
+        cmd: String,
+        result: Option<anyhow::Result<crate::agent::plugins::CommandOutcome>>,
+    ) -> bool {
+        // A session can be switched away from and then reopened before this arrives.
+        if generation != self.app.session_generation {
+            return false;
+        }
+        match result {
             Some(Ok(outcome)) => {
                 if !self.app.runtime_busy()
                     && let Ok(mut rt) = self.runtime.try_lock()
@@ -146,6 +171,7 @@ impl Frontend {
                     .push_system(format!("Plugin command {cmd} is no longer active."));
             }
         }
+        true
     }
 
     async fn undo(&mut self, arg: &str) {

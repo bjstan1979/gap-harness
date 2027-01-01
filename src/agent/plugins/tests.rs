@@ -1095,12 +1095,113 @@ for raw in sys.stdin:
     host.start_session("startup", &sample_ctx(tmp.path())).await;
     let (_tx, rx) = watch::channel(false);
     let outcome = host
-        .on_tool_before_call("c1", "bash", json!({"command": "echo hi"}), rx)
+        .on_tool_before_call("c1", "bash", json!({"command": "echo hi"}), rx.clone())
         .await;
     assert!(
         matches!(outcome, ToolBeforeCallOutcome::Block { .. }),
         "crashed gate plugin MUST fail-closed, got {outcome:?}"
     );
+    assert!(host.has_before_call_hook("bash"));
+    for _ in 0..2 {
+        let outcome = host
+            .on_tool_before_call("c2", "bash", json!({}), rx.clone())
+            .await;
+        assert!(
+            matches!(outcome, ToolBeforeCallOutcome::Block { .. }),
+            "{outcome:?}"
+        );
+    }
+    assert!(!host.has_before_call_hook("read"));
+    assert!(matches!(
+        host.on_tool_before_call("c3", "read", json!({}), rx).await,
+        ToolBeforeCallOutcome::Allow { .. }
+    ));
+    host.shutdown_session("quit", Duration::from_secs(1)).await;
+    assert!(!host.has_before_call_hook("bash"));
+}
+
+#[tokio::test]
+async fn v2_gate_startup_failure_blocks_until_successful_reload() {
+    if !Path::new("/usr/bin/python3").is_file() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let plugin_dir = tmp.path().join("gate");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        json!({
+            "id": "startup-gate",
+            "api_version": 2,
+            "transport": "stdio",
+            "command": ["/usr/bin/python3", "-u", "plugin.py"],
+            "capabilities": {
+                "events": [{"name": "tool.before_call", "tools": ["bash"]}]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let script = plugin_dir.join("plugin.py");
+    fs::write(
+        &script,
+        r#"import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc":"2.0", "id":msg["id"], "result":{"ok":False, "error":"not ready"}}), flush=True)
+    elif msg.get("method") == "shutdown":
+        break
+"#,
+    )
+    .unwrap();
+    let host = PluginHost::with_root(
+        Some(tmp.path().to_path_buf()),
+        PluginMode::Headless,
+        PluginOptions {
+            extra_paths: vec![plugin_dir],
+            disabled: false,
+        },
+        PluginUiSink::noop(),
+    );
+    let ctx = sample_ctx(tmp.path());
+    host.start_session("startup", &ctx).await;
+    let (_tx, rx) = watch::channel(false);
+    assert!(host.has_before_call_hook("bash"));
+    assert!(!host.has_before_call_hook("read"));
+    for _ in 0..2 {
+        let outcome = host
+            .on_tool_before_call("c1", "bash", json!({}), rx.clone())
+            .await;
+        assert!(
+            matches!(outcome, ToolBeforeCallOutcome::Block { .. }),
+            "{outcome:?}"
+        );
+    }
+    assert!(matches!(
+        host.on_tool_before_call("c2", "read", json!({}), rx.clone())
+            .await,
+        ToolBeforeCallOutcome::Allow { .. }
+    ));
+
+    fs::write(
+        &script,
+        r#"import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("id") is not None:
+        print(json.dumps({"jsonrpc":"2.0", "id":msg["id"], "result":{"ok":True}}), flush=True)
+    if msg.get("method") == "shutdown":
+        break
+"#,
+    )
+    .unwrap();
+    host.reload(&ctx).await;
+    assert!(host.has_before_call_hook("bash"));
+    assert!(matches!(
+        host.on_tool_before_call("c3", "bash", json!({}), rx).await,
+        ToolBeforeCallOutcome::Allow { .. }
+    ));
     host.shutdown_session("quit", Duration::from_secs(1)).await;
 }
 

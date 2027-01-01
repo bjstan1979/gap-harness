@@ -98,7 +98,19 @@ function sendRequestAttempt(request, timeoutMs) {
     const socket = net.createConnection(endpoint);
     socket.on("error", () => finish(false));
     socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
-    socket.on("data", () => finish(true));
+    let response = "";
+    socket.on("data", (chunk) => {
+      response += chunk.toString("utf8");
+      if (response.length > 1024 * 1024) return finish(false);
+      const newline = response.indexOf("\n");
+      if (newline === -1) return;
+      try {
+        const reply = JSON.parse(response.slice(0, newline));
+        finish(reply !== null && reply.id === request.id && reply.error == null && reply.result !== undefined);
+      } catch {
+        finish(false);
+      }
+    });
     socket.on("end", () => finish(false));
     timeout = setTimeout(() => finish(false), timeoutMs);
     timeout.unref?.();
@@ -107,9 +119,9 @@ function sendRequestAttempt(request, timeoutMs) {
 
 async function sendRequest(request) {
   if (await sendRequestAttempt(request, 500)) {
-    return;
+    return true;
   }
-  await sendRequestAttempt(request, 1500);
+  return sendRequestAttempt(request, 1500);
 }
 
 function reportSession(sessionStartSource) {
@@ -150,27 +162,64 @@ function sendState(state, message, seq = nextReportSeq()) {
 }
 
 let sendInFlight = false;
+let inFlightState;
 let queuedState;
+let retryTimer;
+let retryDelay = 250;
+let stateGeneration = 0;
+
+function resetStateQueue() {
+  stateGeneration += 1;
+  queuedState = undefined;
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  retryDelay = 250;
+  lastState = undefined;
+  lastMessage = undefined;
+}
 
 function queueState(state, message) {
-  queuedState = { state, message, seq: nextReportSeq() };
+  queuedState = { state, message, seq: nextReportSeq(), generation: stateGeneration };
+  // A new desired state supersedes a retry and should not wait for its backoff.
+  clearTimeout(retryTimer);
+  retryTimer = undefined;
+  retryDelay = 250;
   if (!sendInFlight) {
     void drainStateQueue();
   }
 }
 
 async function drainStateQueue() {
-  if (sendInFlight) return;
+  if (sendInFlight || retryTimer) return;
   sendInFlight = true;
   try {
     while (queuedState) {
       const next = queuedState;
       queuedState = undefined;
-      await sendState(next.state, next.message, next.seq);
+      inFlightState = next;
+      const delivered = await sendState(next.state, next.message, next.seq);
+      inFlightState = undefined;
+      if (next.generation !== stateGeneration) continue;
+      if (delivered) {
+        lastState = next.state;
+        lastMessage = next.message;
+        retryDelay = 250;
+      } else if (!queuedState) {
+        // Keep only the newest desired state; retry without requiring another event.
+        queuedState = next;
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          void drainStateQueue();
+        }, retryDelay);
+        retryTimer.unref?.();
+        retryDelay = Math.min(retryDelay * 2, 5000);
+        break;
+      }
     }
   } finally {
+    inFlightState = undefined;
     sendInFlight = false;
-    if (queuedState) {
+    if (queuedState && !retryTimer) {
       void drainStateQueue();
     }
   }
@@ -196,11 +245,12 @@ function desiredState() {
 function publishState(force = false) {
   if (!rootSession || !enabled()) return;
   const next = desiredState();
-  if (!force && next.state === lastState && next.message === lastMessage) {
+  // Compare against the latest pending state first: an older in-flight update
+  // may still overwrite a previously delivered state.
+  const pending = queuedState ?? (inFlightState?.generation === stateGeneration ? inFlightState : undefined);
+  if (!force && next.state === (pending?.state ?? lastState) && next.message === (pending ? pending.message : lastMessage)) {
     return;
   }
-  lastState = next.state;
-  lastMessage = next.message;
   queueState(next.state, next.message);
 }
 
@@ -261,6 +311,7 @@ async function dispatch(msg) {
 
     if (method === "shutdown") {
       rootSession = false;
+      resetStateQueue();
       if (reqId !== undefined) {
         sendJson({ jsonrpc: "2.0", id: reqId, result: { ok: true } }, () => process.exit(0));
       } else {
@@ -270,6 +321,7 @@ async function dispatch(msg) {
     }
 
     if (method === "event/session_start") {
+      resetStateQueue();
       rootSession = params.mode === undefined || params.mode === "tui";
       blockedCount = 0;
       blockedMessage = undefined;
@@ -339,6 +391,7 @@ async function dispatch(msg) {
 
     if (method === "event/session_shutdown") {
       rootSession = false;
+      resetStateQueue();
       agentActive = false;
       blockedCount = 0;
       blockedMessage = undefined;
