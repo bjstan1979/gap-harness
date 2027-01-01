@@ -87,6 +87,37 @@ def withheld(lab):
     print("PASS dropped and truncated diagnostics preserve read guards")
 
 
+def append_indentation(lab):
+    cases = [
+        ('            ', '"actor": self.actor,', '            "is_subagent": self.is_subagent,\n            "succeeded": self.succeeded,'),
+        ('    ', 'run()', '    save()'),
+        ('\t', 'run()', '\tif ready:\n\t\tsave()'),
+    ]
+    for i, (indent, anchor, added) in enumerate(cases):
+        path = lab.wd / 'sample'
+        source = f'if ready:\r\n{indent}{anchor}\r\n'
+        path.write_bytes(source.encode())
+        edit = dict(oldText=anchor, newText=anchor + '\n' + added)
+        result = run(lab, f'indent-{i}', ('edit', dict(path=path.name, edits=[edit])))[-1]
+        expected = source + added.replace('\n', '\r\n') + '\r\n'
+        assert not result['isError'] and path.read_bytes() == expected.encode(), (result, path.read_bytes())
+        if i:
+            compile(path.read_bytes(), str(path), 'exec')
+    # A changed first line, as in the original telemetry edit. A fully
+    # indented anchor also lets a caller specify deeper nesting exactly.
+    for i, (source, old, new, expected) in enumerate([
+        ('    "requests": 5,', '"requests": 5,', '"requests": 6,\n    "successful": 5,',
+         '    "requests": 6,\n    "successful": 5,'),
+        ('    run()', '    run()', '    if ready:\n        run()', '    if ready:\n        run()'),
+        ('    run()', 'run()', 'start()\nif ready:\n    run()', '    start()\n    if ready:\n        run()'),
+    ]):
+        path.write_text(source)
+        edit = dict(oldText=old, newText=new)
+        result = run(lab, f'block-{i}', ('edit', dict(path=path.name, edits=[edit])))[-1]
+        assert not result['isError'] and path.read_text() == expected, (result, path.read_bytes())
+    print('PASS explicit and relative indentation in single-line expansions')
+
+
 def chain(lab):
     path = lab.wd / "chain"
     original = "group\nitem\nend\nitem\n"
@@ -104,6 +135,7 @@ def chain(lab):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         lab = Lab(root)
+        append_indentation(lab)
         overlap(lab)
         blocked(lab)
         repair(lab)

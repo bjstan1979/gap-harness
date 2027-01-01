@@ -209,7 +209,7 @@
   },
   {
     "name": "edit",
-    "description": "Patch UTF-8 via edits on original lines. Use inclusive startLine/endLine or beforeLine/afterLine on known lines. No reread needed after creating a file or editing a fully read file unless its view is stale. At branch or block boundaries, use beforeLine on the target (e.g. before else) or match oldText including the boundary. oldText must be unique unless using nearLine or replaceAll. newText='' deletes. Use content only for new files, small fully read files (<=120 lines, <=16 KiB), or session-created files (<=400 lines, <=16 KiB); larger existing files are rejected; use edits. Batch via files instead of path. Undo per file.",
+    "description": "Patch UTF-8 via edits on original lines. Use inclusive startLine/endLine or beforeLine/afterLine on known lines. No reread needed after creating a file or editing a fully read file unless its view is stale. At branch or block boundaries, use beforeLine on the target (e.g. before else) or match oldText including the boundary. oldText must be unique unless using nearLine or replaceAll. Multiline: use full indentation in both oldText and newText. newText='' deletes. Use content only for new files, small fully read files (<=120 lines, <=16 KiB), or session-created files (<=400 lines, <=16 KiB); larger existing files are rejected; use edits. Batch via files instead of path. Undo per file.",
     "parameters": {
       "type": "object",
       "properties": {

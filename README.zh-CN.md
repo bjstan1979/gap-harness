@@ -163,7 +163,9 @@ python3 evals/cache_report.py events.jsonl
 
 预览或操作校验失败时，`edit` 可返回草稿 ID。同一次用户请求内，单独调用一次 `edit`，例如 `{"retry":"<id>","fixes":[{"file":2,"op":3,"endLine":42}]}`，只需要提交变化的字段。文件和操作编号从 1 开始，下一个操作编号可追加新操作，其余参数从会话记录复用。若草稿中多了拼错的字段，可用 `{"file":2,"op":3,"removeField":".newText"}` 只删除该字段并保留原 `newText`。正式应用预览要显式传 `dryRun:false`，整批重新校验后落盘；预览后若文件发生变化需重新提交编辑。后续编辑或 shell 调用会使原草稿失效。
 
-`edits` 每项必须传入字符串 `newText`（空字符串表示删除）。`oldText`（可配 `nearLine`）和行号定位二选一，同一批操作均针对原始文件定位。默认优先精确整行；指定 `nearLine` 时按起始行距离选取唯一最近字面匹配；容错仅限行尾空白与统一缩进前缀并会标明调整；`replaceAll` 从左到右无重叠字面替换。大段 diff 和错误提示归档后可通过 `history_ref` 分页回查。
+`edits` 每项必须传入字符串 `newText`（空字符串表示删除）。`oldText`（可配 `nearLine`）和行号定位二选一，同一批操作均针对原始文件定位。默认优先精确整行；指定 `nearLine` 时按起始行距离选取唯一最近字面匹配；容错仅限行尾空白与统一缩进前缀并会标明调整；`replaceAll` 从左到右无重叠字面替换。
+
+单行扩展为多行时，建议 `oldText` 和 `newText` 都写全原始缩进，尤其是新增嵌套层级时。若单行 `oldText` 只省略了行首缩进、`newText` 首行顶格且其余非空行都已带有该缩进，工具只给首行补齐缩进；否则仍按整个块统一调整。大段 diff 和错误提示归档后可通过 `history_ref` 分页回查。
 
 用 `read` 读取目录可查看直接子项和模块统计。对文件或目录使用 `read(mode="outline")` 或 `repo_map` 可通过内置零依赖词法扫描器提取常见语言（Rust / Python / TS / JS / Go / Java / C / C++ / Ruby / PHP 及 Markdown 标题）的声明与行号；单文件超过 512 KiB 或未支持语言回退逐行提取。用 `grep(mode="symbols", pattern="^run$")` 按声明名称查找并跳过调用点（单文件上限 512 KiB，累计上限 32 MiB）；查引用或搜索未支持语言时用普通文本搜索。
 

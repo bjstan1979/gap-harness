@@ -1835,6 +1835,7 @@ fn resolve_text_edit(
         .split('\n')
         .collect();
     let mut notice = None;
+    let mut literal_prefix = None;
     // Preserve whole-line priority for an unqualified patch. With nearLine,
     // rank all literal locations together, including embedded occurrences.
     let literal_only = replace_all || needle_norm.ends_with('\n');
@@ -1864,6 +1865,7 @@ fn resolve_text_edit(
                     matches.push((start, Shift::None));
                     notice = Some("matched ignoring trailing whitespace");
                 } else {
+                    literal_prefix = Some(left);
                     matches.push((start, Shift::Add(left)));
                     notice = Some("matched with uniform indentation adjustment");
                 }
@@ -2006,10 +2008,27 @@ fn resolve_text_edit(
     let mut out = Vec::new();
     for (start, shift) in matches {
         let end = start + needle.len();
-        let replacement_lines = repl_base
-            .iter()
-            .map(|line| shift.apply(line))
-            .collect::<Result<Vec<_>>>()?;
+        // A single literal match may omit the source indentation. If all
+        // continuation lines already carry it, only the first line needs it.
+        // Decide once per block: never flatten relative nesting line by line.
+        let replacement_lines = if let Some(prefix) = literal_prefix
+            && let [first, rest @ ..] = repl_base.as_slice()
+            && !rest.is_empty()
+            && !first.starts_with([' ', '\t'])
+            && rest
+                .iter()
+                .all(|line| line.trim().is_empty() || line.starts_with(prefix))
+        {
+            notice = Some("preserved explicit continuation indentation");
+            let mut replacement = repl_base.clone();
+            replacement[0] = shift.apply(first)?;
+            replacement
+        } else {
+            repl_base
+                .iter()
+                .map(|line| shift.apply(line))
+                .collect::<Result<Vec<_>>>()?
+        };
         let add_eol = end == lines.len() && !*trailing_newline && new_text.ends_with('\n');
         *trailing_newline |= add_eol;
         let no_op = !add_eol && &lines[start..end] == replacement_lines.as_slice();
