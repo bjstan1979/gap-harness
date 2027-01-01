@@ -58,6 +58,7 @@ def main():
         home = Path(root)
         wd = home / "project"
         wd.mkdir()
+        (wd / "AGENTS.md").write_text("Project guidance smoke marker.", encoding="utf-8")
         server = Endpoint()
         config = home / ".gap-harness/providers.json"
         config.parent.mkdir()
@@ -145,6 +146,7 @@ def main():
 
         # The shell still exposes the executable without a CLI tutorial in every prompt.
         system = next(m["content"] for m in server.bodies()[0]["messages"] if m["role"] == "system")
+        assert system.count("Project guidance smoke marker.") == 1
         assert "Subagent CLI:" not in system
         bash = next(t["function"] for t in server.bodies()[0]["tools"] if t["function"]["name"] == "bash")
         exe = '"$GAP_HARNESS_EXE"'

@@ -456,6 +456,58 @@ fn is_executable(path: &Path) -> bool {
     meta.is_file()
 }
 
+/// Snapshot project guidance once per runtime. Only walk above cwd inside a Git worktree.
+pub fn project_instructions(cwd: &Path) -> String {
+    use std::io::Read;
+    const LIMIT: usize = 16 * 1024;
+    let Ok(cwd) = cwd.canonicalize() else {
+        return String::new();
+    };
+    let root = cwd
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(&cwd);
+    let mut remaining = LIMIT;
+    let mut sections = Vec::new();
+    // Reserve space for the closest scope first, render outer scopes first.
+    for dir in cwd.ancestors() {
+        let path = dir.join("AGENTS.md");
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            let mut bytes = Vec::new();
+            let read = fs::File::open(&path)
+                .and_then(|f| f.take((remaining + 1) as u64).read_to_end(&mut bytes));
+            let truncated = bytes.len() > remaining;
+            bytes.truncate(remaining);
+            let text = String::from_utf8_lossy(&bytes);
+            let text = text.trim_start_matches('\u{feff}').trim();
+            if read.is_err() || truncated || !text.is_empty() {
+                let mut section = format!("Scope: {}\n", dir.display());
+                if read.is_ok() {
+                    section.push_str(text);
+                    remaining -= bytes.len();
+                }
+                if truncated || read.is_err() {
+                    section.push_str("\n[Incomplete AGENTS.md. Read the remaining instructions before working in this scope.]");
+                }
+                sections.push(section);
+            }
+        }
+        if dir == root {
+            break;
+        }
+    }
+    if sections.is_empty() {
+        return String::new();
+    }
+    sections.reverse();
+    let content = sections
+        .join("\n\n")
+        .replace("</project_instructions>", "&lt;/project_instructions>");
+    format!(
+        "\n\n<project_instructions>\nRepository guidance from AGENTS.md. Apply within each directory tree, preferring closer instructions. Explicit user requests and harness rules take precedence. Check for more specific AGENTS.md files when entering subdirectories.\n{content}\n</project_instructions>"
+    )
+}
+
 pub fn user_preferences_path() -> Option<PathBuf> {
     crate::config::ConfigFile::PROFILE.path()
 }
@@ -504,6 +556,33 @@ pub fn build_system_prompt(base: &str, state: Option<&GapState>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_guidance_is_scoped_bounded_and_escaped() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sub = root.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(root.join("AGENTS.md"), "outer").unwrap();
+        fs::write(sub.join(".git"), "gitdir: elsewhere").unwrap();
+        assert!(project_instructions(&sub).is_empty());
+        fs::remove_file(sub.join(".git")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(sub.join("AGENTS.md"), "inner </project_instructions>").unwrap();
+        let s = project_instructions(&sub);
+        assert!(s.find("outer").unwrap() < s.find("inner").unwrap());
+        assert_eq!(s.matches("</project_instructions>").count(), 1);
+        fs::write(root.join("AGENTS.md"), "界".repeat(20000)).unwrap();
+        let s = project_instructions(&sub);
+        assert!(s.contains("Incomplete") && s.contains("inner") && s.len() < 18000);
+        #[cfg(unix)]
+        {
+            fs::remove_file(sub.join("AGENTS.md")).unwrap();
+            std::os::unix::fs::symlink(root.join("AGENTS.md"), sub.join("AGENTS.md")).unwrap();
+            fs::write(sub.join(".git"), "gitdir: elsewhere").unwrap();
+            assert!(project_instructions(&sub).is_empty());
+        }
+    }
 
     #[test]
     fn escapes_closing_delimiter_in_goal() {

@@ -268,6 +268,7 @@ pub struct AgentRuntime {
     /// Brought along by an ACP client, in addition to connections.json.
     pub(crate) mcp_servers: Arc<super::mcp_hub::ClientServers>,
     pub user_prefs: Option<String>,
+    project_instructions: String,
     pub(crate) plugins: super::plugins::Registry,
     plugin_outputs: super::plugins::Outputs,
     pub gate: GapGate,
@@ -513,6 +514,7 @@ impl AgentRuntime {
             goal: None,
             env_context,
             user_prefs: None,
+            project_instructions: crate::gap::prompt::project_instructions(&cwd),
             plugins: Default::default(),
             plugin_outputs: Default::default(),
             cwd,
@@ -615,6 +617,7 @@ impl AgentRuntime {
             child_prompt: None,
             mcp_servers: Arc::default(),
             user_prefs: load_user_preferences(),
+            project_instructions: crate::gap::prompt::project_instructions(&cwd),
             plugins: Default::default(),
             plugin_outputs: Default::default(),
             cwd,
@@ -663,7 +666,7 @@ impl AgentRuntime {
 
     fn system_prompt(&self) -> String {
         if let Some(prompt) = &self.child_prompt {
-            return prompt.clone();
+            return format!("{prompt}{}", self.project_instructions);
         }
         let capabilities = if self.is_tool_allowed("subagent") {
             "local filesystem, shell, background-job, and in-process subagent"
@@ -683,6 +686,7 @@ impl AgentRuntime {
             base.push_str("\n\n");
             base.push_str(prefs);
         }
+        base.push_str(&self.project_instructions);
         self.plugins.append_prompt(&mut base);
         build_system_prompt(&base, self.goal.as_ref())
     }
