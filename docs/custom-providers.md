@@ -1,5 +1,7 @@
 # 自定义 OpenAI / Anthropic 兼容端点
 
+[English](custom-providers.en.md)
+
 `custom` 提供商可以接入实现 OpenAI Chat Completions 协议（`POST /chat/completions`，默认）或 Anthropic Messages 协议（`POST /v1/messages`，设置 `"protocol": "anthropic"`）的服务，包括云端 API、聚合网关和本地推理服务。可以同时配置多个端点。
 
 ## 快速开始

@@ -1,5 +1,7 @@
 # Execution timing
 
+[中文](execution-timing.zh-CN.md)
+
 `gap-harness --json` emits `execution_timing` records alongside the existing tool and usage events. For example:
 
 ```json

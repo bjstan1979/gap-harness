@@ -21,7 +21,10 @@ class ConfigDocsTests(unittest.TestCase):
         names = set()
         for source in (ROOT / "src").rglob("*.rs"):
             names.update(re.findall(rf"\b{NAME}\b", source.read_text(encoding="utf-8")))
-        reference = (ROOT / "docs/configuration.md").read_text(encoding="utf-8")
-        documented = set(re.findall(rf"`({NAME})`", reference))
         self.assertFalse(EXCLUDED - names, EXCLUDED - names)
-        self.assertEqual((names - EXCLUDED) | {"GAP_ADAPTIVE_EFFORT"}, documented)
+        expected = (names - EXCLUDED) | {"GAP_ADAPTIVE_EFFORT"}
+        for filename in ("configuration.md", "configuration.en.md"):
+            with self.subTest(filename=filename):
+                reference = (ROOT / "docs" / filename).read_text(encoding="utf-8")
+                documented = set(re.findall(rf"`({NAME})`", reference))
+                self.assertEqual(expected, documented)

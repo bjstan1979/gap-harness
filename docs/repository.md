@@ -1,12 +1,14 @@
 # Gap Harness 目录指南
 
+[English](repository.en.md)
+
 从 Rust 入口 `src/main.rs` 开始。查运行参数和个人配置请看[配置参考](configuration.md)。下表中的路径均相对仓库根目录。
 
 | 要做的事 | 从哪里开始 |
 | --- | --- |
 | 调整交互界面、无界面运行或编辑器接入 | `src/tui/`、`src/headless.rs`、`src/acp.rs` |
 | 修改工具执行、会话和子任务 | `src/agent/`，进程监管另见 `src/supervisor.rs` 和 `src/supervisor/` |
-| 修改提示词、执行检查或测试证据跟踪 | `src/gap/` 和[证据模型](evidence.md) |
+| 修改提示词、执行检查或测试证据跟踪 | `src/gap/` 和[证据模型](evidence.zh-CN.md) |
 | 接入模型或调整配置 | `src/provider/`、`src/config.rs`、`src/model_default.rs` 和[自定义端点](custom-providers.md) |
 | 修改 Windows 便携版 | `src/windows_portable.rs` 编入 `portable/` 中的初始模板，已有文件会保留。`build.rs` 使用 `assets/` 下的图标，`.cargo/config.toml` 设置 MSVC 静态运行库 |
 | 开发可选插件 | `plugins/README.md` 和 `plugins/agent-speech-bridge/` |

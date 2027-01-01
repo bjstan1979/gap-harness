@@ -1,5 +1,7 @@
 # Verification evidence
 
+[中文](evidence.zh-CN.md)
+
 ## Guiding principle
 
 **Evidence should be invisible to the model during ordinary work.** Keep tracking observations internally. When a tool reply already explains what happened, including a clear failure, let it stand on its own.
@@ -59,7 +61,7 @@ Before the root runtime prepares a model request, it refreshes any remaining cur
 
 A standalone Markdown file added at the workspace root can be unrelated to a passing test run. Gap silently downgrades that pass to `Unknown` and **continues watching** for a later change. A simultaneous code or configuration change takes priority. Changes during a check, edits to existing documents, removals, worker merges and incomplete scans retain normal reporting.
 
-This exception only applies to plain root-level `pytest` (also `python -m pytest` or `python3 -m pytest`, with optional `-q`, `-v`, `-x` and trailing `&& git diff --check`). It requires complete snapshots containing only new regular root-level `.md` files in the change set. On that path alone, Gap inspects up to 32 Python and pytest configuration files totaling at most 128 KiB. Tree-sitter checks Python identifiers and strings for signs of file access, plugin loading and Markdown references. Recognized project hooks, nontrivial pytest settings, parse failures and budget overruns keep the notice enabled.
+This exception only applies to plain root-level `pytest` (also `python -m pytest` or `python3 -m pytest`, with optional `-q`, `-v`, `-x` and trailing `&& git diff --check`). It requires complete snapshots containing only new regular root-level `.md` files in the change set. On that path alone, Gap inspects up to 32 Python and pytest configuration files totaling at most 128 KiB. A built-in lexical scanner checks Python identifiers and strings for signs of file access, plugin loading and Markdown references. Recognized project hooks, nontrivial pytest settings, parse failures and budget overruns keep the notice enabled.
 
 This is a notification heuristic. Installed plugins, indirect runtime dependencies and files outside the scanned scope can still affect tests. A quiet change never restores a pass or establishes coverage.
 

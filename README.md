@@ -1,6 +1,6 @@
 # Gap Harness
 
-[中文指南](README.zh-CN.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [Configuration](docs/configuration.md) · [Evidence](docs/evidence.md) · [Evaluation](evals/PLAN.md)
+[中文指南](README.zh-CN.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [Configuration](docs/configuration.en.md) · [Evidence](docs/evidence.md) · [Evaluation](evals/PLAN.md)
 
 Gap Harness is a minimal, standalone Rust coding-agent harness (~14 MiB single binary, zero C parser dependencies) for the terminal, scripts, and ACP editors.
 
@@ -19,7 +19,7 @@ On Windows, put the GNU or MSVC `.exe` in a writable folder. The first launch cr
 
 **Use a trusted workspace.** Following the thin-harness boundary, the agent can execute commands and access files without interactive approval prompts. Use a restricted account or container for untrusted inputs or unattended runs. Session logs can contain sensitive tool output.
 
-On Linux with bubblewrap, run `gap-harness --sandbox workspace-write` to restrict shell, background job and native file tool writes to the working directory (including `-C`). This still allows reads and network access. The existing `GAP_SHELL_WRITE_ROOT` setting now also covers `write`, `edit` and `undo`. See [scope and limitations](docs/configuration.md#工作区写入范围).
+On Linux with bubblewrap, run `gap-harness --sandbox workspace-write` to restrict shell, background job and native file tool writes to the working directory (including `-C`). This still allows reads and network access. The existing `GAP_SHELL_WRITE_ROOT` setting now also covers `write`, `edit` and `undo`. See [scope and limitations](docs/configuration.en.md#workspace-writes).
 
 Tool processes no longer inherit configured provider key variables by default. A nested CLI started through Bash may need an explicit opt-in such as `GAP_TOOL_ENV_ALLOW=MY_API_KEY`. This grants the variable to **all** tool processes for that run. Prefer in-process subagents when possible.
 
@@ -29,7 +29,7 @@ gap-harness -P codex --list-models
 gap-harness -P codex "Find the cause of the failing test and verify the fix"
 ```
 
-CodeBuddy supports `--login codebuddy`. For any OpenAI-compatible Chat Completions server, save the following as `~/.gap-harness/providers.json`, replace the URL and model ID, and set `MY_API_KEY` in your environment (see [docs/custom-providers.md](docs/custom-providers.md)):
+CodeBuddy supports `--login codebuddy`. For any OpenAI-compatible Chat Completions server, save the following as `~/.gap-harness/providers.json`, replace the URL and model ID, and set `MY_API_KEY` in your environment (see [docs/custom-providers.en.md](docs/custom-providers.en.md)):
 
 ```json
 {
@@ -48,6 +48,8 @@ gap-harness -P custom -m team/example-model
 ```
 
 For Anthropic Messages, add `"protocol": "anthropic"` alongside `base_url` in the provider entry. Set the URL to the service root or its `/v1` endpoint. The official Anthropic endpoint enables automatic prompt caching. Gateways can opt in with `"prompt_caching": true`. Gap selects adaptive thinking for Claude Opus and Sonnet 4.6 and Claude 4.7 or later. For aliases, set `thinking_mode` to `adaptive` or `budget` in the model entry.
+
+Gap includes [project instructions](docs/configuration.en.md#project-instructions) from `AGENTS.md` in the system prompt at runtime startup. It reads up to 16 KiB from the Git root through the working directory, giving closer files priority. Review these files before opening unfamiliar projects.
 
 ## Work with a session
 
@@ -110,20 +112,22 @@ Deferred tools (`glob`, `history_ref`, `web_fetch`, `web_search`, `skill`, `mcp_
 ### Network resilience & observability
 
 - Shared provider retry loop (default 6 retries via `GAP_NETWORK_RETRIES`, fast-fail after 3 consecutive short connection failures via `GAP_FAST_CONNECT_RETRIES`, respecting `Retry-After`).
-- `done.telemetry` records logical request spans, `ttft_ms` vs `success_ttft_ms`, connection/TLS/backoff breakdowns, WebSocket vs SSE transport (`ws_delta`), `cachedTokensReported`, and optional `GAP_CODEX_TIMING=1` / `GAP_CODEX_PING=1` / `GAP_CACHE_TRACE=1` diagnostics. See [docs/execution-timing.md](docs/execution-timing.md) and [docs/configuration.md](docs/configuration.md).
+- `done.telemetry` records logical request spans, `ttft_ms` vs `success_ttft_ms`, connection/TLS/backoff breakdowns, WebSocket vs SSE transport (`ws_delta`), `cachedTokensReported`, and optional `GAP_CODEX_TIMING=1` / `GAP_CODEX_PING=1` / `GAP_CACHE_TRACE=1` diagnostics. See [docs/execution-timing.md](docs/execution-timing.md) and [docs/configuration.en.md](docs/configuration.en.md).
 
 ## Documentation
 
-[Repository guide / 目录指南](docs/repository.md) covers source layout, offline checks and local build artifacts.
+[Repository guide](docs/repository.en.md) covers source layout, offline checks and local build artifacts.
 
 - [中文使用指南 (README.zh-CN.md)](README.zh-CN.md) — Complete Chinese guide covering TUI controls, recovery, background tasks, alarms, MCP, and CLI worktree orchestration
-- [Configuration reference](docs/configuration.md) — Environment variables and config files. Run `gap-harness --config-sources` for startup limits and source labels without secret values or file paths.
-- [Custom providers (OpenAI Chat Completions and Anthropic Messages)](docs/custom-providers.md) — `providers.json`, effort mapping, local endpoints
+- [Configuration reference](docs/configuration.en.md) — Environment variables and config files. Run `gap-harness --config-sources` for startup limits and source labels without secret values or file paths.
+- [Custom providers (OpenAI Chat Completions and Anthropic Messages)](docs/custom-providers.en.md) — `providers.json`, effort mapping, local endpoints
 - [Evidence & verification model](docs/evidence.md) — `ProcessStatus`, validity states, and quiet feedback rules
 - [Execution & network timing](docs/execution-timing.md) — Telemetry spans and cache trace diagnostics
 - [Optional turn plugins](plugins/README.md) — Interactive TUI turn hooks and Speech Bridge adapter
 
 ## Verify a build
+
+Source builds require Rust 1.91.0 or later. CI checks the declared minimum, runs macOS builds and tests, and audits Cargo.lock with `cargo audit`. Release packages currently target Linux and Windows.
 
 ```sh
 cargo fmt --check

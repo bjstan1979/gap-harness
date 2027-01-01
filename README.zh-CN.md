@@ -1,13 +1,13 @@
 # Gap Harness 2.1
 
-[English](README.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [目录指南](docs/repository.md) · [配置参考](docs/configuration.md) · [证据模型](docs/evidence.md) · [模型评测](evals/PLAN.md)
+[English](README.md) · [Releases](https://github.com/bjstan1979/gap-harness/releases) · [目录指南](docs/repository.md) · [配置参考](docs/configuration.md) · [证据模型](docs/evidence.zh-CN.md) · [模型评测](evals/PLAN.md)
 
 独立、轻量的纯 Rust Coding Agent Harness（Linux / Windows 单二进制约 **14 MB**，零 C 解析器依赖），适用于终端交互（TUI）、脚本与无人值守自动化，以及 ACP 编辑器接入。
 
 ## 设计理念与目标
 
 - **核心理念：“薄” Harness，“厚”模型**
-  - **把 Harness 做薄**：不堆砌刚性工作流状态机、不用高频提醒打断模型、不塞入脆弱的异步外部 linter（已移除异步 LSP / shadow 后台校验），也不捆绑 10+ MB 的 C 语法解析状态表（零 `tree-sitter` 依赖）。工具面收敛为清晰的两层（11 个常驻 + 10 个按需加载），保持低噪音与高确定性。
+  - **把 Harness 做薄**：不堆砌刚性工作流状态机、不用高频提醒打断模型、不塞入脆弱的异步外部 linter（已移除异步 LSP / shadow 后台校验），也不捆绑 10+ MB 的 C 语法解析状态表（零 `tree-sitter` 依赖）。工具面收敛为清晰的两层（9 个常驻 + 12 个按需加载），保持低噪音与高确定性。
   - **把判断还给厚模型**：固定所选思考档位不擅自降级或震荡；正常回合不对活动历史做局部剪枝；不做强制合约锁或猜测性改写。Harness 只负责把**真实、精确、低延迟的客观事实**送达模型，由模型自主规划、验证与决策何时结束。
 - **核心目标：帮助 Agent 高效、准确地完成任务**
   - **高效**：零 fork 原生工作区探索（`read` / `glob` / `grep` / `repo_map`，基于轻量词法扫描器）、无冲突并行工具波次、支持内联 `verify` 与草稿 `retry` 的精准 `edit`（出错只改字段，免重传整段代码）、长命令自动转后台（`yield_ms`）、Codex WebSocket 复用与增量续传，以及带 `ContextBroker` 预热的进程内并发 / DAG `subagent`（子代理首轮即可直接编辑预加载文件）。
@@ -40,6 +40,8 @@
 
 主模型每步沿用所选思考档位；未设置时交由提供商决定，不因工具出错自动切换档位。子代理默认继承父级档位（受目标模型支持列表限制）。
 
+启动时会把 Git 根目录到工作目录沿途的 [AGENTS.md 项目指令](docs/configuration.md#项目指令) 加入系统提示。合计最多读取 16 KiB，较近文件优先。打开陌生项目时请先检查这些文件。
+
 ### 限制工作区写入和凭据传递
 
 Linux 安装 bubblewrap 后可用 `gap-harness --sandbox workspace-write` 将 Shell、后台任务和原生文件工具的写入限制在工作目录（含 `-C` 指定的目录）。原有 `GAP_SHELL_WRITE_ROOT` 现在也约束 `write`、`edit` 和 `undo`。读取和网络访问仍然可用，详见[配置参考](docs/configuration.md#工作区写入范围)。
@@ -48,7 +50,7 @@ Linux 安装 bubblewrap 后可用 `gap-harness --sandbox workspace-write` 将 Sh
 
 ## 测试证据时效性
 
-详细设计见 [docs/evidence.md](docs/evidence.md)。跟踪器按本轮请求内的执行目录和检查命令，分别记录最近一次结果与适用状态，后续修改不会抹去原始结果；插话保留已有证据，无需单独调用工具复核。
+详细设计见 [docs/evidence.zh-CN.md](docs/evidence.zh-CN.md)。跟踪器按本轮请求内的执行目录和检查命令，分别记录最近一次结果与适用状态，后续修改不会抹去原始结果；插话保留已有证据，无需单独调用工具复核。
 
 - 普通检查结果随工具回复同步返回（附结构化 `[process ...]` 元数据，包含退出码、信号、`PIPESTATUS` 管道明细与验证结论）。
 - 仅在先前通过的检查被外部改动失效、退出状态与输出矛盾，或连续三轮出现相同前台 Bash 调用及结果（每轮 1 至 4 次调用）时，才在下一次请求中补充一句提示；模型始终自主决定是否继续或重跑。
@@ -118,7 +120,7 @@ gap-harness --recover --session overnight-01
 
 `done.telemetry.request_spans` 和会话运行记录按完成顺序保存主代理和子代理的逻辑请求。每条记录含进程本轮内的起始偏移、耗时和首个文本、思考或工具参数片段的等待时间（`ttft_ms`，含重试等待，无片段时可用工具就绪事件）。`reasoning_tokens` 取自服务端用量，缺失为 `null`。`transport` 记录最后使用的 `ws` 或 `sse`。`ws_delta` 表示最后的 WebSocket 请求是否携带 `previous_response_id` 发送增量，其他传输为 `null`。它与输入缓存命中率分别统计。
 
-每个完成的模型请求默认在 `request_spans[].network` 中记录以下毫秒数（详见 [docs/execution-timing.md](docs/execution-timing.md)）：
+每个完成的模型请求默认在 `request_spans[].network` 中记录以下毫秒数（详见 [docs/execution-timing.zh-CN.md](docs/execution-timing.zh-CN.md)）：
 
 | 字段 | 计时范围 |
 |---|---|
@@ -294,6 +296,8 @@ gap-harness --stay --session watch-01
 ```
 
 ## 构建与安装
+
+源码构建要求 Rust 1.91.0 或更高版本。CI 检查声明的最低版本，在 macOS 上编译并运行测试，并使用 `cargo audit` 审计 Cargo.lock。发布包目前覆盖 Linux 和 Windows。
 
 Linux（x86_64 / aarch64，glibc 2.36 及以上）可直接从 [Releases](https://github.com/bjstan1979/gap-harness/releases) 下载预编译单二进制，放进 `PATH` 即可运行。
 
