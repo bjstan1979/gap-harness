@@ -4,6 +4,8 @@
 
 Gap Harness is a deterministic, high-signal Rust coding-agent harness (~16 MiB single binary, zero C parser dependencies) built to help capable models complete real engineering tasks faster and more accurately across the terminal, scripts, and ACP editors.
 
+> **Agent-first by design**: Our primary user is the agent itself—only a harness that serves the agent well enables the agent to serve humans better.
+
 ## Philosophy & Goal
 
 Instead of boxing models into rigid workflow graphs or repetitive nudges, Gap Harness puts engineering rigor into deterministic infrastructure—handing the model sharper tools, ground-truth observations, and a dependable execution core while keeping judgment and planning in the model's hands.
