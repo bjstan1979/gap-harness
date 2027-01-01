@@ -402,17 +402,14 @@ impl Frontend {
                 fresh.plugins = Arc::clone(plugins);
                 let pctx = fresh.plugin_session_context(provider.kind().as_str());
                 let left_behind = app.alarms.len();
-                app.attach(&fresh);
+                if let Err(e) =
+                    stop_for_session_switch(runtime, plugins, provider.kind().as_str()).await
                 {
-                    let mut old = runtime.lock().await;
-                    let _ = old.flush_plugin_entries();
-                    let cancels = old.alarm_cancels.clone();
-                    let _ = cancels.apply(&mut old.session);
-                    *old = fresh;
+                    app.push_system(format!("Cannot switch session: {e:#}"));
+                    return;
                 }
-                plugins
-                    .shutdown_session("switch", std::time::Duration::from_millis(1_000))
-                    .await;
+                app.attach(&fresh);
+                *runtime.lock().await = fresh;
                 app.plugin_statuses.clear();
                 app.plugin_widgets.clear();
                 plugins.hydrate_session_entries(&[]);
@@ -462,12 +459,17 @@ impl Frontend {
 
     /// Opens a saved session and goes on with the model it used last.
     pub(super) async fn open_session(&mut self, path: PathBuf) {
-        if !switch_to_session_path(path, &mut self.app, &self.runtime, &self.plugins).await {
+        if !switch_to_session_path(
+            path,
+            &mut self.app,
+            &self.runtime,
+            &self.plugins,
+            self.provider.kind().as_str(),
+        )
+        .await
+        {
             return;
         }
-        self.plugins
-            .shutdown_session("switch", std::time::Duration::from_millis(1_000))
-            .await;
         self.app.plugin_statuses.clear();
         self.app.plugin_widgets.clear();
         let pctx = {
@@ -1721,9 +1723,20 @@ async fn switch_to_session_path(
     app: &mut AppState,
     runtime: &Arc<Mutex<AgentRuntime>>,
     plugins: &Arc<crate::agent::plugins::PluginHost>,
+    provider: &str,
 ) -> bool {
     let cwd = app.cwd.clone();
     let saved_compact = app.compaction_model.clone();
+    // Validate first, but reload after shutdown: the target can be the current
+    // session, whose shutdown hooks may append more entries.
+    if let Err(e) = AgentRuntime::open_session_at(cwd.clone(), app.settings(), path.clone(), None) {
+        app.push_system(format!("Failed to resume session: {e}"));
+        return false;
+    }
+    if let Err(e) = stop_for_session_switch(runtime, plugins, provider).await {
+        app.push_system(format!("Cannot switch session: {e:#}"));
+        return false;
+    }
     match AgentRuntime::open_session_at(cwd, app.settings(), path, None) {
         Ok(mut next_rt) => {
             next_rt.compaction_model = saved_compact;
@@ -1746,18 +1759,37 @@ async fn switch_to_session_path(
             if let Some(text) = next_rt.session.torn_notice() {
                 app.push_system(text);
             }
-            let mut old = runtime.lock().await;
-            let _ = old.flush_plugin_entries();
-            let cancels = old.alarm_cancels.clone();
-            let _ = cancels.apply(&mut old.session);
-            *old = next_rt;
+            *runtime.lock().await = next_rt;
             true
         }
         Err(e) => {
+            let ctx = runtime.lock().await.plugin_session_context(provider);
+            plugins.start_session("resume", &ctx).await;
             app.push_system(format!("Failed to resume session: {e}"));
             false
         }
     }
+}
+
+async fn stop_for_session_switch(
+    runtime: &Arc<Mutex<AgentRuntime>>,
+    plugins: &Arc<crate::agent::plugins::PluginHost>,
+    provider: &str,
+) -> anyhow::Result<()> {
+    plugins
+        .shutdown_session("switch", std::time::Duration::from_millis(1_000))
+        .await;
+    let mut old = runtime.lock().await;
+    if let Err(e) = old.flush_plugin_entries() {
+        let ctx = old.plugin_session_context(provider);
+        drop(old);
+        // Keep the old host and its pending entries; do not hydrate over them.
+        plugins.start_session("resume", &ctx).await;
+        return Err(e.context("Failed to save plugin entries"));
+    }
+    let cancels = old.alarm_cancels.clone();
+    let _ = cancels.apply(&mut old.session);
+    Ok(())
 }
 
 fn reset_session_view(app: &mut AppState) {
@@ -1876,5 +1908,68 @@ pub(super) fn hydrate_blocks_from_session(app: &mut AppState, session: &SessionS
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    use crate::agent::session::SessionPayload;
+    use crate::provider::types::ChatMessage;
+
+    #[tokio::test]
+    async fn failed_flush_preserves_session_and_reopen_reads_shutdown_entries() {
+        if !std::path::Path::new("/usr/bin/python3").is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = crate::acp::tests::shutdown_plugin_fixture(dir.path());
+        let mut app = AppState::new(
+            dir.path().to_path_buf(),
+            ProviderKind::Codex,
+            "test".into(),
+            "gap: auto".into(),
+        );
+        let mut rt = AgentRuntime::new(dir.path().to_path_buf(), app.settings(), None).unwrap();
+        rt.session
+            .append(SessionPayload::Message {
+                message: ChatMessage::user("hello"),
+            })
+            .unwrap();
+        let path = rt.session.path.clone();
+        let plugins = Arc::new(crate::agent::plugins::PluginHost::with_root(
+            None,
+            crate::agent::plugins::PluginMode::Tui,
+            crate::agent::plugins::PluginOptions {
+                extra_paths: vec![plugin_dir],
+                disabled: false,
+            },
+            crate::agent::plugins::PluginUiSink::noop(),
+        ));
+        plugins
+            .start_session("startup", &rt.plugin_session_context("codex"))
+            .await;
+        assert_eq!(plugins.snapshots().len(), 1);
+        rt.plugins = Arc::clone(&plugins);
+        let runtime = Arc::new(Mutex::new(rt));
+
+        // An unwritable session path must abort the switch and keep pending entries.
+        runtime.lock().await.session.path = dir.path().to_path_buf();
+        assert!(
+            stop_for_session_switch(&runtime, &plugins, "codex")
+                .await
+                .is_err()
+        );
+        runtime.lock().await.session.path = path.clone();
+        assert!(switch_to_session_path(path.clone(), &mut app, &runtime, &plugins, "codex").await);
+        let rt = runtime.lock().await;
+        let count = rt.session.entries.iter().filter(|entry| matches!(&entry.payload,
+            SessionPayload::PluginEntry { plugin_id, kind, data, .. }
+                if plugin_id == "shutdown-test" && kind == "memo" && data["value"] == "from shutdown"
+        )).count();
+        assert_eq!(
+            count, 2,
+            "both failed and retried shutdown entries must survive reopen"
+        );
     }
 }

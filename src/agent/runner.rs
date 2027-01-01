@@ -677,11 +677,7 @@ impl AgentRuntime {
     }
 
     pub(crate) fn flush_plugin_entries(&mut self) -> Result<()> {
-        let pending = self.plugins.drain_pending_entries();
-        if !pending.is_empty() {
-            self.session.append_all(pending)?;
-        }
-        Ok(())
+        self.plugins.persist_batch(&mut self.session, Vec::new())
     }
 
     pub(crate) fn plugin_session_context(&self, provider: &str) -> super::plugins::SessionContext {
@@ -1485,9 +1481,8 @@ impl AgentRuntime {
             if pending_workers && output.tool_calls.is_empty() {
                 self.snapshot_worker_collection(&mut batch, false);
             }
-            batch.extend(self.plugins.drain_pending_entries());
             let started = Instant::now();
-            let saved = self.session.append_all(batch);
+            let saved = self.plugins.persist_batch(&mut self.session, batch);
             let _ = event_tx.send(AgentEvent::ExecutionTiming {
                 phase: "persistence",
                 tool_id: None,

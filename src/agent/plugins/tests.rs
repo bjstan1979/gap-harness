@@ -1,5 +1,47 @@
 use super::*;
 
+#[test]
+fn plugin_journal_retries_failed_batch_and_preserves_rpc_identity() {
+    use crate::agent::session::SessionStore;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("session.jsonl");
+    let mut session = SessionStore::open_at(path.clone()).unwrap();
+    let mut blocker = SessionStore::open_at(path.clone()).unwrap();
+    blocker.begin_write().unwrap();
+    let store = PluginEntryStore::default();
+    let first = store.append("p".into(), "memo".into(), json!(1));
+    let message = SessionPayload::Message {
+        message: ChatMessage::user("test"),
+    };
+    assert!(store.persist(&mut session, vec![message]).is_err());
+    drop(blocker);
+    let second = store.append("p".into(), "memo".into(), json!(2));
+    store.persist(&mut session, vec![]).unwrap();
+    store.persist(&mut session, vec![]).unwrap();
+    drop(session);
+    let mut reopened = SessionStore::open_at(path).unwrap();
+    store.push_next_turn("old session".into());
+    store.hydrate(&reopened.entries);
+    assert!(store.take_next_turn().is_empty());
+    assert_eq!(store.query("p", None, 10), [first, second]);
+    store.persist(&mut reopened, vec![]).unwrap();
+    assert_eq!(reopened.entries.len(), 2);
+}
+
+#[test]
+fn plugin_journal_accepts_legacy_rows() {
+    let legacy: SessionEntry = serde_json::from_value(json!({
+        "id":"e_1", "timestamp":"old", "type":"plugin_entry",
+        "plugin_id":"p", "kind":"memo", "data":1
+    }))
+    .unwrap();
+    let store = PluginEntryStore::default();
+    store.hydrate(&[legacy]);
+    let entry = store.query("p", None, 1).pop().unwrap();
+    assert_eq!(entry.id, "e_1");
+    assert_eq!(entry.timestamp, "old");
+}
+
 fn sample_ctx(dir: &Path) -> SessionContext {
     SessionContext {
         cwd: dir.to_path_buf(),
@@ -1216,16 +1258,14 @@ plugin.run()
             message: ChatMessage::user("hi"),
         })
         .unwrap();
-    let pending = host.drain_pending_entries();
-    assert_eq!(pending.len(), 1);
-    store.append_all(pending).unwrap();
+    host.persist_batch(&mut store, Vec::new()).unwrap();
 
     // Reopen session from disk: PluginEntry must survive persistence AND never enter LLM transcript!
     let reopened = crate::agent::session::SessionStore::open_at(session_path).unwrap();
     assert_eq!(reopened.transcript_messages().count(), 1);
     assert!(reopened.entries.iter().any(|e| matches!(
         &e.payload,
-        SessionPayload::PluginEntry { plugin_id, kind, data }
+        SessionPayload::PluginEntry { plugin_id, kind, data, .. }
             if plugin_id == "phase3-sdk" && kind == "memo" && data["v"] == "alpha"
     )));
 

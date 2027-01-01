@@ -341,6 +341,7 @@ pub async fn run_tui(
         flow = ui.submit(prompt).await;
     }
 
+    let loop_result: Result<()> = async {
     while flow == Flow::Continue {
         if dirty || title_dirty {
             let title = ui.title();
@@ -463,23 +464,35 @@ pub async fn run_tui(
         }
     }
 
+    Ok(())
+    }.await;
+
     // Cancel any open or queued plugin dialogs before shutdown so plugins do not block.
     ui.cancel_all_dialogs();
     // A running turn holds the runtime, possibly for hours. Stop it, give it a
     // moment to record that, and leave regardless.
     let _ = ui.cancel_tx.send(true);
-    let patience = Duration::from_millis(if flow == Flow::QuitNow { 0 } else { 3000 });
-    let exit_has_entries = match tokio::time::timeout(patience, ui.runtime.lock()).await {
-        Ok(mut rt) => {
-            let _ = rt.flush_plugin_entries();
-            let cancels = rt.alarm_cancels.clone();
-            let _ = cancels.apply(&mut rt.session);
-            !rt.session.entries.is_empty()
-        }
-        Err(_) => true,
-    };
     let plugin_drain = Duration::from_millis(if flow == Flow::QuitNow { 300 } else { 1500 });
     ui.plugins.shutdown_session("quit", plugin_drain).await;
+    let patience = Duration::from_millis(if flow == Flow::QuitNow { 0 } else { 3000 });
+    let (exit_has_entries, flush_result) =
+        match tokio::time::timeout(patience, ui.runtime.lock()).await {
+            Ok(mut rt) => {
+                let result = rt
+                    .flush_plugin_entries()
+                    .map_err(|e| e.context("Failed to save plugin entries on shutdown"));
+                let cancels = rt.alarm_cancels.clone();
+                let _ = cancels.apply(&mut rt.session);
+                (!rt.session.entries.is_empty(), result)
+            }
+            Err(_) if !ui.plugins.has_pending_entries() => (true, Ok(())),
+            Err(_) => (
+                true,
+                Err(anyhow::anyhow!(
+                    "Could not save plugin entries on shutdown: runtime is still busy"
+                )),
+            ),
+        };
     let alarms_left = ui.app.alarms.len();
     let exit_sid = ui.app.session_id;
     drop(screen);
@@ -498,7 +511,11 @@ pub async fn run_tui(
         }
     }
 
-    Ok(())
+    match (loop_result, flush_result) {
+        (Err(loop_err), Err(flush_err)) => Err(loop_err.context(format!("{flush_err:#}"))),
+        (Err(err), _) | (_, Err(err)) => Err(err),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 impl Frontend {

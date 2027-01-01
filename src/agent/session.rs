@@ -118,6 +118,11 @@ pub enum SessionPayload {
     },
     /// Plugin-persisted metadata/state; never enters LLM context, survives compaction and resume.
     PluginEntry {
+        // RPC identity is independent of the surrounding journal row (e_N).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_entry_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_timestamp: Option<String>,
         plugin_id: String,
         kind: String,
         data: serde_json::Value,

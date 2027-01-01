@@ -279,11 +279,11 @@ Requires `capabilities.ui` to include `"status"`.
 ### 5.4 Phase 3 Methods (Implemented — Persistence, Async Wake-up, Compaction/Context, SDK)
 
 - **Session Persistence** (`capabilities.session_entries: true`):
-  - `session/append_entry` (`{ kind, data }`, data ≤ 64 KiB) → persists `SessionPayload::PluginEntry { plugin_id, kind, data }` to the session JSONL (never enters LLM context, survives compaction & resume).
+  - `session/append_entry` (`{ kind, data }`, data ≤ 64 KiB) → queues a `PluginEntry` for the session JSONL (never enters LLM context, survives compaction & resume). The returned `id` and `timestamp` are preserved independently of the journal row identity. Acknowledgement means accepted in memory, not yet synced to disk. Failed writes retain pending entries for retry; shutdown hooks run before the final flush.
   - `session/get_entries` (`{ kind?, limit? }`) → returns plugin-owned entries from the active session (rehydrated automatically on startup and session switch).
 - **Async Wake-up** (`capabilities.send_message: true`):
   - `agent/send_message` (`{ content, deliver_as: "steer" | "follow_up" | "next_turn", trigger_turn?: bool }`):
-    - `"next_turn"` queues into the next user turn's `[Plugin context]` without interrupting or triggering.
+    - `"next_turn"` queues into the next user turn's `[Plugin context]` without interrupting or triggering. The queue survives a plugin reload but is discarded on session switch.
     - `"steer"` / `"follow_up"` wires into TUI `steer_tx` / `follow_up_queue` / idle `launch`, and wakes Headless `--stay` immediately when `trigger_turn: true`.
 - **Actionable Settle & Context / Compaction / Model Events**:
   - `event/turn_before_settle`: `{ turn_id, session_id, cwd, model, provider, final_text, continuation_count, continue, message }` → `{ continue?: bool, message?: string }` (hard capped at 3 continuations per turn).

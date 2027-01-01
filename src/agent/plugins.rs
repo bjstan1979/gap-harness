@@ -137,9 +137,14 @@ pub struct StoredPluginEntry {
 
 #[derive(Default)]
 pub(super) struct PluginEntryStore {
-    entries: Mutex<Vec<StoredPluginEntry>>,
-    pending_flush: Mutex<Vec<(String, String, Value)>>,
+    journal: Mutex<PluginJournal>,
     next_turn: Mutex<Vec<String>>,
+}
+
+#[derive(Default)]
+struct PluginJournal {
+    entries: Vec<StoredPluginEntry>,
+    committed: usize,
 }
 
 impl PluginEntryStore {
@@ -147,43 +152,43 @@ impl PluginEntryStore {
         let mut loaded = Vec::new();
         for e in session_entries {
             if let SessionPayload::PluginEntry {
+                plugin_entry_id,
+                plugin_timestamp,
                 plugin_id,
                 kind,
                 data,
             } = &e.payload
             {
                 loaded.push(StoredPluginEntry {
-                    id: e.id.clone(),
-                    timestamp: e.timestamp.clone(),
+                    id: plugin_entry_id.as_ref().unwrap_or(&e.id).clone(),
+                    timestamp: plugin_timestamp.as_ref().unwrap_or(&e.timestamp).clone(),
                     plugin_id: plugin_id.clone(),
                     kind: kind.clone(),
                     data: data.clone(),
                 });
             }
         }
-        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
-        self.pending_flush
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        *self.journal.lock().unwrap_or_else(|e| e.into_inner()) = PluginJournal {
+            committed: loaded.len(),
+            entries: loaded,
+        };
+        // Hydration starts a session; a same-session plugin reload skips this step.
+        self.take_next_turn();
     }
 
     pub(super) fn append(&self, plugin_id: String, kind: String, data: Value) -> StoredPluginEntry {
         let entry = StoredPluginEntry {
             id: uuid::Uuid::now_v7().to_string(),
             timestamp: chrono::Utc::now().to_rfc3339(),
-            plugin_id: plugin_id.clone(),
-            kind: kind.clone(),
-            data: data.clone(),
+            plugin_id,
+            kind,
+            data,
         };
-        self.entries
+        self.journal
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .entries
             .push(entry.clone());
-        self.pending_flush
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((plugin_id, kind, data));
         entry
     }
 
@@ -193,8 +198,9 @@ impl PluginEntryStore {
         kind: Option<&str>,
         limit: usize,
     ) -> Vec<StoredPluginEntry> {
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.journal.lock().unwrap_or_else(|e| e.into_inner());
         let matching: Vec<StoredPluginEntry> = guard
+            .entries
             .iter()
             .filter(|e| e.plugin_id == plugin_id && kind.is_none_or(|k| e.kind == k))
             .cloned()
@@ -203,16 +209,29 @@ impl PluginEntryStore {
         matching.into_iter().skip(skip).collect()
     }
 
-    pub(super) fn drain_pending(&self) -> Vec<SessionPayload> {
-        let mut guard = self.pending_flush.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .drain(..)
-            .map(|(plugin_id, kind, data)| SessionPayload::PluginEntry {
-                plugin_id,
-                kind,
-                data,
-            })
-            .collect()
+    fn persist(
+        &self,
+        session: &mut super::session::SessionStore,
+        mut batch: Vec<SessionPayload>,
+    ) -> Result<()> {
+        let mut journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+        if journal.committed == journal.entries.len() {
+            drop(journal);
+            return session.append_all(batch);
+        }
+        batch.extend(journal.entries[journal.committed..].iter().map(|entry| {
+            SessionPayload::PluginEntry {
+                plugin_entry_id: Some(entry.id.clone()),
+                plugin_timestamp: Some(entry.timestamp.clone()),
+                plugin_id: entry.plugin_id.clone(),
+                kind: entry.kind.clone(),
+                data: entry.data.clone(),
+            }
+        }));
+        // Only acknowledge the pending prefix after the entire batch is durable.
+        session.append_all(batch)?;
+        journal.committed = journal.entries.len();
+        Ok(())
     }
 
     pub(super) fn push_next_turn(&self, content: String) {
@@ -1390,8 +1409,21 @@ impl PluginHost {
         self.entry_store.hydrate(session_entries);
     }
 
-    pub fn drain_pending_entries(&self) -> Vec<SessionPayload> {
-        self.entry_store.drain_pending()
+    pub(crate) fn has_pending_entries(&self) -> bool {
+        let journal = self
+            .entry_store
+            .journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        journal.committed < journal.entries.len()
+    }
+
+    pub(super) fn persist_batch(
+        &self,
+        session: &mut super::session::SessionStore,
+        batch: Vec<SessionPayload>,
+    ) -> Result<()> {
+        self.entry_store.persist(session, batch)
     }
 
     pub fn enqueue_next_turn(&self, content: String) {

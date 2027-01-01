@@ -37,6 +37,23 @@ pub struct RunOptions {
 /// Returns the process exit code. With `stay` the process remains after a turn
 /// for as long as an alarm or a background job is going to wake the agent.
 pub async fn run(
+    runtime: AgentRuntime,
+    client: &ProviderClient,
+    start: Start,
+    options: RunOptions,
+) -> Result<i32> {
+    run_with_root(
+        crate::agent::plugins::root().ok(),
+        runtime,
+        client,
+        start,
+        options,
+    )
+    .await
+}
+
+async fn run_with_root(
+    root: Option<std::path::PathBuf>,
     mut runtime: AgentRuntime,
     client: &ProviderClient,
     start: Start,
@@ -67,7 +84,8 @@ pub async fn run(
         }
         _ => {}
     });
-    let plugins = Arc::new(crate::agent::plugins::PluginHost::new(
+    let plugins = Arc::new(crate::agent::plugins::PluginHost::with_root(
+        root,
         crate::agent::plugins::PluginMode::Headless,
         options.plugins,
         sink,
@@ -87,11 +105,17 @@ pub async fn run(
         wake_rx,
     )
     .await;
-    let _ = runtime.flush_plugin_entries();
     plugins
         .shutdown_session("quit", Duration::from_secs(5))
         .await;
-    code
+    let flush = runtime
+        .flush_plugin_entries()
+        .map_err(|e| e.context("Failed to save plugin entries on shutdown"));
+    match (code, flush) {
+        (Err(run_err), Err(flush_err)) => Err(run_err.context(format!("{flush_err:#}"))),
+        (Err(err), _) | (_, Err(err)) => Err(err),
+        (Ok(code), Ok(())) => Ok(code),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -664,6 +688,48 @@ fn print_done(
 mod tests {
     use super::*;
     use std::future::{pending, ready};
+
+    #[tokio::test]
+    async fn shutdown_entries_are_saved_and_write_errors_reported() {
+        if !std::path::Path::new("/usr/bin/python3").is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = crate::acp::tests::shutdown_plugin_fixture(dir.path());
+        let auth = crate::provider::auth_store::AuthStore::new(dir.path().join("auth.json"));
+        let client =
+            ProviderClient::new(crate::provider::types::ProviderKind::Codex, auth).unwrap();
+        let models = crate::model_default::ModelSettings::load(client.kind(), "test", None, None);
+        let options = || RunOptions {
+            json_mode: false,
+            result_only: false,
+            stay: false,
+            timeout_secs: None,
+            plugins: crate::agent::plugins::PluginOptions {
+                extra_paths: vec![plugin.clone()],
+                disabled: false,
+            },
+        };
+        let rt = AgentRuntime::new(dir.path().to_path_buf(), models.clone(), None).unwrap();
+        let path = rt.session.path.clone();
+        assert_eq!(
+            run_with_root(None, rt, &client, Start::Wait, options())
+                .await
+                .unwrap(),
+            0
+        );
+        let saved = crate::agent::session::SessionStore::open_at(path).unwrap();
+        assert!(saved.entries.iter().any(|e| matches!(&e.payload,
+            crate::agent::session::SessionPayload::PluginEntry { plugin_id, kind, .. }
+            if plugin_id == "shutdown-test" && kind == "memo"
+        )));
+        let mut rt = AgentRuntime::new(dir.path().to_path_buf(), models, None).unwrap();
+        rt.session.path = dir.path().to_path_buf();
+        let err = run_with_root(None, rt, &client, Start::Wait, options())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Failed to save plugin entries"));
+    }
 
     #[test]
     fn done_usage_aggregates_subagents_and_splits_breakdown() {

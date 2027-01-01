@@ -54,26 +54,33 @@ async fn load_runtime(
             entry.is_none_or(|s| s.cancel_tx.is_none()),
             "A prompt is running in this session. Cancel it before loading."
         );
-        entry.map(|s| Arc::clone(&s.runtime))
+        entry.map(|s| {
+            (
+                Arc::clone(&s.runtime),
+                s.settings.lock().unwrap().provider.kind(),
+            )
+        })
     };
     let Some(path) = path else {
         // An ACP session just created in this process may not have a log yet.
-        if let Some(runtime) = existing
+        if let Some((runtime, kind)) = existing
             && runtime.lock().await.session.entries.is_empty()
         {
+            stop_acp_session(&runtime, "switch", Some(kind.as_str())).await?;
             return Ok(runtime);
         }
         anyhow::bail!("Unknown sessionId: {sid}");
     };
     // Validate the replacement before touching the open session or its writer.
     let mut rt = AgentRuntime::open_session_at(cwd, models, path, None)?;
-    let already_open = match existing {
-        Some(runtime) => runtime.lock().await.session.path == rt.session.path,
-        None => false,
-    };
-    // An open session already received the initial goal when it was opened.
-    // Don't try to write it again while its old runtime still owns the lock.
-    if !already_open && initial_goal.is_some() {
+    if let Some((runtime, kind)) = existing {
+        if runtime.lock().await.session.path == rt.session.path {
+            stop_acp_session(&runtime, "switch", Some(kind.as_str())).await?;
+            // Keep the live store: it includes entries emitted during shutdown.
+            return Ok(runtime);
+        }
+    }
+    if initial_goal.is_some() {
         rt.set_goal(initial_goal)?;
     }
     Ok(Arc::new(Mutex::new(rt)))
@@ -284,10 +291,17 @@ pub async fn run_acp_server(
     // Bytes, not strings: a line that is not UTF-8 deserves an error reply and
     // must not end the server with every session in it.
     let mut lines = BufReader::new(stdin).split(b'\n');
+    let mut input_error = None;
 
     loop {
         let line = tokio::select! {
-            line = lines.next_segment() => line?,
+            line = lines.next_segment() => match line {
+                Ok(line) => line,
+                Err(e) => {
+                    input_error = Some(anyhow::Error::new(e).context("ACP input failed"));
+                    None
+                }
+            },
             _ = cancelled(&mut gone_rx) => None,
         };
         let Some(line) = line else { break };
@@ -769,24 +783,34 @@ pub async fn run_acp_server(
                 }
             }
             "session/close" => {
+                let mut close_error = None;
                 if let Some(sid) = params.get("sessionId").and_then(|v| v.as_str()) {
-                    if let Some(entry) = sessions.lock().await.remove(sid) {
-                        if let Some(ctx) = entry.cancel_tx {
+                    let entry = sessions.lock().await.remove(sid);
+                    if let Some(mut entry) = entry {
+                        if let Some(ctx) = &entry.cancel_tx {
                             let _ = ctx.send(true);
                         }
-                        let plugins = {
-                            let mut rt = entry.runtime.lock().await;
-                            let _ = rt.flush_plugin_entries();
-                            Arc::clone(&rt.plugins)
-                        };
-                        plugins
-                            .shutdown_session("quit", std::time::Duration::from_millis(1_500))
-                            .await;
+                        let kind = entry.settings.lock().unwrap().provider.kind();
+                        if let Err(e) =
+                            stop_acp_session(&entry.runtime, "quit", Some(kind.as_str())).await
+                        {
+                            close_error = Some(format!("{e:#}"));
+                            entry.cancel_tx = None;
+                            sessions.lock().await.insert(sid.to_owned(), entry);
+                        }
                     }
-                    crate::agent::mcp_hub::close_scope(sid).await;
+                    if close_error.is_none() {
+                        crate::agent::mcp_hub::close_scope(sid).await;
+                    }
                 }
                 if let Some(req_id) = id {
-                    send_result(&out_tx, req_id, json!({}));
+                    if let Some(error) = close_error {
+                        send_error(&out_tx, req_id, -32000, error);
+                    } else {
+                        send_result(&out_tx, req_id, json!({}));
+                    }
+                } else if let Some(error) = close_error {
+                    crate::headless::note(&error);
                 }
             }
             _ => {
@@ -806,10 +830,14 @@ pub async fn run_acp_server(
     // turns finish. Without a reader there is no one left to stop them.
     {
         let mut running = std::pin::pin!(futures::future::join_all(active_tasks));
-        let abandoned = tokio::select! {
-            _ = &mut running => false,
-            _ = cancelled(&mut gone_rx) => true,
-            _ = stdout_closed() => true,
+        let abandoned = if input_error.is_some() {
+            true
+        } else {
+            tokio::select! {
+                _ = &mut running => false,
+                _ = cancelled(&mut gone_rx) => true,
+                _ = stdout_closed() => true,
+            }
         };
         if abandoned {
             for session in sessions.lock().await.values() {
@@ -826,18 +854,42 @@ pub async fn run_acp_server(
         .drain()
         .map(|(_, s)| s.runtime)
         .collect();
+    let mut shutdown_error = None;
     for rt in remaining {
-        let plugins = {
-            let mut rt = rt.lock().await;
-            let _ = rt.flush_plugin_entries();
-            Arc::clone(&rt.plugins)
-        };
-        plugins
-            .shutdown_session("quit", std::time::Duration::from_millis(1_500))
-            .await;
+        if let Err(e) = stop_acp_session(&rt, "quit", None).await {
+            crate::headless::note(&format!("{e:#}"));
+            if shutdown_error.is_none() {
+                shutdown_error = Some(e);
+            }
+        }
     }
     drop(out_tx);
     let _ = writer_task.await;
+    match (input_error, shutdown_error) {
+        (Some(input), Some(shutdown)) => Err(input.context(format!("{shutdown:#}"))),
+        (Some(err), _) | (_, Some(err)) => Err(err),
+        (None, None) => Ok(()),
+    }
+}
+
+async fn stop_acp_session(
+    runtime: &Arc<Mutex<AgentRuntime>>,
+    reason: &str,
+    restart_provider: Option<&str>,
+) -> Result<()> {
+    let plugins = Arc::clone(&runtime.lock().await.plugins);
+    plugins
+        .shutdown_session(reason, std::time::Duration::from_millis(1_500))
+        .await;
+    let mut rt = runtime.lock().await;
+    if let Err(e) = rt.flush_plugin_entries() {
+        if let Some(provider) = restart_provider {
+            let ctx = rt.plugin_session_context(provider);
+            drop(rt);
+            plugins.start_session("resume", &ctx).await;
+        }
+        return Err(e.context("Failed to save plugin entries on shutdown"));
+    }
     Ok(())
 }
 
@@ -1166,8 +1218,95 @@ fn send_session_update(tx: &mpsc::UnboundedSender<String>, session_id: &str, upd
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn shutdown_plugin_fixture(root: &std::path::Path) -> PathBuf {
+        let plugin_dir = root.join("plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            plugin_dir.join("gap_plugin.py"),
+            include_str!("../plugins/sdk/gap_plugin.py"),
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.json"),
+            json!({
+                "id": "shutdown-test", "api_version": 2, "transport": "stdio",
+                "modes": ["acp", "tui", "headless"], "command": ["/usr/bin/python3", "-u", "plugin.py"],
+                "capabilities": {"events": ["session.shutdown"], "session_entries": true}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            plugin_dir.join("plugin.py"),
+            r#"
+from gap_plugin import GapPlugin
+plugin = GapPlugin("shutdown-test", "1")
+@plugin.on("session.shutdown")
+def on_shutdown(event):
+    plugin.append_entry("memo", {"value": "from shutdown"})
+    return {}
+plugin.run()
+"#,
+        )
+        .unwrap();
+        plugin_dir
+    }
+
+    #[tokio::test]
+    async fn reopening_same_session_flushes_shutdown_entries() {
+        if !std::path::Path::new("/usr/bin/python3").is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_dir = shutdown_plugin_fixture(dir.path());
+        let auth = AuthStore::new(dir.path().join("auth.json"));
+        let provider = Arc::new(ProviderClient::new(ProviderKind::Codex, auth).unwrap());
+        let settings = Settings::new(provider, "test".into(), None);
+        let models = settings.current.clone();
+        let mut rt = AgentRuntime::new(dir.path().to_path_buf(), models.clone(), None).unwrap();
+        rt.session
+            .append(crate::agent::session::SessionPayload::Message {
+                message: ChatMessage::user("hello"),
+            })
+            .unwrap();
+        let sid = rt.session.session_id.clone();
+        let path = rt.session.path.clone();
+        let plugins = Arc::new(crate::agent::plugins::PluginHost::with_root(
+            None,
+            crate::agent::plugins::PluginMode::Acp,
+            crate::agent::plugins::PluginOptions {
+                extra_paths: vec![plugin_dir],
+                disabled: false,
+            },
+            crate::agent::plugins::PluginUiSink::noop(),
+        ));
+        plugins
+            .start_session("startup", &rt.plugin_session_context("codex"))
+            .await;
+        assert_eq!(plugins.snapshots().len(), 1);
+        rt.plugins = plugins;
+        let runtime = Arc::new(Mutex::new(rt));
+        let sessions = Mutex::new(HashMap::from([(
+            sid.clone(),
+            AcpSession {
+                runtime: Arc::clone(&runtime),
+                cancel_tx: None,
+                settings: Arc::new(std::sync::Mutex::new(settings)),
+            },
+        )]));
+        let reopened = load_runtime(&sessions, dir.path().to_path_buf(), &sid, models, None)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&runtime, &reopened));
+        let disk = SessionStore::open_at(path).unwrap();
+        assert!(disk.entries.iter().any(|e| matches!(&e.payload,
+            crate::agent::session::SessionPayload::PluginEntry { plugin_id, kind, data, .. }
+            if plugin_id == "shutdown-test" && kind == "memo" && data["value"] == "from shutdown"
+        )));
+    }
 
     #[test]
     fn negotiates_initialize_and_extracts_prompt_blocks() {
