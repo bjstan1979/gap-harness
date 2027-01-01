@@ -367,9 +367,22 @@ fn linux_resources(lines: &mut Vec<String>) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn format_windows_platform_hint(shell: &str) -> String {
+    if shell == "Git Bash" {
+        format!(
+            "Shell: {shell} (MSYS2 /tmp and /c/... paths are not understood by native Windows python/node; use relative paths, $TEMP, or cygpath -w)."
+        )
+    } else {
+        format!("Shell: {shell}")
+    }
+}
+
 #[cfg(windows)]
 fn detect_platform_hint() -> Option<String> {
-    Some(format!("Shell: {}", crate::agent::shell_launch::name()))
+    Some(format_windows_platform_hint(
+        crate::agent::shell_launch::name(),
+    ))
 }
 
 #[cfg(not(windows))]
@@ -766,5 +779,16 @@ mod tests {
             env, before,
             "refresh_environment mutated frozen workspace snapshot"
         );
+    }
+
+    #[test]
+    fn windows_platform_hint_warns_msys_paths_only_for_git_bash() {
+        let git_bash = format_windows_platform_hint("Git Bash");
+        assert!(git_bash.contains("Shell: Git Bash"), "{git_bash}");
+        assert!(git_bash.contains("/tmp"), "{git_bash}");
+        assert!(git_bash.contains("$TEMP"), "{git_bash}");
+
+        let powershell = format_windows_platform_hint("PowerShell");
+        assert_eq!(powershell, "Shell: PowerShell");
     }
 }
