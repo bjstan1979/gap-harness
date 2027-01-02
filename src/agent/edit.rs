@@ -1,5 +1,7 @@
 pub(super) mod format;
 pub(super) mod gap;
+pub(super) mod generated;
+pub(crate) use generated::recover_targets;
 mod plan;
 pub(super) mod receipt;
 use anyhow::{Result, anyhow, bail};

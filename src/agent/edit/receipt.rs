@@ -30,22 +30,102 @@ pub(crate) fn project(items: &mut [(String, ChatMessage)]) {
 }
 
 fn receipt(content: &str, arguments: &str, id: &str) -> Option<String> {
+    if content.starts_with("[edit draft ") && content.contains("\n\nPatch review: ") {
+        let (preview, _) = content.split_once("\n\n=== ")?;
+        let recall = content
+            .lines()
+            .last()
+            .filter(|l| l.starts_with("[edit output recall:"))
+            .unwrap_or("");
+        if content.contains("[edit output archive unavailable") {
+            return None;
+        }
+        return Some(format!(
+            "{preview}\nDetails: history_ref({{\"entryId\":\"{id}\"}})\n{recall}"
+        ));
+    }
     // Never parse shell output as diff lines, even if it looks like a hunk.
-    let diff = if content.starts_with("Edits applied. Verification exit 0 (") {
+    let unknown = content.starts_with("Edits applied. Verification unknown (");
+    let detail = if unknown || content.starts_with("Edits applied. Verification exit 0 (") {
         crate::gap::evidence::split_verification(content)?.1
     } else if content.starts_with("Applied ") || content.starts_with("=== ") {
         content
     } else {
         return None;
     };
-    if diff.len() < 256
+    let prefix = &content[..content.len() - detail.len()];
+    let mut args: Value = serde_json::from_str(arguments).ok()?;
+    if !args.is_object() {
+        return None;
+    }
+    let diff = if let Some(rest) = detail.strip_prefix(super::generated::TARGETS) {
+        let (targets, body) = rest.split_once('\n')?;
+        args["files"] = serde_json::from_str(targets).ok()?;
+        body
+    } else {
+        detail
+    };
+    if let Some((header, _)) = diff.split_once('\n')
+        && header.starts_with("Applied batch of ")
+        && header.ends_with(" files.")
+        && let Some(recall) = diff
+            .lines()
+            .last()
+            .filter(|l| l.starts_with("[edit output recall:") && l.contains("edit-output:"))
+        && !diff.lines().any(|l| {
+            l.starts_with('[')
+                && !l.starts_with("[inline edit output truncated:")
+                && !l.starts_with("[edit output recall:")
+        })
+    {
+        return Some(format!(
+            "{}{header} Details: history_ref({{\"entryId\":\"{id}\"}})\n{recall}",
+            prefix
+        ));
+    }
+    let generated = args["patchFile"].is_string() || detail.starts_with(super::generated::TARGETS);
+    if let Some(files) = args["files"]
+        .as_array()
+        .filter(|f| f.len() >= 3 || generated)
+        && diff.len() >= 512
+        && diff.starts_with("=== ")
+        && !diff.contains("no-op skipped")
+        && !diff
+            .lines()
+            .any(|line| line.starts_with('[') && !line.starts_with("[line shift:"))
+        && diff
+            .lines()
+            .filter(|line| line.starts_with("Applied "))
+            .count()
+            == files.len()
+        && files
+            .iter()
+            .all(|f| f["path"].is_string() && (generated || f["edits"].is_array()))
+    {
+        let mut shifts = String::new();
+        let mut path = "";
+        for line in diff.lines() {
+            if line.starts_with("=== ") {
+                path = line;
+            }
+            if line.starts_with("[line shift:") {
+                shifts.push_str(&format!("{path} {line}\n"));
+            }
+        }
+        return Some(format!(
+            "{}{shifts}Applied changes to {} files. Details: history_ref({{\"entryId\":\"{id}\"}})",
+            prefix,
+            files.len()
+        ));
+    }
+    if unknown
+        || diff.len() < 256
         || diff.len() > crate::agent::shell::EDIT_PREVIEW_BYTES
         || diff.contains("edit-output:")
         || diff.lines().any(|line| line.starts_with('['))
     {
         return None;
     }
-    let args: Value = serde_json::from_str(arguments).ok()?;
     let files = args["files"]
         .as_array()
         .map(Vec::as_slice)
@@ -144,5 +224,41 @@ mod tests {
         }
         assert!(receipt(&full, "{}", "e_9").is_none());
         assert!(receipt(&full, &args.replace('x', "w"), "e_9").is_none());
+    }
+}
+
+#[cfg(test)]
+mod generated_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_verification_keeps_exact_output_and_replay_targets() {
+        let target = json!([{"path":"a.py"}]);
+        let diff = format!(
+            "{}{target}\n=== a.py ===\nApplied 1 edit(s) to a.py:\n@@ -1,1 +1,1 @@\n+   1 | {}\n",
+            super::super::generated::TARGETS,
+            "x".repeat(750)
+        );
+        let output = "检查\n=== fake ===\n[untrusted shell output]\n";
+        let full = crate::gap::evidence::verified_edit_output(false, None, output, &diff)
+            .replacen("exit 0", "unknown", 1);
+        let short = receipt(&full, r#"{"retry":"preview","dryRun":false}"#, "e_3").unwrap();
+        assert!(short.starts_with("Edits applied. Verification unknown ("));
+        let (actual, detail) = crate::gap::evidence::split_verification(&short).unwrap();
+        assert_eq!(actual, output);
+        assert!(detail.contains("history_ref") && !detail.contains("xxxx"));
+        let mut args = json!({"patchFile":"deleted.json"});
+        crate::agent::edit::recover_targets(&mut args, &full);
+        assert_eq!(args["files"], target);
+        assert!(receipt(&full.replace("unknown", "failed"), "{}", "e_3").is_none());
+        assert!(
+            receipt(
+                &format!("{full}[note: verify modified edited file(s)]"),
+                "{}",
+                "e_3"
+            )
+            .is_none()
+        );
     }
 }

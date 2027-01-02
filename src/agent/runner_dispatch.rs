@@ -534,7 +534,10 @@ fn classify_call(name: &str, args: &Value) -> WaveKind {
             WaveKind::Read
         }
         Tool::Undo if args["action"].as_str() == Some("list") => WaveKind::Read,
-        Tool::Edit if !args["verify"].is_null() => WaveKind::Exclusive,
+        Tool::Write if !args["sourceFile"].is_null() => WaveKind::Exclusive,
+        Tool::Edit if !args["verify"].is_null() || !args["patchFile"].is_null() => {
+            WaveKind::Exclusive
+        }
         Tool::Edit | Tool::Write => WaveKind::Write,
         Tool::Subagent if subagent_needs_exclusive(args) => WaveKind::Exclusive,
         Tool::Bash | Tool::BgTask | Tool::Subagent | Tool::McpCall | Tool::ScriptCall => {
@@ -636,6 +639,29 @@ fn plan_batch(
 ) -> (Vec<PreparedCall>, VecDeque<PreparedCall>) {
     let total = tool_calls.len();
     let (control_calls, mut data) = prepare_calls(tool_calls);
+    // Only generated preview commits can share a retry batch. Resolve all
+    // drafts first. Exclusive waves still recheck each base before writing.
+    if total > 1 && control_calls.is_empty() && data.iter().all(|item| item.tc.name == "edit") {
+        let mut ids = std::collections::HashSet::new();
+        let drafts: Option<Vec<_>> = data
+            .iter()
+            .map(|item| {
+                let args = item.parsed.as_ref().ok()?;
+                let id = args["retry"].as_str()?;
+                if !ids.insert(id) {
+                    return None;
+                }
+                crate::agent::edit_retry::patch_preview(entries, args)?.ok()
+            })
+            .collect();
+        if let Some(drafts) = drafts {
+            for (item, draft) in data.iter_mut().zip(drafts) {
+                item.kind = WaveKind::Exclusive;
+                item.parsed = Ok(draft);
+            }
+            return (control_calls, data);
+        }
+    }
     for item in &mut data {
         let Ok(request) = &item.parsed else { continue };
         if item.tc.name != Tool::Edit.name() || request["retry"].is_null() {
@@ -646,7 +672,7 @@ fn plan_batch(
             resolve(entries, request).map_err(|e| format!("{INVALID}{e}"))
         } else {
             Err(format!(
-                "{INVALID}Send one edit retry alone to revalidate the whole batch."
+                "{INVALID}Send one retry alone or batch only distinct patchFile previews with dryRun:false."
             ))
         };
         item.kind = item.parsed.as_ref().map_or(WaveKind::Exclusive, |args| {
@@ -1488,6 +1514,9 @@ impl AgentRuntime {
         let mut args = match item.parsed {
             Ok(v) => v,
             Err(msg) => {
+                if item.tc.name == Tool::Edit.name() {
+                    self.telemetry.record_edit_error(false);
+                }
                 let _ = event_tx.send(AgentEvent::ToolCallStart {
                     id: item.tc.id.clone(),
                     name: item.tc.name.clone(),
@@ -1773,7 +1802,20 @@ impl AgentRuntime {
         let verify =
             item.tc.name == Tool::Edit.name() && !out.is_error && args["verify"].is_string();
         if item.tc.name == Tool::Edit.name() {
+            // Keep resolved paths out of the bounded diff so truncation cannot
+            // lose evidence, even for long workspace paths.
+            let mut targets = String::new();
+            if !out.is_error
+                && out
+                    .content
+                    .starts_with(crate::agent::edit::generated::TARGETS)
+                && let Some(end) = out.content.find('\n')
+            {
+                crate::agent::edit::generated::recover_targets(&mut args, &out.content);
+                targets = out.content.drain(..=end).collect();
+            }
             crate::agent::shell::bound_edit_output(&self.session.path, &mut out.content).await;
+            out.content.insert_str(0, &targets);
         }
         time_finalization(event_tx, &item.tc.id, &mut self.session, |persist| {
             finalize_tool_result(
@@ -1854,7 +1896,15 @@ impl AgentRuntime {
                 let context =
                     crate::agent::edit::verify_context(&result.content, &self.cwd, &verify_targets);
                 if !context.is_empty() {
-                    out.content.insert_str(0, &context);
+                    let at = if out
+                        .content
+                        .starts_with(crate::agent::edit::generated::TARGETS)
+                    {
+                        out.content.find('\n').map_or(0, |pos| pos + 1)
+                    } else {
+                        0
+                    };
+                    out.content.insert_str(at, &context);
                 }
             }
             out.content = crate::gap::evidence::verified_edit_output(

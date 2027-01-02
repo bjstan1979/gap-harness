@@ -1,4 +1,5 @@
 use crate::agent::context_broker::ContextBroker;
+use crate::agent::edit::generated;
 use crate::agent::edit::{EditOp, EditPlan, FileViewTracker, lock_file, lock_read, plan_edits};
 use crate::agent::fs_tools::{exec_glob, exec_grep, exec_repo_map, extract_outline};
 use crate::agent::image::{detect_supported_image_mime, process_image};
@@ -809,7 +810,7 @@ fn check_preview(args: &Value, base: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-// Both JSON and Codex raw writes arrive here as a single path and literal body.
+// Generated artifacts are create-only and grant no model read coverage.
 fn exec_write(
     args: &Value,
     cwd: &Path,
@@ -822,17 +823,29 @@ fn exec_write(
     anyhow::ensure!(
         fields
             .keys()
-            .all(|k| matches!(k.as_str(), "path" | "content")),
-        "write accepts only path and content. Run verification separately with bash."
+            .all(|k| matches!(k.as_str(), "path" | "content" | "sourceFile")),
+        "write accepts path and either content or sourceFile. Run verification separately with bash."
     );
     let raw = args["path"]
         .as_str()
         .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
         .context("Invalid write path")?;
     validate_file_target_path(raw, "write")?;
-    let content = args["content"]
-        .as_str()
-        .context("write requires string content")?;
+    let source = args
+        .get("sourceFile")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            anyhow::ensure!(
+                args["content"].is_null(),
+                "Specify content or sourceFile, never both"
+            );
+            generated::load(cwd, v.as_str().context("Expected sourceFile path")?)
+        })
+        .transpose()?;
+    let content = source
+        .as_deref()
+        .or_else(|| args["content"].as_str())
+        .context("write requires string content or sourceFile")?;
     anyhow::ensure!(
         !content.contains('\0') && content.len() as u64 <= super::edit::MAX_EDIT_BYTES,
         "Content contains NUL bytes or exceeds write size limit"
@@ -851,15 +864,21 @@ fn exec_write(
         .unwrap_or_else(|e| e.into_inner())
         .snapshot(&path);
 
+    anyhow::ensure!(
+        source.is_none() || create,
+        "sourceFile requires a new target"
+    );
     let file = lock_file(&path)?;
     let (mut report, warning) = if create {
         require_new_file(&path)?;
         let warning =
             undo.write_and_record_locked(&path, content.as_bytes(), None, "create", &file)?;
-        views
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_created(&path, content.as_bytes());
+        let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
+        if source.is_some() {
+            guard.record_post_verify(&path, content.as_bytes());
+        } else {
+            guard.record_created(&path, content.as_bytes());
+        }
         (
             format!(
                 "Wrote {raw} ({} bytes, {} lines).",
@@ -905,6 +924,7 @@ fn exec_edit(
                 key.as_str(),
                 "path"
                     | "files"
+                    | "patchFile"
                     | "edits"
                     | "retry"
                     | "fixes"
@@ -950,12 +970,12 @@ fn exec_edit(
                 && args["verify_timeout_sec"].as_u64().is_some_and(|n| n > 0)),
         "verify_timeout_sec requires verify and a positive integer"
     );
-    if let Some(files_val) = args.get("files").filter(|v| !v.is_null()) {
+    if !args["files"].is_null() || !args["patchFile"].is_null() {
         anyhow::ensure!(
             ["path", "edits"].iter().all(|key| args[*key].is_null()),
             "use files or path, not both"
         );
-        return exec_edit_batch(args, files_val, dry_run, cwd, views, undo);
+        return exec_edit_batch(args, dry_run, cwd, views, undo);
     }
     let raw_path = args
         .get("path")
@@ -1030,20 +1050,50 @@ fn require_new_file(path: &Path) -> anyhow::Result<()> {
 
 fn exec_edit_batch(
     args: &Value,
-    files_val: &Value,
     dry_run: bool,
     cwd: &Path,
     views: &Arc<Mutex<FileViewTracker>>,
     undo: &Arc<Mutex<FileUndoStack>>,
 ) -> anyhow::Result<String> {
-    let entries = files_val
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("edit 'files' must be an array"))?;
+    let auto = args["files"].is_null();
+    let mut selected = Vec::new();
+    let mut bases = String::new();
+    let changes = if args["patchFile"].is_null() {
+        None
+    } else {
+        let text = generated::load(
+            cwd,
+            args["patchFile"]
+                .as_str()
+                .context("Expected patchFile path")?,
+        )?;
+        bases.push_str(&super::edit::sha256_hex(text.as_bytes()));
+        let mut changes = std::collections::HashMap::new();
+        for entry in serde_json::from_str::<Vec<generated::Entry>>(&text)
+            .context("Expected JSON array of {path,before,after}")?
+        {
+            if auto {
+                selected.push(serde_json::json!({"path":entry.path}));
+            }
+            anyhow::ensure!(
+                changes.insert(entry.path.clone(), entry).is_none(),
+                "Duplicate patchFile path"
+            );
+        }
+        Some(changes)
+    };
+    let entries = if auto {
+        &selected
+    } else {
+        args["files"]
+            .as_array()
+            .context("edit 'files' must be an array")?
+    };
     anyhow::ensure!(
-        !entries.is_empty() && entries.len() <= 20,
-        "edit 'files' must contain 1..=20 entries"
+        (1..=20).contains(&entries.len()),
+        "edit 'files' must contain 1..=20 entries. Split larger patches or select a subset via files."
     );
-
+    let mut review = generated::Review::default();
     enum BatchItem {
         Unchanged {
             raw_path: String,
@@ -1058,7 +1108,6 @@ fn exec_edit_batch(
     }
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::with_capacity(entries.len());
-    let mut bases = String::new();
     let mut prepare_file = |file_index: usize, entry: &Value| -> anyhow::Result<()> {
         let fields = entry
             .as_object()
@@ -1072,6 +1121,9 @@ fn exec_edit_batch(
         validate_file_target_path(&raw_path, "edit")?;
         let path = resolve_path(cwd, &raw_path);
         super::sandbox::check(&path)?;
+        if auto {
+            generated::check_target(cwd, &raw_path, &path)?;
+        }
         let key = super::edit::file_key(&path);
         // A missing suffix cannot be canonicalized. Compare it using the
         // same case convention as Windows write locks, even in previews.
@@ -1085,20 +1137,34 @@ fn exec_edit_batch(
             "Only path and edits belong in edit.files. Use write for content. Put verify or dryRun on edit, outside files"
         );
         bases.push_str(&format!("{}:{raw_path}:", raw_path.len()));
-        let edits = parse_edit_ops(&entry["edits"], file_index + 1).map_err(|e| e.at(&raw_path))?;
+
         let view = views
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .snapshot(&path);
-        let prepared = match plan_edits(
-            &path,
-            &edits,
-            dry_run,
-            view,
-            super::edit::format::edition(args, cwd, &path),
-        )
-        .map_err(|e| EditPreflight::problem(file_index + 1, &path, e).at(&raw_path))?
-        {
+        let plan = if let Some(changes) = &changes {
+            anyhow::ensure!(entry["edits"].is_null(), "Omit edits with patchFile");
+            let change = changes
+                .get(&raw_path)
+                .with_context(|| format!("Missing patchFile entry for {raw_path}"))?;
+            let plan = generated::plan(&path, change, view, dry_run)?;
+            if dry_run {
+                review.add(change, &plan);
+            }
+            plan
+        } else {
+            let edits =
+                parse_edit_ops(&entry["edits"], file_index + 1).map_err(|e| e.at(&raw_path))?;
+            plan_edits(
+                &path,
+                &edits,
+                dry_run,
+                view,
+                super::edit::format::edition(args, cwd, &path),
+            )
+            .map_err(|e| EditPreflight::problem(file_index + 1, &path, e).at(&raw_path))?
+        };
+        let prepared = match plan {
             EditPlan::Changed(edit) => edit,
             EditPlan::Unchanged { base } => {
                 // Preserve preview and race checks, but never publish or record an undo.
@@ -1160,6 +1226,9 @@ fn exec_edit_batch(
     let mut out_parts = Vec::with_capacity(items.len());
     let locks = if dry_run {
         out_parts.push(format!("Preview base: {base}"));
+        if changes.is_some() {
+            out_parts.push(review.summary());
+        }
         Vec::new()
     } else {
         // Use the original paths for filesystem operations, not comparison keys.
@@ -1188,6 +1257,7 @@ fn exec_edit_batch(
         }
         locks
     };
+    let mut applied = Vec::new();
     for item in items {
         match item {
             BatchItem::Unchanged { raw_path, .. } => {
@@ -1216,11 +1286,30 @@ fn exec_edit_batch(
                         prepared.diff.push_str(&format!("\n[note: {w}]"));
                     }
                 }
+                if auto && !dry_run {
+                    applied.push(serde_json::json!({"path":raw_path}));
+                }
                 out_parts.push(format!("=== {raw_path} ===\n{}", prepared.diff));
             }
         }
     }
-    Ok(out_parts.join("\n\n"))
+    let mut report = out_parts.join("\n\n");
+    // Stamp only complete successes before archival can hide a warning in the middle.
+    if !dry_run
+        && report.len() > super::shell::EDIT_PREVIEW_BYTES
+        && !report.contains("no-op skipped")
+        && !report.lines().any(|l| l.starts_with('['))
+        && (changes.is_some() || entries.len() >= 3)
+    {
+        report.insert_str(0, &format!("Applied batch of {} files.\n", entries.len()));
+    }
+    if auto && !dry_run {
+        report.insert_str(
+            0,
+            &format!("{}{}\n", generated::TARGETS, Value::Array(applied)),
+        );
+    }
+    Ok(report)
 }
 
 fn exec_undo(
@@ -1374,8 +1463,8 @@ mod tests {
 
     #[test]
     fn tool_definitions_stay_clean_ascii_and_compact() {
-        const TOTAL: usize = 18_000;
-        const EACH: usize = 4_000;
+        const TOTAL: usize = 27_000;
+        const EACH: usize = 6_000;
         let sizes: Vec<(String, usize)> = builtin_tool_specs()
             .iter()
             .map(|t| {

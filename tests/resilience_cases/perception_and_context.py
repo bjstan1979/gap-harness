@@ -657,3 +657,33 @@ def compacted_checks_are_reused_and_invalidated(lab):
     assert "Current" in last(5) and "Recent checks" not in last(6), last(6)
     assert "Stale" in last(7) and "explicit input changed" in last(7), last(7)
     assert "Unknown" in last(7) and "Recent checks" not in last(7), last(7)
+
+
+@case
+def exploration_recall_and_exact_repeat(lab):
+    rows = [f"batch {i} repeated long measurement counter = {i*7}" for i in range(250)]
+    rows[140] = "warning 140: different result"
+    (lab.wd / "rows").write_text("\n".join(rows) + "\n")
+    def recall():
+        result = lab.output()
+        assert "Sampled repetitive" in result and "warning 140" in result
+        assert rows[110] not in result and rows[-1] in result
+        ref, _ = json.JSONDecoder().raw_decode(result.split("history_ref(")[1])
+        return [call("history_ref", entryId=ref["entryId"], pattern="batch 110 "), DONE]
+    lab.run([[bash("cat rows"), DONE], recall, [bash("cat rows"), DONE],
+             [bash("cat rows", fullOutput=True), DONE], OK])
+    assert rows[110] in lab.output(body=2)
+    assert "Same " in lab.output(body=3) and "history_ref" in lab.output(body=3)
+    assert rows[110] in lab.output()
+    assert rows[110] in lab.log().read_text()
+    assert lab.output(index=0) == lab.output(body=1)
+
+
+@case
+def exploration_protects_signals(lab):
+    rows = [f"batch {i} repeated long measurement counter = {i*7}" for i in range(250)]
+    (lab.wd / "rows").write_text("\n".join(rows) + "\n")
+    lab.run([[bash("cat rows; exit 1"), DONE], [bash("cat rows; echo warning >&2"), DONE],
+             [bash("echo 'diff --git a/a b/a'; cat rows"), DONE], OK])
+    for i in range(3):
+        assert rows[110] in lab.output(index=i)

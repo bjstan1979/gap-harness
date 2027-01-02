@@ -6,8 +6,26 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 
 ## [Unreleased]
 
+### Added
+
+- Apply locally generated changes with `edit.patchFile` and import generated
+  reports into new files with `write.sourceFile`. Both support per-file undo.
+- Apply up to 20 workspace files directly from a patch manifest. Preview
+  grouped examples and unique changes with `dryRun`, then recall details
+  from history as needed.
+- Apply distinct generated patch previews in one request, including after
+  writing a report. Each patch rechecks its original files before writing.
+
 ### Changed
 
+- Long, repetitive foreground shell results now show representative rows
+  to the model. Use `history_ref` to retrieve omitted rows or `fullOutput`
+  to skip sampling. Repeated identical results link to the earlier entry.
+- Large successful edit batches send compact receipts to the model. Detailed
+  changes remain available through history. An unknown verification result
+  keeps its status and output while the successful edit summary stays compact.
+- The built-in tool definition budget increased by 50% to 27,000 characters
+  total and 6,000 per tool.
 - Inline edit checks now distinguish a failed command from a failed check,
   flag earlier nonzero steps observed in Bash, and report edit and verification
   errors separately in turn statistics.
@@ -15,6 +33,11 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
   Automatic context prioritizes files the parent read and named in the request.
 - Speech Bridge now stages a spoken summary through a tool and plays it only
   after the turn succeeds. Update the host and plugin together.
+
+### Fixed
+
+- Turn statistics count rejected edit retries and malformed edit arguments
+  even when the edit never reaches execution.
 
 ## [2.2.0] - 2027-01-01
 

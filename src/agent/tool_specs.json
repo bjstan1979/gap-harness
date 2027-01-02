@@ -207,8 +207,8 @@
     "description": "Create one UTF-8 file (empty allowed). Replace only small fully read files (<=120 lines or 400 if session-created, <=16 KiB); use edit for patches. Undo per file.",
     "parameters": {
       "type": "object",
-      "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-      "required": ["path", "content"],
+      "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "sourceFile":{"type":"string","description":"New target only. Import generated UTF-8 file instead of content."}},
+      "required": ["path"],
       "additionalProperties": false
     }
   },
@@ -219,8 +219,9 @@
       "type": "object",
       "properties": {
         "path": {"type": "string"},
+        "patchFile": {"type":"string","description":"For generated changes, have a script save JSON [{path,before,after}] with full UTF-8 texts locally. Omit files to apply all 1..20 workspace targets directly. Optional files:[{path}] selects a subset. Omit edits. Use dryRun:true for grouped samples and unique changes instead of printing a full diff, then retry with dryRun:false. Checks originals, preserves LF/CRLF and BOM."},
         "verify": {"type": "string", "description": "Post-edit shell (Bash pipefail). Failure keeps edits. Use &&. Omit with dryRun. Leading cargo fmt/rustfmt checks may autoformat numbered Rust edits only."},
-        "retry": {"type":"string","description":"Draft ID. For one failed operation send only retry and changed fields at top level, e.g. {\"retry\":\"id\",\"nearLine\":42}. Omit path/edits/files. Apply preview with dryRun:false."},
+        "retry": {"type":"string","description":"Draft ID. For one failed operation send only retry and changed fields at top level, e.g. {\"retry\":\"id\",\"nearLine\":42}. Omit path/edits/files. Apply preview with dryRun:false. Batch distinct patchFile retries together. Send other retries alone."},
         "oldText":{"type":"string"},"newText":{"type":"string"},"nearLine":{"type":"integer"},"replaceAll":{"type":"boolean"},
         "startLine":{"type":"integer"},"endLine":{"type":"integer"},"beforeLine":{"type":"integer","minimum":1},"afterLine":{"type":"integer"},"removeField":{"type":"string"},
         "fixes": {"type":"array","description":"Multiple corrections: 1-based file/op plus changed fields per item, e.g. [{file:2,op:3,endLine:42}]. Next op appends.","items":{"type":"object","properties":{"file":{"type":"integer"},"op":{"type":"integer"}},"additionalProperties":true,"required":["file","op"]}},
@@ -248,7 +249,7 @@
           "description": "Up to 20 existing files. Omit top-level path/edits.",
           "items": {
             "type": "object",
-            "required": ["path", "edits"],
+            "required": ["path"],
             "properties": {
               "path": {"type": "string"},
               "edits": {
@@ -296,6 +297,7 @@
       "properties": {
         "command": {"type": "string"},
         "cwd": {"type": "string"},
+        "fullOutput": {"type":"boolean","description":"Skip automatic sampling of repetitive foreground results. Normal output limits still apply."},
         "background": {"type": "boolean", "description": "True starts a managed job immediately."},
         "yield_ms": {"type": "integer", "minimum": 0, "maximum": 600000, "description": "Wait before returning a running bg_task ID. Default 10000 for trailing checks, builds, installs, transfers, curl and gh; otherwise 0 (stay foreground). Use 0 for dependencies. On yield continue independent work or bg_task wait; never restart."},
         "lifecycle": {

@@ -547,7 +547,7 @@ impl EvidenceTracker {
                         .find(|c| c.id == *tool_call_id && c.name == *tool_name)
                         && let Ok(args) = serde_json::from_str::<Value>(&call.arguments)
                     {
-                        let args = if tool_name == "edit" && !args["retry"].is_null() {
+                        let mut args = if tool_name == "edit" && !args["retry"].is_null() {
                             let Ok(resolved) =
                                 crate::agent::edit_retry::resolve(&entries[..index], &args)
                             else {
@@ -557,6 +557,9 @@ impl EvidenceTracker {
                         } else {
                             args
                         };
+                        if tool_name == "edit" {
+                            crate::agent::edit::recover_targets(&mut args, content);
+                        }
                         if tool_name == "edit"
                             && let Some(cmd) = args["verify"].as_str()
                             && let Some((output, _)) = split_verification(content)

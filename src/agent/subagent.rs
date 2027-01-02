@@ -1628,7 +1628,7 @@ fn collect_session_edited_paths(entries: &[crate::agent::session::SessionEntry])
                 let Ok(args) = serde_json::from_str::<Value>(&call.arguments) else {
                     continue;
                 };
-                let args = if !args["retry"].is_null() {
+                let mut args = if !args["retry"].is_null() {
                     let Ok(resolved) = crate::agent::edit_retry::resolve(&entries[..index], &args)
                     else {
                         continue;
@@ -1646,6 +1646,7 @@ fn collect_session_edited_paths(entries: &[crate::agent::session::SessionEntry])
                 if is_dry_run {
                     continue;
                 }
+                crate::agent::edit::generated::recover_targets(&mut args, content);
                 for p in crate::gap::evidence::write_edit_paths(&args) {
                     if !paths.iter().any(|existing| existing == p) {
                         paths.push(p.to_owned());

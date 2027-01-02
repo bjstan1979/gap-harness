@@ -64,7 +64,9 @@ const HOST_OS: &str = "Linux";
 
 const BASE_SYSTEM_PROMPT: &str = concat!(
     "Follow the user's scope and adapt the depth of investigation, implementation and verification to the task. ",
+    "For bulk exploration, print counts, exceptions and short representative samples. Save full data locally. Search prior results via history_ref before repeating scans. ",
     "Batch independent reads when helpful. Use `write` to create files and `edit` for incremental changes, preserving working code. ",
+    "For programmatic changes, generate a local edit.patchFile or import a generated report via write instead of echoing and retyping them. Omit files for a whole patch (up to 20 targets). Review via dryRun instead of printing diffs. Verify results. ",
     "Line edits need current line coverage. Newly created files and fully read files you edit stay covered unless changed externally or by verify. Shell output grants no coverage. Unique oldText needs no prior read. ",
     "Pass verify on edit to run your test or check command right after applying edits in the same turn. For one failed operation, send retry plus changed fields directly, or send a fresh edit. ",
     "Once the requested work and relevant checks are complete, finish. Reopen files or run further checks only to resolve a specific risk or unmet requirement. ",

@@ -141,6 +141,70 @@ fn expand_shortcut(request: &mut Value, id: &str, receipt: &str) -> Result<()> {
 // Recover the most recent draft, including any prior corrections, without
 // copying large generated files back into subsequent model requests.
 pub(crate) fn resolve(entries: &[SessionEntry], request: &Value) -> Result<Value> {
+    if let Some(draft) = patch_preview(entries, request) {
+        return draft;
+    }
+    resolve_latest(entries, request)
+}
+
+// A generated preview is bound to both manifest bytes and every target base.
+// Unlike a failed text edit it can survive sibling previews and a report write.
+// Resolve from the original receipt, never from the current manifest on disk.
+pub(super) fn patch_preview(entries: &[SessionEntry], request: &Value) -> Option<Result<Value>> {
+    let id = request["retry"].as_str().filter(|s| !s.is_empty())?;
+    if request["dryRun"] != false && request["dry_run"] != false {
+        return None;
+    }
+    for (index, entry) in entries.iter().enumerate().rev() {
+        let message = match &entry.payload {
+            SessionPayload::Message { message } => message,
+            SessionPayload::Compaction { .. } | SessionPayload::Run { .. } => break,
+            _ => continue,
+        };
+        match message {
+            ChatMessage::User { content, .. } if !super::runner::is_async_notice(content) => break,
+            ChatMessage::Tool {
+                tool_call_id,
+                tool_name,
+                content,
+                is_error,
+                ..
+            } if tool_name == "edit" => {
+                if content.starts_with(INVALID) {
+                    continue;
+                }
+                let args =
+                    super::session::receipt_args(&entries[..index], tool_name, tool_call_id)?;
+                if tool_call_id == id {
+                    if *is_error
+                        || !args["patchFile"].is_string()
+                        || !content.starts_with(&format!("{PREFIX}{id}] Preview only."))
+                    {
+                        return None;
+                    }
+                    return Some(resolve_latest(&entries[..=index], request));
+                }
+                if args["retry"] == id {
+                    return Some(Err(anyhow::anyhow!(
+                        "Patch preview already used. Preview again."
+                    )));
+                }
+                if args["patchFile"].is_null() && args["retry"].is_null() {
+                    break;
+                }
+            }
+            ChatMessage::Tool { tool_name, .. }
+                if tool_name != "write" && !super::tool::is_harmless(tool_name) =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn resolve_latest(entries: &[SessionEntry], request: &Value) -> Result<Value> {
     let mut pending = vec![request.clone()];
     let mut expected = None;
     let mut preview_base = None;
