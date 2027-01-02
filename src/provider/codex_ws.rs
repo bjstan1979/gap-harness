@@ -583,7 +583,7 @@ mod tests {
         let mut state = CodexStreamState::new("gpt-6.2-sol", super::super::write::offered(&frame));
         let (tx, _rx) = mpsc::unbounded_channel();
         let item = json!({"type":"custom_tool_call","id":"ctc_1","call_id":"call_1",
-            "name":"write","status":"completed","input":"*** File: x\nfirst\r\nlast"});
+            "name":"edit","status":"completed","input":"*** Begin Patch\n*** Add File: x\n+first\n+last\n*** End Patch\n"});
         state
             .handle_event(
                 &json!({"type":"response.output_item.done","item":item}),

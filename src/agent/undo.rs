@@ -241,6 +241,81 @@ impl FileUndoStack {
         Ok(note)
     }
 
+    /// Delete `path` under an already-held lock and record the previous bytes for undo.
+    pub(super) fn delete_and_record_locked(
+        &self,
+        path: &Path,
+        expected_base: Option<&str>,
+        tool: &'static str,
+        _file: &super::edit::WriteGuard,
+    ) -> Result<Option<String>> {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("Cannot inspect {}", path.display()))?;
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "Refusing to delete symlink or non-regular file: {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        let before_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode())
+        };
+        let mut before_bytes: Option<Vec<u8>> = None;
+        let mut note: Option<String> = None;
+        if meta.len() <= MAX_SNAPSHOT_BYTES as u64 {
+            let old = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
+            if let Some(base) = expected_base {
+                ensure!(
+                    sha256_hex(&old) == base,
+                    "File changed on disk before delete: {}",
+                    path.display()
+                );
+            }
+            before_bytes = Some(old);
+        } else {
+            if let Some(base) = expected_base {
+                let old =
+                    fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
+                ensure!(
+                    sha256_hex(&old) == base,
+                    "File changed on disk before delete: {}",
+                    path.display()
+                );
+            }
+            note = Some(format!(
+                "undo snapshot skipped (file exceeds {} MiB)",
+                MAX_SNAPSHOT_BYTES / (1024 * 1024)
+            ));
+        }
+
+        let target = super::sandbox::target(path, false)?;
+        fs::remove_file(&target.path)
+            .with_context(|| format!("Cannot delete {}", path.display()))?;
+
+        if note.is_none() {
+            let canonical = file_key(path);
+            let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+            let mut history = self.history();
+            history.next_id += 1;
+            let id = history.next_id;
+            history.entries.push_back(Arc::new(UndoEntry {
+                id,
+                path: canonical,
+                tool,
+                before: before_bytes,
+                #[cfg(unix)]
+                before_mode,
+                after_hash: String::new(),
+                timestamp,
+            }));
+            while history.entries.len() > MAX_UNDO_ENTRIES {
+                history.entries.pop_front();
+            }
+        }
+        Ok(note)
+    }
+
     pub fn list(&self) -> Vec<UndoSummary> {
         self.history()
             .entries
@@ -363,14 +438,37 @@ impl FileUndoStack {
                 let current = match simulated.insert(&entry.path, entry.before.as_deref()) {
                     Some(bytes) => bytes.map(sha256_hex),
                     None => {
-                        ensure!(
-                            fs::symlink_metadata(&entry.path).is_ok_and(|m| m.is_file()),
-                            "Cannot verify {} before undo (missing or not a regular file; pass force=true to restore anyway)",
-                            entry.path.display()
-                        );
-                        Some(sha256_hex(&fs::read(&entry.path).with_context(|| {
-                        format!("Cannot verify {} before undo (file missing or unreadable; pass force=true to restore anyway)", entry.path.display())
-                    })?))
+                        if entry.after_hash.is_empty() {
+                            match fs::symlink_metadata(&entry.path) {
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                    Some(String::new())
+                                }
+                                Ok(_) => bail!(
+                                    "{} reappeared after delete; pass force=true to overwrite with the earlier snapshot",
+                                    entry.path.display()
+                                ),
+                                Err(err) => {
+                                    return Err(err).with_context(|| {
+                                        format!(
+                                            "Cannot verify {} before undo",
+                                            entry.path.display()
+                                        )
+                                    });
+                                }
+                            }
+                        } else {
+                            ensure!(
+                                fs::symlink_metadata(&entry.path).is_ok_and(|m| m.is_file()),
+                                "Cannot verify {} before undo (missing or not a regular file; pass force=true to restore anyway)",
+                                entry.path.display()
+                            );
+                            Some(sha256_hex(&fs::read(&entry.path).with_context(|| {
+                                format!(
+                                    "Cannot verify {} before undo (file missing or unreadable; pass force=true to restore anyway)",
+                                    entry.path.display()
+                                )
+                            })?))
+                        }
                     }
                 };
                 ensure!(

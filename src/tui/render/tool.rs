@@ -216,7 +216,14 @@ fn tool_icon(name: &str) -> &'static str {
 }
 
 fn edit_label(args: &Value) -> String {
-    let mut label = if let Some(files) = args["files"].as_array() {
+    let mut label = if let Some(patch) = args["patch"].as_str() {
+        let paths = crate::agent::edit::patch::extract_paths(patch);
+        match paths.as_slice() {
+            [] => "patch".to_owned(),
+            [single] => one_line(single),
+            many => format!("{} files", many.len()),
+        }
+    } else if let Some(files) = args["files"].as_array() {
         format!("{} files", files.len())
     } else {
         one_line(args["path"].as_str().unwrap_or_default())

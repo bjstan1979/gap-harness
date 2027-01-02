@@ -2,6 +2,7 @@ pub(super) mod format;
 pub(super) mod gap;
 pub(super) mod generated;
 pub(crate) use generated::recover_targets;
+pub(crate) mod patch;
 mod plan;
 pub(super) mod receipt;
 use anyhow::{Result, anyhow, bail};
@@ -158,6 +159,10 @@ impl FileViewTracker {
                 ranges: Vec::new(),
             },
         );
+    }
+
+    pub(super) fn invalidate(&mut self, path: &Path) {
+        self.views.remove(&file_key(path));
     }
 
     fn insert_snapshot(&mut self, path: &Path, view: FileView) {

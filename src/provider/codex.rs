@@ -13,7 +13,7 @@ use catalog::{
 };
 #[path = "codex_efforts.rs"]
 mod efforts;
-pub use catalog::{context_window_for, list_codex_models};
+pub use catalog::{cap_context_window, context_window_for, list_codex_models};
 pub use efforts::thinking_levels;
 #[path = "codex_timing.rs"]
 mod timing;
@@ -464,7 +464,7 @@ impl CodexProvider {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(slug)
                 .to_owned();
-            let context_window = item
+            let raw_context_window = item
                 .get("context_window")
                 .or_else(|| item.get("max_context_tokens"))
                 .and_then(Value::as_u64)
@@ -472,6 +472,7 @@ impl CodexProvider {
                 .map(|v| v as usize)
                 .or_else(|| context_window_for(slug))
                 .unwrap_or(272_000);
+            let context_window = cap_context_window(slug, raw_context_window);
             let max_output_tokens = item
                 .get("max_output_tokens")
                 .and_then(Value::as_u64)
@@ -771,15 +772,35 @@ impl CodexProvider {
 
         // Fresh per-attempt client request ID on HTTP SSE so retries do not collide
         // with a stuck upstream request while keeping `session-id` stable for cache routing.
+        let encoding = codex_body_encoding(&url);
+        let send_post = |c: &OAuthEntry, req_id: &str, payload: &Value, enc: CodexBodyEncoding| {
+            let http = self.http.clone();
+            let url = url.clone();
+            let headers_res = build_headers(c, req_id);
+            let encoded_res = encode_codex_request_body(payload, enc);
+            async move {
+                let mut headers = headers_res?;
+                let (bytes, content_encoding) = encoded_res?;
+                if let Some(ce) = content_encoding {
+                    headers.insert("content-encoding", HeaderValue::from_static(ce));
+                }
+                Ok::<reqwest::Response, anyhow::Error>(
+                    http.post(&url).headers(headers).body(bytes).send().await?,
+                )
+            }
+        };
+
         let sse_req_id = uuid::Uuid::now_v7().to_string();
         let timing = timing::start(timing::ping_enabled());
-        let mut resp = self
-            .http
-            .post(&url)
-            .headers(build_headers(&cred, &sse_req_id)?)
-            .json(&body)
-            .send()
-            .await?;
+        let mut active_encoding = encoding;
+        let mut resp = send_post(&cred, &sse_req_id, &body, active_encoding).await?;
+
+        // Fallback to uncompressed JSON if an upstream proxy rejects Content-Encoding: zstd.
+        if active_encoding == CodexBodyEncoding::Zstd && resp.status().as_u16() == 415 {
+            active_encoding = CodexBodyEncoding::None;
+            let retry_req_id = uuid::Uuid::now_v7().to_string();
+            resp = send_post(&cred, &retry_req_id, &body, active_encoding).await?;
+        }
 
         // 401/403 mid-flight single token refresh + retry
         if matches!(resp.status().as_u16(), 401 | 403) && !cred.refresh.is_empty() {
@@ -794,13 +815,7 @@ impl CodexProvider {
                 Ok(next) => {
                     cred = next;
                     let retry_req_id = uuid::Uuid::now_v7().to_string();
-                    resp = self
-                        .http
-                        .post(&url)
-                        .headers(build_headers(&cred, &retry_req_id)?)
-                        .json(&body)
-                        .send()
-                        .await?;
+                    resp = send_post(&cred, &retry_req_id, &body, active_encoding).await?;
                 }
                 Err(e) if super::retryable(&e) => return Err(e),
                 Err(_) => {}
@@ -818,13 +833,7 @@ impl CodexProvider {
                 fields.remove("max_output_tokens");
             }
             let retry_req_id = uuid::Uuid::now_v7().to_string();
-            resp = self
-                .http
-                .post(&url)
-                .headers(build_headers(&cred, &retry_req_id)?)
-                .json(&body)
-                .send()
-                .await?;
+            resp = send_post(&cred, &retry_req_id, &body, active_encoding).await?;
         }
 
         if resp.status().as_u16() == 400 && body.pointer("/text/verbosity").is_some() {
@@ -843,6 +852,54 @@ impl CodexProvider {
         let _ =
             parse_responses_sse_stream(&req.model, resp, tx, timing, write::offered(&body)).await?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexBodyEncoding {
+    Zstd,
+    None,
+}
+
+fn codex_body_encoding(url: &str) -> CodexBodyEncoding {
+    if let Ok(raw) = std::env::var("GAP_CODEX_ENCODING") {
+        return match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "0" | "false" | "identity" => CodexBodyEncoding::None,
+            _ => CodexBodyEncoding::Zstd,
+        };
+    }
+    if is_loopback_http(url) {
+        CodexBodyEncoding::None
+    } else {
+        CodexBodyEncoding::Zstd
+    }
+}
+
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split('@').next_back().unwrap_or(host);
+    let host = if host.starts_with('[') {
+        host.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn encode_codex_request_body(
+    body: &Value,
+    encoding: CodexBodyEncoding,
+) -> Result<(Vec<u8>, Option<&'static str>)> {
+    let json_bytes = serde_json::to_vec(body)?;
+    match encoding {
+        CodexBodyEncoding::Zstd => match zstd::bulk::compress(&json_bytes, 3) {
+            Ok(compressed) => Ok((compressed, Some("zstd"))),
+            Err(_) => Ok((json_bytes, None)),
+        },
+        CodexBodyEncoding::None => Ok((json_bytes, None)),
     }
 }
 
@@ -1206,15 +1263,42 @@ mod tests {
         let merged =
             merge_codex_catalogs(builtin_codex_models(), Some(&newer_store), Some(&config));
         assert_eq!(merged[0].id, "gpt-6.4-nova");
-        assert_eq!(merged[0].context_window, 750_000);
+        assert_eq!(
+            merged[0].context_window, 500_000,
+            "gpt-6.1+ models must be capped at 500k"
+        );
         assert_eq!(
             merged
                 .iter()
                 .find(|m| m.id == "gpt-6.3-astra")
                 .unwrap()
                 .context_window,
-            500_000
+            272_000,
+            "-astra models must be capped at 272k"
         );
+        assert_eq!(cap_context_window("gpt-6.1-sol", 1_000_000), 500_000);
+        assert_eq!(cap_context_window("gpt-6.2-astra", 500_000), 272_000);
+        assert_eq!(cap_context_window("gpt-6-sol", 500_000), 272_000);
+        assert_eq!(cap_context_window("gpt-5.3-codex-spark", 128_000), 128_000);
+    }
+
+    #[test]
+    fn codex_oauth_body_encoding_defaults_to_zstd_and_roundtrips() {
+        assert_eq!(
+            codex_body_encoding("https://chatgpt.com/backend-api/codex/responses"),
+            CodexBodyEncoding::Zstd
+        );
+        assert_eq!(
+            codex_body_encoding("http://127.0.0.1:8080/codex/responses"),
+            CodexBodyEncoding::None
+        );
+        let payload = json!({"model": "gpt-6.2-sol", "input": [{"role": "user", "content": "hi"}]});
+        let (compressed, enc) =
+            encode_codex_request_body(&payload, CodexBodyEncoding::Zstd).unwrap();
+        assert_eq!(enc, Some("zstd"));
+        let raw = zstd::bulk::decompress(&compressed, 64 * 1024).unwrap();
+        let decoded: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded, payload);
     }
 
     #[test]
@@ -1253,10 +1337,16 @@ mod tests {
             max_tokens: None, reasoning_effort: None,
         };
         let body = build_codex_responses_body(&req);
-        for (i, tool) in req.tools.iter().enumerate() {
-            assert_eq!(body["tools"][i]["strict"], false);
-            assert_eq!(body["tools"][i]["parameters"], tool.parameters);
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+        for (wire, name) in tools.iter().zip(["read", "bash", "other"]) {
+            assert_eq!(wire["type"], "function");
+            assert_eq!(wire["name"], name);
+            assert_eq!(wire["strict"], false);
+            assert_eq!(wire["parameters"], req.tools[0].parameters);
         }
+        assert_eq!(tools[3]["type"], "custom");
+        assert_eq!(tools[3]["name"], "edit");
     }
 
     #[test]

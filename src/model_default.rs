@@ -46,12 +46,17 @@ impl ModelDefault {
         // Ctrl+S snapshots the advertised size. Prefer the current catalog when
         // a provider upgrades or reduces the window behind the same model ID.
         match provider {
-            ProviderKind::Codex => crate::provider::codex::context_window_for(model),
-            ProviderKind::CodeBuddy => crate::provider::codebuddy::context_window_for(model),
-            ProviderKind::Custom => return custom::context_window(model, saved),
+            ProviderKind::Codex => {
+                let raw = crate::provider::codex::context_window_for(model)
+                    .or(saved)
+                    .unwrap_or_else(|| provider.default_context_window());
+                crate::provider::codex::cap_context_window(model, raw)
+            }
+            ProviderKind::CodeBuddy => crate::provider::codebuddy::context_window_for(model)
+                .or(saved)
+                .unwrap_or_else(|| provider.default_context_window()),
+            ProviderKind::Custom => custom::context_window(model, saved),
         }
-        .or(saved)
-        .unwrap_or_else(|| provider.default_context_window())
     }
 
     fn path() -> Result<PathBuf> {

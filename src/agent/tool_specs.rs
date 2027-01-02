@@ -38,13 +38,17 @@ mod tests {
         let edit = specs.iter().find(|t| t.name == "edit").unwrap();
         let edit_json = serde_json::to_string(&edit.parameters["properties"]).unwrap();
         assert!(
+            edit_json.find("\"path\"").unwrap() < edit_json.find("\"content\"").unwrap(),
+            "edit schema must emit path before content: {edit_json}"
+        );
+        assert!(
             edit_json.find("\"path\"").unwrap() < edit_json.find("\"edits\"").unwrap(),
             "edit schema must emit path before edits: {edit_json}"
         );
-        assert!(!edit_json.contains("\"content\""));
-        let write = specs.iter().find(|t| t.name == "write").unwrap();
-        let json = write.parameters["properties"].to_string();
-        assert!(json.find("\"path\"").unwrap() < json.find("\"content\"").unwrap());
+        assert!(
+            specs.iter().all(|t| t.name != "write"),
+            "write must be unified into edit"
+        );
     }
 
     #[test]

@@ -139,21 +139,9 @@ tools! {
         icon: "⚙",
         acp_kind: "search",
     }
-    Write = "write" {
-        tier: Resident,
-        capability: "create a file or rewrite a small fully read file",
-        companion: None,
-        effect: Change,
-        on_cancel: Finish,
-        speculative: false,
-        explore: true,
-        worker: true,
-        icon: "＋",
-        acp_kind: "edit",
-    }
     Edit = "edit" {
         tier: Resident,
-        capability: "patch existing files, optionally run verification",
+        capability: "create or patch UTF-8 files (single or batch), optionally run verification",
         companion: None,
         effect: Change,
         on_cancel: Finish,
@@ -401,7 +389,7 @@ mod tests {
                 "{tool:?}"
             );
         }
-        assert_eq!(Tool::parse("write"), Some(Tool::Write));
-        assert!(!is_harmless("write"));
+        assert_eq!(Tool::parse("edit"), Some(Tool::Edit));
+        assert!(!is_harmless("edit"));
     }
 }

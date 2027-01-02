@@ -5,6 +5,53 @@ use serde_json::Value;
 /// Entries in `~/.pi/agent/models-store.json` newer than this override baseline metadata.
 pub(super) const BUILTIN_CATALOG_MS: u64 = 1_796_947_200_000;
 
+const CODEX_CAP_272K: usize = 272_000;
+const CODEX_CAP_500K: usize = 500_000;
+
+/// Enforce Codex OAuth context window caps (matching OpenCode's OpenAIContextCapsPlugin):
+/// - `*-astra*` models -> 272k
+/// - `gpt-6.1+` (major > 6 or major == 6 && minor >= 1) -> 500k
+/// - older `gpt-*` (<= 6.0) -> 272k
+/// - non-`gpt-*` Codex models -> 500k
+pub fn codex_context_cap(model_id: &str) -> usize {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let after_gpt = if let Some(rest) = lower.strip_prefix("gpt-") {
+        Some(rest)
+    } else if let Some(pos) = lower.find("/gpt-") {
+        Some(&lower[pos + 5..])
+    } else {
+        lower.find(".gpt-").map(|pos| &lower[pos + 5..])
+    };
+    let Some(rest) = after_gpt else {
+        return CODEX_CAP_500K;
+    };
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return CODEX_CAP_500K;
+    }
+    if lower.contains("-astra") {
+        return CODEX_CAP_272K;
+    }
+    let major: u32 = rest[..digits_len].parse().unwrap_or(0);
+    let minor: u32 = rest[digits_len..]
+        .strip_prefix('.')
+        .map(|s| {
+            let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+            s[..n].parse().unwrap_or(0)
+        })
+        .unwrap_or(0);
+    if major > 6 || (major == 6 && minor >= 1) {
+        CODEX_CAP_500K
+    } else {
+        CODEX_CAP_272K
+    }
+}
+
+pub fn cap_context_window(model_id: &str, window: usize) -> usize {
+    let cap = codex_context_cap(model_id);
+    if window == 0 { cap } else { window.min(cap) }
+}
+
 fn codex_model(id: &str, name: &str, context_window: usize) -> ModelInfo {
     ModelInfo {
         id: id.into(),
@@ -173,6 +220,9 @@ pub(super) fn merge_codex_catalogs(
                 }
             }
         }
+    }
+    for m in &mut models {
+        m.context_window = cap_context_window(&m.id, m.context_window);
     }
     models
 }

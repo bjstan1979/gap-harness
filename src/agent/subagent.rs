@@ -112,17 +112,26 @@ pub(crate) fn format_subagent_tool_action(name: &str, args: &Value) -> String {
                 _ => path,
             }
         }
-        Tool::Write => short_path_label(text("path")),
-        Tool::Edit => match args.get("files").and_then(Value::as_array) {
-            Some(files) => match files.as_slice() {
-                [file] if file["path"].is_string() => {
-                    short_path_label(file["path"].as_str().unwrap_or_default())
+        Tool::Edit => {
+            if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+                match crate::agent::edit::patch::extract_paths(patch).as_slice() {
+                    [] => "patch".into(),
+                    [single] => short_path_label(single),
+                    many => format!("{} files", many.len()),
                 }
-                files => format!("{} files", files.len()),
-            },
-            None if args.get("retry").is_some_and(Value::is_string) => "retry".into(),
-            None => short_path_label(text("path")),
-        },
+            } else {
+                match args.get("files").and_then(Value::as_array) {
+                    Some(files) => match files.as_slice() {
+                        [file] if file["path"].is_string() => {
+                            short_path_label(file["path"].as_str().unwrap_or_default())
+                        }
+                        files => format!("{} files", files.len()),
+                    },
+                    None if args.get("retry").is_some_and(Value::is_string) => "retry".into(),
+                    None => short_path_label(text("path")),
+                }
+            }
+        }
         Tool::Bash => compact_clip(text("command"), 56),
         Tool::Grep => {
             let pattern = compact_clip(text("pattern"), 32);
@@ -3068,7 +3077,6 @@ mod tests {
                 "glob",
                 "grep",
                 "repo_map",
-                "write",
                 "edit",
                 "bash",
                 "bg_task",

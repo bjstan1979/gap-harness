@@ -553,8 +553,8 @@ fn classify_call(name: &str, args: &Value) -> WaveKind {
             WaveKind::Read
         }
         Tool::Undo if args["action"].as_str() == Some("list") => WaveKind::Read,
-        Tool::Write if !args["sourceFile"].is_null() => WaveKind::Exclusive,
-        Tool::Edit | Tool::Write => WaveKind::Write,
+        Tool::Edit if !args["sourceFile"].is_null() => WaveKind::Exclusive,
+        Tool::Edit => WaveKind::Write,
         Tool::Subagent if subagent_needs_exclusive(args) => WaveKind::Exclusive,
         Tool::Bash | Tool::BgTask | Tool::Subagent | Tool::McpCall | Tool::ScriptCall => {
             WaveKind::Exec
@@ -602,7 +602,12 @@ impl PreparedCall {
                     },
                     None => None,
                 };
-                let raw_targets: Vec<String> = if let Some(arr) = args["files"].as_array() {
+                let raw_targets: Vec<String> = if let Some(patch_text) = args["patch"].as_str() {
+                    crate::agent::edit::patch::extract_paths(patch_text)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect()
+                } else if let Some(arr) = args["files"].as_array() {
                     let mut out = Vec::with_capacity(arr.len());
                     for entry in arr {
                         let Some(raw) = entry["path"].as_str().filter(|s| !s.trim().is_empty())
@@ -642,11 +647,11 @@ impl PreparedCall {
                     manifest: scoped_manifest,
                 }
             }
-            Tool::Read | Tool::Write => {
+            Tool::Read => {
                 self.target(cwd)
                     .and_then(|p| scoped_path(&p))
                     .map_or(Access::Unknown, |path| {
-                        if tool == Tool::Read && path.is_dir() {
+                        if path.is_dir() {
                             Access::Tree(path)
                         } else {
                             Access::File(path)
@@ -2260,7 +2265,7 @@ mod tests {
             vec![
                 tc(
                     "ignore",
-                    "write",
+                    "edit",
                     r#"{"path":".gitignore","content":"src/"}"#,
                 ),
                 tc("list", "read", r#"{"path":"src"}"#),
@@ -2278,19 +2283,19 @@ mod tests {
             tc("grep", "grep", r#"{"path":"src","pattern":"marker"}"#),
             tc(
                 "independent",
-                "write",
+                "edit",
                 r#"{"path":"output.txt","content":"x"}"#,
             ),
             tc("read", "read", r#"{"path":"input.txt"}"#),
-            tc("inside", "write", r#"{"path":"src/new.txt","content":"x"}"#),
+            tc("inside", "edit", r#"{"path":"src/new.txt","content":"x"}"#),
             tc(
                 "ignore",
-                "write",
+                "edit",
                 r#"{"path":".gitignore","content":"src/"}"#,
             ),
             tc("glob", "glob", r#"{"path":"src","pattern":"*"}"#),
             tc("shell", "bash", r#"{"command":"git status"}"#),
-            tc("after", "write", r#"{"path":"other.txt","content":"x"}"#),
+            tc("after", "edit", r#"{"path":"other.txt","content":"x"}"#),
             tc("unknown", "mcp_call", "{}"),
             tc("last", "read", r#"{"path":"input.txt"}"#),
         ];
@@ -2321,7 +2326,7 @@ mod tests {
         std::os::unix::fs::symlink("real", cwd.join("alias")).unwrap();
         let (_, waves) = partition_waves(
             vec![
-                tc("write", "write", r#"{"path":"alias/new","content":"x"}"#),
+                tc("write", "edit", r#"{"path":"alias/new","content":"x"}"#),
                 tc("read", "read", r#"{"path":"real/new"}"#),
             ],
             cwd,
@@ -2365,7 +2370,7 @@ mod tests {
             tc("before", "read", r#"{"path":"input.txt"}"#),
             tc(
                 "write",
-                "write",
+                "edit",
                 r#"{"path":"output.txt","content":"new content"}"#,
             ),
             tc("independent", "read", r#"{"path":"input.txt"}"#),
@@ -2446,7 +2451,7 @@ mod tests {
             ),
             tc("2", "grep", r#"{"pattern":"foo"}"#),
             tc("3", "glob", r#"{"pattern":"*.rs"}"#),
-            tc("4", "write", r#"{"path":"a.rs","content":"x"}"#),
+            tc("4", "edit", r#"{"path":"a.rs","content":"x"}"#),
             tc("5", "edit", r#"{"path":"b.rs","edits":[]}"#),
             tc("6", "edit", r#"{"path":"a.rs","edits":[]}"#), // conflicts with #4 -> new wave
             tc("7", "bash", r#"{"command":"echo 1"}"#),
@@ -3457,7 +3462,7 @@ mod tests {
         let calls = vec![
             ToolCall {
                 id: "call_1".into(),
-                name: "write".into(),
+                name: "edit".into(),
                 arguments: serde_json::json!({ "path": "out.txt", "content": "first\n" })
                     .to_string(),
             },
@@ -3596,7 +3601,7 @@ mod tests {
             None,
             vec![tc(
                 "w1",
-                "write",
+                "edit",
                 &json!({"path":"check.py","content":"print('OK_WRITE_VERIFY')\n","verify":"python3 check.py"}).to_string(),
             )],
             (&turn, &mut budget),

@@ -5,16 +5,30 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "path": {"type": "string", "description": "File or directory"},
-        "offset": {"type": "integer", "description": "1-based start line (default 1)"},
-        "limit": {"type": "integer", "description": "Max lines to read (default 250, max 2000)"},
+        "path": {
+          "type": "string",
+          "description": "File or directory"
+        },
+        "offset": {
+          "type": "integer",
+          "description": "1-based start line (default 1)"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Max lines to read (default 250, max 2000)"
+        },
         "mode": {
           "type": "string",
-          "enum": ["lines", "outline"],
+          "enum": [
+            "lines",
+            "outline"
+          ],
           "description": "'outline': declarations with lines in file or directory"
         }
       },
-      "required": ["path"]
+      "required": [
+        "path"
+      ]
     }
   },
   {
@@ -23,11 +37,22 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "pattern": {"type": "string", "description": "Glob pattern, e.g. '**/*.rs', '*.ts', 'src/**/*.py'"},
-        "path": {"type": "string", "description": "Root directory (default cwd)"},
-        "limit": {"type": "integer", "description": "Max results (default 100, max 500)"}
+        "pattern": {
+          "type": "string",
+          "description": "Glob pattern, e.g. '**/*.rs', '*.ts', 'src/**/*.py'"
+        },
+        "path": {
+          "type": "string",
+          "description": "Root directory (default cwd)"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Max results (default 100, max 500)"
+        }
       },
-      "required": ["pattern"]
+      "required": [
+        "pattern"
+      ]
     }
   },
   {
@@ -36,17 +61,50 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "pattern": {"type": "string", "description": "PCRE-style regex or literal. \\n spans lines"},
-        "path": {"type": "string", "description": "File or directory (default cwd)"},
-        "glob": {"type": "string", "description": "Filename globs, e.g. '*.rs,!tests/**'"},
-        "mode": {"type": "string", "enum": ["matches", "files", "count", "symbols"], "description": "Default matches; symbols finds declarations by name (^run$), 512 KiB/file, 32 MiB total"},
-        "case_insensitive": {"type": "boolean"},
-        "literal": {"type": "boolean"},
-        "context": {"type": "integer", "description": "Lines around hits (0..5)"},
-        "after": {"type": "integer", "description": "Lines after hits (0..40; 120 extra total)"},
-        "limit": {"type": "integer", "description": "Default 50, max 200"}
+        "pattern": {
+          "type": "string",
+          "description": "PCRE-style regex or literal. \\n spans lines"
+        },
+        "path": {
+          "type": "string",
+          "description": "File or directory (default cwd)"
+        },
+        "glob": {
+          "type": "string",
+          "description": "Filename globs, e.g. '*.rs,!tests/**'"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "matches",
+            "files",
+            "count",
+            "symbols"
+          ],
+          "description": "Default matches; symbols finds declarations by name (^run$), 512 KiB/file, 32 MiB total"
+        },
+        "case_insensitive": {
+          "type": "boolean"
+        },
+        "literal": {
+          "type": "boolean"
+        },
+        "context": {
+          "type": "integer",
+          "description": "Lines around hits (0..5)"
+        },
+        "after": {
+          "type": "integer",
+          "description": "Lines after hits (0..40; 120 extra total)"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Default 50, max 200"
+        }
       },
-      "required": ["pattern"]
+      "required": [
+        "pattern"
+      ]
     }
   },
   {
@@ -59,7 +117,10 @@
           "type": "string",
           "description": "Optional directory or file path. Omit for workspace layout."
         },
-        "max_files": {"type": "integer", "description": "Max files to map when path is set (default 60, max 200)"}
+        "max_files": {
+          "type": "integer",
+          "description": "Max files to map when path is set (default 60, max 200)"
+        }
       },
       "additionalProperties": false
     }
@@ -70,8 +131,17 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "names": {"type": "array", "items": {"type": "string"}, "description": "Exact tool names to load"},
-        "query": {"type": "string", "description": "Keyword query to search deferred tools"}
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Exact tool names to load"
+        },
+        "query": {
+          "type": "string",
+          "description": "Keyword query to search deferred tools"
+        }
       },
       "additionalProperties": false
     }
@@ -82,10 +152,18 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "url": {"type": "string", "description": "Public http or https URL to fetch"},
-        "max_chars": {"type": "integer", "description": "Max output characters (default 24000, max 60000)"}
+        "url": {
+          "type": "string",
+          "description": "Public http or https URL to fetch"
+        },
+        "max_chars": {
+          "type": "integer",
+          "description": "Max output characters (default 24000, max 60000)"
+        }
       },
-      "required": ["url"],
+      "required": [
+        "url"
+      ],
       "additionalProperties": false
     }
   },
@@ -97,12 +175,27 @@
       "properties": {
         "queries": {
           "type": "array",
-          "items": {"type": "string"},
+          "items": {
+            "type": "string"
+          },
           "description": "1..4 focused search queries to run concurrently"
         },
-        "query": {"type": "string", "description": "Single search query alternative to queries"},
-        "max_results": {"type": "integer", "description": "Max results per query (default 5, max 10)"},
-        "topic": {"type": "string", "enum": ["general", "news"], "description": "Default 'general'"}
+        "query": {
+          "type": "string",
+          "description": "Single search query alternative to queries"
+        },
+        "max_results": {
+          "type": "integer",
+          "description": "Max results per query (default 5, max 10)"
+        },
+        "topic": {
+          "type": "string",
+          "enum": [
+            "general",
+            "news"
+          ],
+          "description": "Default 'general'"
+        }
       },
       "additionalProperties": false
     }
@@ -115,11 +208,21 @@
       "properties": {
         "action": {
           "type": "string",
-          "enum": ["load", "list", "search"],
+          "enum": [
+            "load",
+            "list",
+            "search"
+          ],
           "description": "Default: 'load' when name is set, 'search' when query is set, otherwise 'list'"
         },
-        "name": {"type": "string", "description": "Exact skill name or folder name to load"},
-        "query": {"type": "string", "description": "Keyword filter for listing/searching skills"},
+        "name": {
+          "type": "string",
+          "description": "Exact skill name or folder name to load"
+        },
+        "query": {
+          "type": "string",
+          "description": "Keyword filter for listing/searching skills"
+        },
         "args": {
           "type": "string",
           "description": "Optional arguments substituted for $ARGUMENTS inside the loaded skill body"
@@ -134,10 +237,21 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "server": {"type": "string"},
-        "query": {"type": "string", "description": "Match name or description"},
-        "include_schema": {"type": "boolean", "description": "Override auto"},
-        "limit": {"type": "integer", "description": "Default 25, max 100"}
+        "server": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Match name or description"
+        },
+        "include_schema": {
+          "type": "boolean",
+          "description": "Override auto"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Default 25, max 100"
+        }
       },
       "additionalProperties": false
     }
@@ -148,24 +262,44 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "server": {"type": "string"},
-        "tool": {"type": "string", "description": "Exact name, no added prefix"},
-        "arguments": {"type": "object"},
+        "server": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string",
+          "description": "Exact name, no added prefix"
+        },
+        "arguments": {
+          "type": "object"
+        },
         "calls": {
           "type": "array",
           "description": "Sequential, inherits server",
-          "minItems": 1, "maxItems": 8,
+          "minItems": 1,
+          "maxItems": 8,
           "items": {
-            "type": "object", "required": ["tool"],
+            "type": "object",
+            "required": [
+              "tool"
+            ],
             "properties": {
-              "server": {"type": "string"},
-              "tool": {"type": "string"},
-              "arguments": {"type": "object"}
+              "server": {
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              },
+              "arguments": {
+                "type": "object"
+              }
             },
             "additionalProperties": false
           }
         },
-        "stop_on_error": {"type": "boolean", "description": "Default true"}
+        "stop_on_error": {
+          "type": "boolean",
+          "description": "Default true"
+        }
       },
       "additionalProperties": false
     }
@@ -175,19 +309,44 @@
     "description": "Manage direct-exec scripts (no shell). Register requires name, description and run.",
     "parameters": {
       "type": "object",
-      "required": ["action"],
+      "required": [
+        "action"
+      ],
       "properties": {
-        "action": {"type": "string", "enum": ["register", "list", "remove"]},
-        "name": {"type": "string", "description": "Tool name [a-z0-9_-]{1,32}"},
-        "description": {"type": "string"},
+        "action": {
+          "type": "string",
+          "enum": [
+            "register",
+            "list",
+            "remove"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "description": "Tool name [a-z0-9_-]{1,32}"
+        },
+        "description": {
+          "type": "string"
+        },
         "run": {
           "type": "array",
-          "items": {"type": "string"},
+          "items": {
+            "type": "string"
+          },
           "description": "Absolute executable plus argv with ${param}"
         },
-        "timeout_secs": {"type": "integer", "description": "Default 60, max 300"},
-        "env": {"type": "object", "description": "Map of KEY -> '${ENV:VAR}' (no literal secrets)"},
-        "parameters": {"type": "object", "description": "Map of param -> {type, description}"}
+        "timeout_secs": {
+          "type": "integer",
+          "description": "Default 60, max 300"
+        },
+        "env": {
+          "type": "object",
+          "description": "Map of KEY -> '${ENV:VAR}' (no literal secrets)"
+        },
+        "parameters": {
+          "type": "object",
+          "description": "Map of param -> {type, description}"
+        }
       },
       "additionalProperties": false
     }
@@ -197,87 +356,198 @@
     "description": "Run a registered script directly (no shell).",
     "parameters": {
       "type": "object",
-      "required": ["name"],
+      "required": [
+        "name"
+      ],
       "properties": {
-        "name": {"type": "string"},
-        "arguments": {"type": "object", "description": "Each ${param} as string, number or boolean"},
-        "cwd": {"type": "string"},
-        "timeout_secs": {"type": "integer"}
+        "name": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "object",
+          "description": "Each ${param} as string, number or boolean"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "timeout_secs": {
+          "type": "integer"
+        }
       },
-      "additionalProperties": false
-    }
-  },
-  {
-    "name": "write",
-    "description": "Create one UTF-8 file (empty allowed). Replace only small fully read files (<=120 lines or 400 if session-created, <=16 KiB); use edit for patches. Optional verify runs a check command after all disjoint writes in the turn apply. Undo per file.",
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "path": {"type": "string"},
-        "content": {"type": "string"},
-        "sourceFile": {"type": "string", "description": "New target only. Import generated UTF-8 file instead of content."},
-        "verify": {"type": "string", "description": "Post-write shell (Bash pipefail). Failure keeps file. Use &&."},
-        "verify_timeout_sec": {"type": "integer", "minimum": 1}
-      },
-      "required": ["path"],
       "additionalProperties": false
     }
   },
   {
     "name": "edit",
-    "description": "Patch UTF-8 existing files on original lines. Use write for new files. Use inclusive startLine/endLine or beforeLine/afterLine on known lines. No reread needed after creating a file or editing a fully read file unless its view is stale. At branch or block boundaries, use beforeLine on the target (e.g. before else) or match oldText including the boundary. oldText must be unique unless using nearLine or replaceAll. Multiline: use full indentation in both oldText and newText. newText='' deletes. Batch via files instead of path. Undo per file.",
+    "description": "Create or patch UTF-8 files on original lines. Use inclusive startLine/endLine or beforeLine/afterLine on known lines. No reread needed after creating a file or editing a fully read file unless its view is stale. At branch or block boundaries, use beforeLine on the target (e.g. before else) or match oldText including the boundary. oldText must be unique unless using nearLine or replaceAll. Multiline: use full indentation in both oldText and newText. newText='' deletes. Use content only for new files, small fully read files (<=120 lines, <=16 KiB), or session-created files (<=400 lines, <=16 KiB); larger existing files are rejected; use edits. Batch via files instead of path. Undo per file.",
     "parameters": {
       "type": "object",
       "properties": {
-        "path": {"type": "string"},
-        "patchFile": {"type":"string","description":"Path to local JSON [{path,before,after}] with full UTF-8 texts. Applies 1..20 workspace targets directly after checking originals. Disjoint patchFile calls apply concurrently in one turn (any attached verify runs after all disjoint writes apply). Optional files:[{path}] selects a subset. Omit edits. Preserves LF/CRLF and BOM."},
-        "verify": {"type": "string", "description": "Optional post-edit shell (Bash pipefail); runs after all disjoint writes in the turn apply, deduplicating identical commands. Failure keeps edits. Use &&. Leading cargo fmt/rustfmt checks may autoformat numbered Rust edits only."},
-        "retry": {"type":"string","description":"Draft ID. For one failed operation send only retry and changed fields at top level, e.g. {\"retry\":\"id\",\"nearLine\":42}. Omit path/edits/files. Send a retry alone."},
-        "oldText":{"type":"string"},"newText":{"type":"string"},"nearLine":{"type":"integer"},"replaceAll":{"type":"boolean"},
-        "startLine":{"type":"integer"},"endLine":{"type":"integer"},"beforeLine":{"type":"integer","minimum":1},"afterLine":{"type":"integer"},"removeField":{"type":"string"},
-        "fixes": {"type":"array","description":"Multiple corrections: 1-based file/op plus changed fields per item, e.g. [{file:2,op:3,endLine:42}]. Next op appends.","items":{"type":"object","properties":{"file":{"type":"integer"},"op":{"type":"integer"}},"additionalProperties":true,"required":["file","op"]}},
-        "verify_timeout_sec": {"type": "integer", "minimum": 1},
+        "path": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string",
+          "description": "New file or small fully read file (<=120 lines, <=16 KiB; <=400 if session-created)"
+        },
+        "sourceFile": {
+          "type": "string",
+          "description": "New target only. Import generated UTF-8 file instead of content."
+        },
+        "patchFile": {
+          "type": "string",
+          "description": "Path to local JSON [{path,before,after}] with full UTF-8 texts. Applies 1..20 workspace targets directly after checking originals. Disjoint patchFile calls apply concurrently in one turn (any attached verify runs after all disjoint writes apply). Optional files:[{path}] selects a subset. Omit edits. Preserves LF/CRLF and BOM."
+        },
+        "verify": {
+          "type": "string",
+          "description": "Optional post-edit shell (Bash pipefail); runs after all disjoint writes in the turn apply, deduplicating identical commands. Failure keeps edits. Use &&. Leading cargo fmt/rustfmt checks may autoformat numbered Rust edits only."
+        },
+        "retry": {
+          "type": "string",
+          "description": "Draft ID. For one failed operation send only retry and changed fields at top level, e.g. {\"retry\":\"id\",\"nearLine\":42}. Omit path/edits/files. Send a retry alone."
+        },
+        "oldText": {
+          "type": "string"
+        },
+        "newText": {
+          "type": "string"
+        },
+        "nearLine": {
+          "type": "integer"
+        },
+        "replaceAll": {
+          "type": "boolean"
+        },
+        "startLine": {
+          "type": "integer"
+        },
+        "endLine": {
+          "type": "integer"
+        },
+        "beforeLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "afterLine": {
+          "type": "integer"
+        },
+        "removeField": {
+          "type": "string"
+        },
+        "fixes": {
+          "type": "array",
+          "description": "Multiple corrections: 1-based file/op plus changed fields per item, e.g. [{file:2,op:3,endLine:42}]. Next op appends.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "file": {
+                "type": "integer"
+              },
+              "op": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": true,
+            "required": [
+              "file",
+              "op"
+            ]
+          }
+        },
+        "verify_timeout_sec": {
+          "type": "integer",
+          "minimum": 1
+        },
         "edits": {
           "type": "array",
           "items": {
             "type": "object",
             "properties": {
-              "oldText": {"type": "string"},
-              "newText": {"type": "string"},
-              "nearLine": {"type": "integer"},
-              "replaceAll": {"type": "boolean"},
-              "startLine": {"type": "integer"},
-              "endLine": {"type": "integer"},
-              "beforeLine": {"type": "integer", "minimum": 1, "description": "Insert before this original line (1-based)"},
-              "afterLine": {"type": "integer", "description": "Insert after this line (0: prepend)"}
+              "oldText": {
+                "type": "string"
+              },
+              "newText": {
+                "type": "string"
+              },
+              "nearLine": {
+                "type": "integer"
+              },
+              "replaceAll": {
+                "type": "boolean"
+              },
+              "startLine": {
+                "type": "integer"
+              },
+              "endLine": {
+                "type": "integer"
+              },
+              "beforeLine": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Insert before this original line (1-based)"
+              },
+              "afterLine": {
+                "type": "integer",
+                "description": "Insert after this line (0: prepend)"
+              }
             },
-            "required": ["newText"]
+            "required": [
+              "newText"
+            ]
           }
         },
         "files": {
           "type": "array",
-          "minItems": 1, "maxItems": 20,
-          "description": "Up to 20 existing files. Omit top-level path/edits.",
+          "minItems": 1,
+          "maxItems": 20,
+          "description": "Up to 20 files. Each path takes edits or content (empty string creates an empty file). Omit top-level path/content/edits.",
           "items": {
             "type": "object",
-            "required": ["path"],
+            "required": [
+              "path"
+            ],
             "properties": {
-              "path": {"type": "string"},
+              "path": {
+                "type": "string"
+              },
+              "content": {
+                "type": "string",
+                "description": "New or small fully read file (<=120 lines, <=16 KiB)"
+              },
               "edits": {
                 "type": "array",
                 "items": {
                   "type": "object",
                   "properties": {
-                    "oldText": {"type": "string"},
-                    "newText": {"type": "string"},
-                    "nearLine": {"type": "integer"},
-                    "replaceAll": {"type": "boolean"},
-                    "startLine": {"type": "integer"},
-                    "endLine": {"type": "integer"},
-                    "beforeLine": {"type": "integer", "minimum": 1},
-                    "afterLine": {"type": "integer"}
+                    "oldText": {
+                      "type": "string"
+                    },
+                    "newText": {
+                      "type": "string"
+                    },
+                    "nearLine": {
+                      "type": "integer"
+                    },
+                    "replaceAll": {
+                      "type": "boolean"
+                    },
+                    "startLine": {
+                      "type": "integer"
+                    },
+                    "endLine": {
+                      "type": "integer"
+                    },
+                    "beforeLine": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "afterLine": {
+                      "type": "integer"
+                    }
                   },
-                  "required": ["newText"]
+                  "required": [
+                    "newText"
+                  ]
                 }
               }
             }
@@ -292,10 +562,26 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "action": {"type": "string", "enum": ["undo", "list"], "description": "Default 'undo'"},
-        "path": {"type": "string", "description": "Optional file path to undo edits for"},
-        "steps": {"type": "integer", "description": "How many recent edits to revert (default 1, max 20)"},
-        "force": {"type": "boolean", "description": "Overwrite even if the file changed outside edit"}
+        "action": {
+          "type": "string",
+          "enum": [
+            "undo",
+            "list"
+          ],
+          "description": "Default 'undo'"
+        },
+        "path": {
+          "type": "string",
+          "description": "Optional file path to undo edits for"
+        },
+        "steps": {
+          "type": "integer",
+          "description": "How many recent edits to revert (default 1, max 20)"
+        },
+        "force": {
+          "type": "boolean",
+          "description": "Overwrite even if the file changed outside edit"
+        }
       }
     }
   },
@@ -305,20 +591,46 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "command": {"type": "string"},
-        "cwd": {"type": "string"},
-        "background": {"type": "boolean", "description": "True starts a managed job immediately."},
-        "yield_ms": {"type": "integer", "minimum": 0, "maximum": 600000, "description": "Wait before returning a running bg_task ID. Default 10000 for trailing checks, builds, installs, transfers, curl and gh; otherwise 0 (stay foreground). Use 0 for dependencies. On yield continue independent work or bg_task wait; never restart."},
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "background": {
+          "type": "boolean",
+          "description": "True starts a managed job immediately."
+        },
+        "yield_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600000,
+          "description": "Wait before returning a running bg_task ID. Default 10000 for trailing checks, builds, installs, transfers, curl and gh; otherwise 0 (stay foreground). Use 0 for dependencies. On yield continue independent work or bg_task wait; never restart."
+        },
         "lifecycle": {
           "type": "string",
-          "enum": ["detached", "linked"],
+          "enum": [
+            "detached",
+            "linked"
+          ],
           "description": "Background only. Default detached. linked stops on turn cancellation."
         },
-        "callback": {"type": "boolean", "description": "Background: false skips exit wake."},
-        "hard_timeout": {"type": "integer", "description": "Background only. Set for user-imposed runtime limits in seconds; cannot be extended."},
-        "timeout": {"type": "integer", "description": "Omit for defaults: installs 600s, git clone/fetch and downloads 1200s, otherwise foreground 120s or bg_task defaults."}
+        "callback": {
+          "type": "boolean",
+          "description": "Background: false skips exit wake."
+        },
+        "hard_timeout": {
+          "type": "integer",
+          "description": "Background only. Set for user-imposed runtime limits in seconds; cannot be extended."
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "Omit for defaults: installs 600s, git clone/fetch and downloads 1200s, otherwise foreground 120s or bg_task defaults."
+        }
       },
-      "required": ["command"]
+      "required": [
+        "command"
+      ]
     }
   },
   {
@@ -326,21 +638,57 @@
     "description": "",
     "parameters": {
       "type": "object",
-      "required": ["action"],
+      "required": [
+        "action"
+      ],
       "properties": {
-        "action": {"type": "string", "enum": ["start", "list", "status", "wait", "extend", "cancel"]},
-        "id": {"type": "string", "description": "Job UUID or unique prefix of at least 8 characters"},
-        "command": {"type": "string"},
-        "cwd": {"type": "string"},
+        "action": {
+          "type": "string",
+          "enum": [
+            "start",
+            "list",
+            "status",
+            "wait",
+            "extend",
+            "cancel"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "description": "Job UUID or unique prefix of at least 8 characters"
+        },
+        "command": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
         "lifecycle": {
           "type": "string",
-          "enum": ["detached", "linked"],
+          "enum": [
+            "detached",
+            "linked"
+          ],
           "description": "Background only. Default detached. linked stops on turn cancellation."
         },
-        "callback": {"type": "boolean", "description": "false skips exit wake."},
-        "yield_ms": {"type":"integer", "minimum":0, "maximum":600000, "description":"Start only: initial wait before returning the job (default 0)."},
-        "hard_timeout": {"type": "integer", "description": "Start only: immutable total seconds cap (max 604800). Set only for a user-imposed limit; otherwise omit to allow extension."},
-        "timeout": {"type": "integer", "description": "Total seconds from original start: omit on start for defaults within cap: installs 600, git clone/fetch and downloads 1200, otherwise 86400; extend requires a larger total within cap. Wait only: 30 (max 600)."}
+        "callback": {
+          "type": "boolean",
+          "description": "false skips exit wake."
+        },
+        "yield_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600000,
+          "description": "Start only: initial wait before returning the job (default 0)."
+        },
+        "hard_timeout": {
+          "type": "integer",
+          "description": "Start only: immutable total seconds cap (max 604800). Set only for a user-imposed limit; otherwise omit to allow extension."
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "Total seconds from original start: omit on start for defaults within cap: installs 600, git clone/fetch and downloads 1200, otherwise 86400; extend requires a larger total within cap. Wait only: 30 (max 600)."
+        }
       }
     }
   },
@@ -349,15 +697,42 @@
     "description": "Wake this session later (even after turn end). Use bg_task for commands/conditions. set/list return current time. Cancel repeating alarms when done.",
     "parameters": {
       "type": "object",
-      "required": ["action"],
+      "required": [
+        "action"
+      ],
       "properties": {
-        "action": {"type": "string", "enum": ["set", "list", "cancel"]},
-        "message": {"type": "string", "description": "Self-contained wake prompt"},
-        "in": {"type": "string", "description": "90s, 20m, 2h, 1d"},
-        "at": {"type": "string", "description": "Local HH:MM or YYYY-MM-DD HH:MM"},
-        "every": {"type": "string", "description": "Repeat >=60s"},
-        "times": {"type": "integer", "description": "Max rings (default unlimited)"},
-        "id": {"type": "string", "description": "cancel: id or 'all'"}
+        "action": {
+          "type": "string",
+          "enum": [
+            "set",
+            "list",
+            "cancel"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "description": "Self-contained wake prompt"
+        },
+        "in": {
+          "type": "string",
+          "description": "90s, 20m, 2h, 1d"
+        },
+        "at": {
+          "type": "string",
+          "description": "Local HH:MM or YYYY-MM-DD HH:MM"
+        },
+        "every": {
+          "type": "string",
+          "description": "Repeat >=60s"
+        },
+        "times": {
+          "type": "integer",
+          "description": "Max rings (default unlimited)"
+        },
+        "id": {
+          "type": "string",
+          "description": "cancel: id or 'all'"
+        }
       }
     }
   },
@@ -367,8 +742,12 @@
     "parameters": {
       "type": "object",
       "properties": {
-        "entryId": {"type": "string"},
-        "toolCallId": {"type": "string"},
+        "entryId": {
+          "type": "string"
+        },
+        "toolCallId": {
+          "type": "string"
+        },
         "offset": {
           "type": "integer",
           "description": "Offset (default 0): bytes for bash-output:/edit-output:/tool-output:, else chars"
@@ -382,7 +761,9 @@
           "description": "Context lines around match (default 2, max 10)"
         }
       },
-      "required": ["entryId"]
+      "required": [
+        "entryId"
+      ]
     }
   },
   {
@@ -393,52 +774,165 @@
       "properties": {
         "action": {
           "type": "string",
-          "enum": ["run", "start", "status", "wait", "cancel"],
+          "enum": [
+            "run",
+            "start",
+            "status",
+            "wait",
+            "cancel"
+          ],
           "description": "Use 'run' for parallel tasks whose results gate the next step; use 'start' for non-blocking background overlap with independent parent work; use 'wait'/'status'/'cancel' for background workers."
         },
         "ids": {
           "type": "array",
-          "items": {"type": "string"},
+          "items": {
+            "type": "string"
+          },
           "description": "Worker IDs for status/wait/cancel. Omit to wait for all."
         },
-        "wait_all": {"type": "boolean", "description": "Default true (wait for all listed/active units in one call); false returns on first completion."},
-        "timeout": {"type": "integer", "description": "Wait: omit for 300s default (blocks until ready and returns immediately on completion; no need for short polling timeouts)."},
-        "prompt": {"type": "string"},
-        "name": {"type": "string"},
-        "mode": {"type": "string", "enum": ["explore", "worker"]},
-        "model": {"type": "string", "description": "Default: parent model unless configured"},
-        "reasoning_effort": {"type": "string", "enum": ["off", "low", "medium", "high", "inherit"]},
-        "cwd": {"type": "string"},
-        "worktree": {"type": "boolean"},
-        "auto_merge": {"type": "boolean"},
-        "branch": {"type": "string"},
-        "auto_context": {"type": "boolean"},
-        "context_files": {"type": "array", "items": {"type": "string"}, "description": "Shared files preloaded first for all units (even with auto_context:false)"},
-        "contract": {"description": "Shared interfaces, schemas, CLI examples and ownership decisions for all units"},
-        "verify": {"description": "Optional post-merge check command string or {command,cwd?,timeout?}"},
-        "max_calls": {"type": "integer", "description": "Tool-call cap per unit (defaults: explore 90, worker 150; max 300). Each call in a batch counts individually."},
+        "wait_all": {
+          "type": "boolean",
+          "description": "Default true (wait for all listed/active units in one call); false returns on first completion."
+        },
+        "timeout": {
+          "type": "integer",
+          "description": "Wait: omit for 300s default (blocks until ready and returns immediately on completion; no need for short polling timeouts)."
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "explore",
+            "worker"
+          ]
+        },
+        "model": {
+          "type": "string",
+          "description": "Default: parent model unless configured"
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "enum": [
+            "off",
+            "low",
+            "medium",
+            "high",
+            "inherit"
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": "boolean"
+        },
+        "auto_merge": {
+          "type": "boolean"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "auto_context": {
+          "type": "boolean"
+        },
+        "context_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Shared files preloaded first for all units (even with auto_context:false)"
+        },
+        "contract": {
+          "description": "Shared interfaces, schemas, CLI examples and ownership decisions for all units"
+        },
+        "verify": {
+          "description": "Optional post-merge check command string or {command,cwd?,timeout?}"
+        },
+        "max_calls": {
+          "type": "integer",
+          "description": "Tool-call cap per unit (defaults: explore 90, worker 150; max 300). Each call in a batch counts individually."
+        },
         "tasks": {
           "type": "array",
           "description": "1..12 units (inherit top-level mode/worktree/auto_merge/auto_context/context_files/max_calls)",
           "items": {
             "type": "object",
-            "required": ["prompt"],
+            "required": [
+              "prompt"
+            ],
             "properties": {
-              "name": {"type": "string"},
-              "prompt": {"type": "string"},
-              "mode": {"type": "string", "enum": ["explore", "worker"]},
-              "model": {"type": "string", "description": "Default: parent model unless configured"},
-              "reasoning_effort": {"type": "string", "enum": ["off", "low", "medium", "high", "inherit"]},
-              "cwd": {"type": "string"},
-              "worktree": {"type": "boolean"},
-              "auto_merge": {"type": "boolean"},
-              "branch": {"type": "string"},
-              "auto_context": {"type": "boolean"},
-              "context_files": {"type": "array", "items": {"type": "string"}},
-              "depends_on": {"type": "array", "items": {"type": "string"}},
-              "produces": {"type": "array", "items": {"type": "string"}},
-              "verify": {"description": "Optional per-task verification command string or {command,cwd?,timeout?} enforced inside the subagent before it returns."},
-              "max_calls": {"type": "integer", "description": "Overrides top-level max_calls (defaults: explore 90, worker 150; max 300; each batched call counts)."}
+              "name": {
+                "type": "string"
+              },
+              "prompt": {
+                "type": "string"
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "explore",
+                  "worker"
+                ]
+              },
+              "model": {
+                "type": "string",
+                "description": "Default: parent model unless configured"
+              },
+              "reasoning_effort": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "low",
+                  "medium",
+                  "high",
+                  "inherit"
+                ]
+              },
+              "cwd": {
+                "type": "string"
+              },
+              "worktree": {
+                "type": "boolean"
+              },
+              "auto_merge": {
+                "type": "boolean"
+              },
+              "branch": {
+                "type": "string"
+              },
+              "auto_context": {
+                "type": "boolean"
+              },
+              "context_files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "depends_on": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "produces": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "verify": {
+                "description": "Optional per-task verification command string or {command,cwd?,timeout?} enforced inside the subagent before it returns."
+              },
+              "max_calls": {
+                "type": "integer",
+                "description": "Overrides top-level max_calls (defaults: explore 90, worker 150; max 300; each batched call counts)."
+              }
             }
           }
         }
@@ -450,27 +944,59 @@
     "description": "Replace the working plan (at most one in_progress).",
     "parameters": {
       "type": "object",
-      "required": ["steps"],
+      "required": [
+        "steps"
+      ],
       "properties": {
         "steps": {
           "type": "array",
           "minItems": 1,
           "items": {
             "type": "object",
-            "required": ["id", "goal", "status"],
+            "required": [
+              "id",
+              "goal",
+              "status"
+            ],
             "properties": {
-              "id": {"type": "string"},
-              "goal": {"type": "string"},
-              "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+              "id": {
+                "type": "string"
+              },
+              "goal": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "in_progress",
+                  "completed"
+                ]
+              }
             }
           }
         },
         "progress": {
           "type": "object",
           "properties": {
-            "files_changed": {"type": "array", "items": {"type": "string"}},
-            "verification": {"type": "array", "items": {"type": "string"}},
-            "decisions": {"type": "array", "items": {"type": "string"}}
+            "files_changed": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "verification": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "decisions": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
           }
         }
       }

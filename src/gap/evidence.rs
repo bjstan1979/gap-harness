@@ -1061,6 +1061,9 @@ pub(crate) fn split_verification(content: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn write_edit_paths(args: &Value) -> Vec<&str> {
+    if let Some(patch) = args.get("patch").and_then(Value::as_str) {
+        return crate::agent::edit::patch::extract_paths(patch);
+    }
     if let Some(files) = args.get("files").and_then(Value::as_array) {
         return files
             .iter()

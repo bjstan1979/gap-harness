@@ -43,7 +43,7 @@ pub struct ToolOutput {
     pub is_error: bool,
 }
 
-fn validate_file_target_path(raw_path: &str, tool: &str) -> anyhow::Result<()> {
+pub(super) fn validate_file_target_path(raw_path: &str, tool: &str) -> anyhow::Result<()> {
     let trimmed = raw_path.trim();
     if trimmed == "."
         || trimmed == ".."
@@ -275,15 +275,6 @@ async fn run_tool(
             }
         }
         Tool::Edit => return run_edit(call_id, args, env).await,
-        Tool::Write => {
-            let args = args.clone();
-            let cwd = env.cwd.to_path_buf();
-            let views = Arc::clone(env.views);
-            let undo = Arc::clone(env.undo);
-            tokio::task::spawn_blocking(move || exec_write(&args, &cwd, &views, &undo))
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("write task panicked: {e}")))
-        }
         Tool::Bash => match exec_bash(call_id, args, env, &mut cancel_rx).await {
             Ok(out) => {
                 return ToolOutput {
@@ -913,15 +904,14 @@ fn exec_edit(
     let fields = args
         .as_object()
         .context("edit requires an argument object")?;
-    anyhow::ensure!(
-        !fields.contains_key("content"),
-        "Use write(path, content) for new files or whole-file replacements. edit only patches existing files."
-    );
     for key in fields.keys() {
         anyhow::ensure!(
             matches!(
                 key.as_str(),
                 "path"
+                    | "content"
+                    | "sourceFile"
+                    | "patch"
                     | "files"
                     | "patchFile"
                     | "edits"
@@ -951,12 +941,37 @@ fn exec_edit(
                 && args["verify_timeout_sec"].as_u64().is_some_and(|n| n > 0)),
         "verify_timeout_sec requires verify and a positive integer"
     );
+    if let Some(patch_text) = args.get("patch").and_then(Value::as_str) {
+        anyhow::ensure!(
+            [
+                "path",
+                "content",
+                "sourceFile",
+                "files",
+                "patchFile",
+                "edits"
+            ]
+            .iter()
+            .all(|key| args[*key].is_null()),
+            "Omit path/content/edits/files when using raw patch"
+        );
+        return super::edit::patch::apply_patch(patch_text, cwd, views, undo);
+    }
     if !args["files"].is_null() || !args["patchFile"].is_null() {
         anyhow::ensure!(
-            ["path", "edits"].iter().all(|key| args[*key].is_null()),
+            ["path", "content", "sourceFile", "edits"]
+                .iter()
+                .all(|key| args[*key].is_null()),
             "use files or path, not both"
         );
         return exec_edit_batch(args, cwd, views, undo);
+    }
+    if !args["content"].is_null() || !args["sourceFile"].is_null() {
+        anyhow::ensure!(
+            args["edits"].is_null(),
+            "Specify content/sourceFile or edits, never both"
+        );
+        return exec_write(args, cwd, views, undo);
     }
     let raw_path = args
         .get("path")
@@ -1069,6 +1084,11 @@ fn exec_edit_batch(
             path: PathBuf,
             base: String,
         },
+        Create {
+            raw_path: String,
+            path: PathBuf,
+            content: String,
+        },
         Edit {
             raw_path: String,
             path: PathBuf,
@@ -1102,8 +1122,8 @@ fn exec_edit_batch(
         anyhow::ensure!(
             fields
                 .keys()
-                .all(|k| matches!(k.as_str(), "path" | "edits")),
-            "Only path and edits belong in edit.files. Use write for content. Put verify on edit, outside files"
+                .all(|k| matches!(k.as_str(), "path" | "content" | "edits")),
+            "Only path, content, and edits belong in edit.files. Put verify on edit, outside files"
         );
         bases.push_str(&format!("{}:{raw_path}:", raw_path.len()));
 
@@ -1112,11 +1132,41 @@ fn exec_edit_batch(
             .unwrap_or_else(|e| e.into_inner())
             .snapshot(&path);
         let plan = if let Some(changes) = &changes {
-            anyhow::ensure!(entry["edits"].is_null(), "Omit edits with patchFile");
+            anyhow::ensure!(
+                entry["edits"].is_null() && entry["content"].is_null(),
+                "Omit edits/content with patchFile"
+            );
             let change = changes
                 .get(&raw_path)
                 .with_context(|| format!("Missing patchFile entry for {raw_path}"))?;
             generated::plan(&path, change, view)?
+        } else if let Some(content) = entry.get("content").and_then(Value::as_str) {
+            anyhow::ensure!(
+                entry["edits"].is_null(),
+                "Specify content or edits per file, never both: {raw_path}"
+            );
+            anyhow::ensure!(
+                !content.contains('\0') && content.len() as u64 <= super::edit::MAX_EDIT_BYTES,
+                "Content contains NUL bytes or exceeds write size limit: {raw_path}"
+            );
+            let create = match fs::symlink_metadata(&path) {
+                Ok(_) => false,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(e) => return Err(e.into()),
+            };
+            if create {
+                bases.push_str("create");
+                items.push(BatchItem::Create {
+                    raw_path,
+                    path,
+                    content: content.to_owned(),
+                });
+                return Ok(());
+            }
+            EditPlan::Changed(
+                super::edit::prepare_rewrite(&path, content.to_owned(), view)
+                    .map_err(|e| EditPreflight::problem(file_index + 1, &path, e).at(&raw_path))?,
+            )
         } else {
             let edits =
                 parse_edit_ops(&entry["edits"], file_index + 1).map_err(|e| e.at(&raw_path))?;
@@ -1186,14 +1236,29 @@ fn exec_edit_batch(
     }
     let undo_handle = undo.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut out_parts = Vec::with_capacity(items.len());
+    // Resolve missing parents before publishing any file: a missing
+    // directory can hide an invalid final component during preflight.
+    for item in &items {
+        if let BatchItem::Create { path, .. } = item {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            require_new_file(path)?;
+        }
+    }
     // Use the original paths for filesystem operations, not comparison keys.
     let locks = super::edit::lock_files(items.iter().map(|item| match item {
-        BatchItem::Edit { path, .. } | BatchItem::Unchanged { path, .. } => path.as_path(),
+        BatchItem::Create { path, .. }
+        | BatchItem::Edit { path, .. }
+        | BatchItem::Unchanged { path, .. } => path.as_path(),
     }))?;
     // Validate all targets under the same ordered locks. Per-file
     // publication still checks for changes made by external writers.
     for item in &items {
         match item {
+            BatchItem::Create { path, .. } => {
+                require_new_file(path)?;
+            }
             BatchItem::Edit {
                 path,
                 prepared: super::edit::PreparedEdit { base, .. },
@@ -1215,6 +1280,33 @@ fn exec_edit_batch(
         match item {
             BatchItem::Unchanged { raw_path, .. } => {
                 out_parts.push(format!("=== {raw_path} ===\nUnchanged (no-op skipped)."));
+            }
+            BatchItem::Create {
+                raw_path,
+                path,
+                content,
+            } => {
+                let file = super::edit::WriteGuard::for_path(&locks, &path)?;
+                let warn = undo_handle.write_and_record_locked(
+                    &path,
+                    content.as_bytes(),
+                    None,
+                    "create",
+                    file,
+                )?;
+                {
+                    let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.record_created(&path, content.as_bytes());
+                }
+                let mut report = format!(
+                    "=== {raw_path} ===\nWrote {raw_path} ({} bytes, {} lines).",
+                    content.len(),
+                    content.lines().count()
+                );
+                if let Some(w) = warn {
+                    report.push_str(&format!("\n[note: {w}]"));
+                }
+                out_parts.push(report);
             }
             BatchItem::Edit {
                 raw_path,
@@ -2496,11 +2588,7 @@ mod tests {
         assert!(exec_edit(&args, cwd, &views, &undo).is_err());
         assert!(!cwd.join("new").exists());
         exec_read(&json!({"path":"a"}), cwd, &views, None, &mut vec![]).unwrap();
-        assert!(exec_edit(&args, cwd, &views, &undo).is_err());
-        assert_eq!(fs::read_to_string(cwd.join("b")).unwrap(), "old");
-        exec_write(&args["files"][0], cwd, &views, &undo).unwrap();
-        exec_write(&args["files"][1], cwd, &views, &undo).unwrap();
-        exec_edit(&args["files"][2], cwd, &views, &undo).unwrap();
+        exec_edit(&args, cwd, &views, &undo).unwrap();
         for (file, want) in [("new", "added"), ("a", "implementation"), ("b", "patched")] {
             assert_eq!(fs::read_to_string(cwd.join(file)).unwrap(), want);
             exec_undo(&json!({"path":file}), cwd, &views, &undo, &mut vec![]).unwrap();
@@ -2787,7 +2875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_is_a_first_class_tool() {
+    async fn unified_edit_creates_files_via_content_and_patch() {
         let dir = tempfile::tempdir().unwrap();
         let session = SessionStore::open_at(dir.path().join("session.jsonl")).unwrap();
         let views = Arc::new(Mutex::new(FileViewTracker::default()));
@@ -2804,15 +2892,30 @@ mod tests {
             mcp_servers: &ClientServers::default(),
         };
         let out = execute_concurrent_tool(
-            "call_ghost",
-            "write",
+            "call_json_create",
+            "edit",
             &json!({"path": "ghost.txt", "content": "nope"}),
+            &env,
+            cancel_rx.clone(),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(fs::read(dir.path().join("ghost.txt")).unwrap(), b"nope");
+
+        let patch = "*** Begin Patch\n*** Add File: patched.txt\n+hello\n*** End Patch\n";
+        let out = execute_concurrent_tool(
+            "call_patch_create",
+            "edit",
+            &json!({"patch": patch}),
             &env,
             cancel_rx,
         )
         .await;
         assert!(!out.is_error, "{}", out.content);
-        assert_eq!(fs::read(dir.path().join("ghost.txt")).unwrap(), b"nope");
+        assert_eq!(
+            fs::read(dir.path().join("patched.txt")).unwrap(),
+            b"hello\n"
+        );
     }
 
     #[test]

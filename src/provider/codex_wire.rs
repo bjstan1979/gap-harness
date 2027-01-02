@@ -143,8 +143,7 @@ pub(super) fn serialize_assistant_items(
 }
 
 pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
-    let raw_write = req.tools.iter().any(|t| t.name == "write")
-        && !std::env::var("GAP_RAW_WRITE").is_ok_and(|s| s.trim() == "0");
+    let raw_edit = req.tools.iter().any(|t| t.name == "edit") && super::write::enabled();
     let mut raw_calls = HashSet::new();
     let mut input = Vec::new();
     if !req.system_prompt.is_empty() {
@@ -178,7 +177,7 @@ pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
                     content,
                     tool_calls,
                     responses.as_ref(),
-                    raw_write,
+                    raw_edit,
                 );
                 for item in &items {
                     if item["type"] == "custom_tool_call"
@@ -238,7 +237,7 @@ pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
         let mut tools: Vec<Value> = req
             .tools
             .iter()
-            .filter(|t| !(raw_write && t.name == "write"))
+            .filter(|t| !(raw_edit && t.name == "edit"))
             .map(|t| {
                 // Keep optional parameters optional under Responses schema normalization.
                 json!({
@@ -250,7 +249,7 @@ pub(super) fn build_codex_responses_body(req: &ChatRequest) -> Value {
                 })
             })
             .collect();
-        if raw_write {
+        if raw_edit {
             tools.push(super::write::spec());
         }
         body["tools"] = json!(tools);
@@ -463,26 +462,26 @@ impl CodexStreamState {
                             anyhow::ensure!(!name.is_empty(), "Missing function name");
                             self.stop_reason = "tool_calls".into();
                             anyhow::ensure!(
-                                raw || !self.raw_write || name != "write",
-                                "Expected custom write, not a JSON function call"
+                                raw || !self.raw_write || name != "edit",
+                                "Expected custom edit patch, not a JSON function call"
                             );
                             let tc = if raw {
                                 anyhow::ensure!(
-                                    self.raw_write && name == "write",
+                                    self.raw_write && name == "edit",
                                     "Unadvertised custom tool: {name}"
                                 );
                                 anyhow::ensure!(
                                     item["status"] == "completed"
                                         && !call_id.is_empty()
                                         && item["call_id"].is_string(),
-                                    "Incomplete write call"
+                                    "Incomplete edit call"
                                 );
                                 let input = item["input"]
                                     .as_str()
-                                    .ok_or_else(|| anyhow::anyhow!("Missing write input"))?;
+                                    .ok_or_else(|| anyhow::anyhow!("Missing edit patch input"))?;
                                 ToolCall {
                                     id: call_id.clone(),
-                                    name: "write".into(),
+                                    name: "edit".into(),
                                     arguments: super::write::arguments(input)?,
                                 }
                             } else {
