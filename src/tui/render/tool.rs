@@ -238,10 +238,25 @@ fn edit_diff(view: &ToolView) -> (usize, usize) {
     let diff =
         crate::gap::evidence::split_verification(view.output).map_or(view.output, |(_, diff)| diff);
     let additions = |entry: &Value| entry["content"].as_str().map_or(0, |c| c.lines().count());
-    let created = view.args["files"].as_array().map_or_else(
-        || additions(view.args),
-        |files| files.iter().map(additions).sum(),
-    );
+    let created = if let Some(patch) = view.args["patch"].as_str() {
+        crate::agent::edit::patch::parse_patch(patch).map_or(0, |parsed| {
+            parsed
+                .hunks
+                .iter()
+                .map(|h| match h {
+                    crate::agent::edit::patch::PatchHunk::Add { content, .. } => {
+                        content.lines().count()
+                    }
+                    _ => 0,
+                })
+                .sum()
+        })
+    } else {
+        view.args["files"].as_array().map_or_else(
+            || additions(view.args),
+            |files| files.iter().map(additions).sum(),
+        )
+    };
     (
         created + diff.lines().filter(|l| l.starts_with('+')).count(),
         diff.lines().filter(|l| l.starts_with('-')).count(),
@@ -774,5 +789,32 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
+    }
+
+    #[test]
+    fn edit_diff_counts_lark_patch_add_file_and_mixed_updates() {
+        let add_patch = "*** Begin Patch\n*** Add File: .audit_generate.py\n+import sys\n+print('hi')\n+sys.exit(0)\n*** End Patch";
+        let add_rows = show(
+            "edit",
+            json!({"patch": add_patch}),
+            "Wrote .audit_generate.py (36 bytes, 3 lines).",
+            false,
+            false,
+        );
+        assert!(
+            add_rows[0].contains(".audit_generate.py (+3 -0)"),
+            "{add_rows:?}"
+        );
+
+        let mixed_patch = "*** Begin Patch\n*** Add File: new.py\n+a = 1\n+b = 2\n*** Update File: old.py\n@@\n-old\n+new\n*** End Patch";
+        let mixed_out = "Wrote new.py (12 bytes, 2 lines).\nApplied 1 edit(s) to old.py:\n@@ -1,1 +1,1 @@\n-   1 | old\n+   1 | new\n";
+        let mixed_rows = show(
+            "edit",
+            json!({"patch": mixed_patch}),
+            mixed_out,
+            false,
+            false,
+        );
+        assert!(mixed_rows[0].contains("2 files (+3 -1)"), "{mixed_rows:?}");
     }
 }
