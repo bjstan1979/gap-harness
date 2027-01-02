@@ -378,7 +378,7 @@
   },
   {
     "name": "subagent",
-    "description": "1..12 parallel tasks. run waits, start returns IDs for status/wait/cancel. Default explore reads only. Use worker for edits (worktree default). Inherits user text and cwd listing. auto_context reuses parent reads. Shared context_files load even when disabled.",
+    "description": "1..12 parallel tasks. run waits, start returns IDs for status/wait/cancel. Default explore reads only. Use worker for edits (worktree default). Inherits user text and cwd listing. auto_context reuses parent reads and relevant numeric Bash results in the same workspace. Shared context_files load even when disabled.",
     "parameters": {
       "type": "object",
       "properties": {

@@ -636,3 +636,36 @@ def subagent_sees_remaining_call_budget_and_inherits_top_level_max_calls(lab):
     outcome = json.loads(lab.output())
     assert outcome["status"] == "completed", outcome
     assert outcome["max_calls"] == 5 and outcome["tool_calls"] == 3, outcome
+
+
+@case
+def subagent_numeric_observations(lab):
+    stats = bash("""echo '{"carriers":{"fixed":87,"unresolved":10,"api_key":999},"irrelevant":88}'""")
+    audit = call("subagent", prompt="Audit carriers")
+    lab.run([[stats, DONE], [audit, DONE], OK, OK])
+    child = json.dumps(lab.bodies[2]["input"])
+    assert "carriers.fixed = 87" in child and "carriers.unresolved = 10" in child
+    assert "api_key" not in child and "irrelevant" not in child
+
+    lab.run([[audit, DONE], OK, OK])
+    assert "<parent_observations>" not in str(lab.bodies[1]["input"])
+    for index, task in enumerate([
+        call("subagent", prompt="Audit carriers", auto_context=False),
+        call("subagent", prompt="Audit invoices"),
+    ]):
+        lab.run([[stats, DONE], [task, DONE], OK, OK], sid=f"skip{index}")
+        assert "<parent_observations>" not in str(lab.bodies[2]["input"])
+
+    lab.run([[stats, DONE], [call("write", path="flag", content="a"), DONE],
+             [audit, DONE], OK, OK], sid="changed", GAP_RAW_WRITE="0")
+    assert (lab.wd / "flag").exists()
+    assert "<parent_observations>" not in str(lab.bodies[3]["input"])
+
+    subprocess.run(["git", "init", "-q"], cwd=lab.wd, check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=t@example.com",
+                    "commit", "--allow-empty", "-qm", "init"], cwd=lab.wd, check=True)
+    worker = call("subagent", mode="worker", worktree=True, branch="audit",
+                  prompt="Audit carriers")
+    lab.run([[stats, DONE], [worker, DONE], OK, OK], sid="isolated")
+    child = str(lab.bodies[2]["input"])
+    assert "Audit carriers" in child and "<parent_observations>" not in child

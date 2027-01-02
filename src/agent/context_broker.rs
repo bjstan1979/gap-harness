@@ -11,6 +11,7 @@
 //! skipped (or read fresh from `run_cwd` when explicitly requested), preventing
 //! cross-worktree hallucinations.
 
+mod observations;
 use crate::agent::shell::truncate_middle;
 use crate::agent::tools::resolve_path;
 use serde_json::Value;
@@ -64,11 +65,25 @@ struct ContextBrokerInner {
 #[derive(Clone, Default, Debug)]
 pub struct ContextBroker {
     inner: Arc<Mutex<ContextBrokerInner>>,
+    observations: Arc<[observations::Fact]>,
+    origin: PathBuf,
 }
 
 impl ContextBroker {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn for_delegation(
+        &self,
+        entries: &[super::session::SessionEntry],
+        cwd: &Path,
+    ) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            origin: cwd.to_owned(),
+            observations: observations::collect(entries).into(),
+        }
     }
 
     /// Record a UTF-8 file read by the parent agent inside `workspace_root`.
@@ -309,6 +324,20 @@ impl ContextBroker {
                 "<context_files>\nPre-loaded context files and any explicit requests that could not be loaded:\n\n{}\n</context_files>",
                 sections.join("\n\n")
             ));
+        }
+
+        if auto_context
+            && !is_worktree
+            && run_cwd == self.origin
+            && let Some(block) = observations::select(
+                &self.observations,
+                raw_prompt,
+                MAX_CONTEXT_TOTAL_CHARS
+                    .saturating_sub(total_chars)
+                    .min(MAX_AUTO_CONTEXT_CHARS.saturating_sub(auto_chars)),
+            )
+        {
+            blocks.push(block);
         }
 
         if !upstream.is_empty() {

@@ -219,6 +219,8 @@ python3 evals/cache_report.py events.jsonl
 
 原生 `subagent` 支持 1–12 个并发或带依赖关系（`depends_on`）的进程内子代理，提供只读探索（`explore`）和可写工作（`worker`）两种模式，以及同步（`run`）和异步后台（`start`/`status`/`wait`/`cancel`）调用。传 `auto_context: false` 可关闭自动选取文件，仍可用 `context_files` 显式提供；预加载的完整小文件会同步写入子代理视图，首轮可直接整文件编辑。独立写入可使用 Git worktree 隔离并在 `auto_merge` 后执行 `verify`。子代理不启用父级 `GapGate` 门控并拥有独立的文件撤销栈。
 
+默认开启的 `auto_context` 还会按子任务关键词，从本轮主代理近期成功的 Bash 输出中选取数字统计（最多 16 条，共 1,600 字节）。每条附来源 ID，使用前应核实。独立 worktree 或不同工作目录不会继承这些统计。传 `auto_context: false` 可同时关闭统计继承和自动文件选择，显式 `context_files` 仍有效。
+
 以下示例说明如何通过 CLI 从外部编排多个独立进程（多个子 Agent 需要写文件时，让它们各用一个 `git worktree`）：
 
 ```bash

@@ -2,6 +2,8 @@
 
 User-visible changes are grouped by release. Add new entries under **Unreleased**
 using `### Added`, `### Changed`, `### Fixed` or `### Security` as needed.
+
+- Subagents can reuse task-relevant numeric summaries from recent parent Bash output without inheriting the full conversation. Set `auto_context: false` to opt out.
 See [release instructions](README.md#releases) · [中文发布流程](README.zh-CN.md#发布).
 
 ## [Unreleased]

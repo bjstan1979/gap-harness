@@ -781,7 +781,9 @@ impl AgentRuntime {
             mcp_servers: std::sync::Arc::clone(&self.mcp_servers),
             depth: self.subagent_depth,
             channels: self.channels.clone(),
-            context_broker: self.context_broker.clone(),
+            context_broker: self
+                .context_broker
+                .for_delegation(&self.session.entries, &self.cwd),
             parent_cancel: cancel.clone(),
             events: events.cloned(),
         }
