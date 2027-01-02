@@ -51,7 +51,7 @@
   },
   {
     "name": "repo_map",
-    "description": "Use on unfamiliar or multi-module repos before reading many files: omit path for module layout, pass path for file symbols and line numbers.",
+    "description": "Optional directory layout or per-file symbol map: omit path for module layout, pass path for file symbols and line numbers.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -301,7 +301,7 @@
   },
   {
     "name": "bash",
-    "description": "Run shell commands (tests, builds, git). Do not use bash/python/cat/sed to read or edit files; use read and edit (pass edit.verify to run checks in the same turn).",
+    "description": "Run shell commands (tests, builds, git, scripts). Prefer read/edit for targeted file inspection and tracked edits.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -398,7 +398,7 @@
           "description": "Worker IDs for status/wait/cancel. Omit to wait for all."
         },
         "wait_all": {"type": "boolean", "description": "Default true (wait for all listed/active units in one call); false returns on first completion."},
-        "timeout": {"type": "integer", "description": "Wait: omit for 300s default (returns immediately once ready; avoid short polling timeouts)."},
+        "timeout": {"type": "integer", "description": "Wait: omit for 300s default (blocks until ready and returns immediately on completion; no need for short polling timeouts)."},
         "prompt": {"type": "string"},
         "name": {"type": "string"},
         "mode": {"type": "string", "enum": ["explore", "worker"]},

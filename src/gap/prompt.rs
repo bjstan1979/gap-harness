@@ -300,7 +300,7 @@ pub fn list_workspace_snapshot(cwd: &Path) -> Option<String> {
         format!("depth > {MAX_SCAN_DEPTH}")
     };
     Some(format!(
-        "Workspace top-level ({scope_note}; use repo_map for module layout and path symbols): {}{tail}",
+        "Workspace top-level ({scope_note}): {}{tail}",
         top.join(", ")
     ))
 }
@@ -802,11 +802,10 @@ mod tests {
         }
         let large = list_workspace_snapshot(dir.path()).unwrap();
         assert!(
-            large.starts_with(
-                "Workspace top-level (>40 files; use repo_map for module layout and path symbols): "
-            ),
+            large.starts_with("Workspace top-level (>40 files): "),
             "{large}"
         );
+        assert!(!large.contains("repo_map"), "{large}");
     }
 
     #[test]

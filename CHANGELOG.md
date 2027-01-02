@@ -24,9 +24,10 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
   on turn 1.
 - Clarified leaf subagent prompts and `<parent_request>` framing so subagents
   ignore parent orchestration directives (such as spawning nested subagents)
-  and avoid redundant turn-1 `repo_map` calls, omitted `mcp_search`/`mcp_call`
-  from subagent schemas when no MCP servers are configured, clarified
-  `subagent` wait guidance against short polling timeouts, and prevented
+  and know workspace layout and preloaded files are already in context, removed
+  prescriptive `repo_map` and `bash` workflow nudges from environment/tool
+  descriptions, omitted `mcp_search`/`mcp_call` from subagent schemas when no
+  MCP servers are configured, clarified `subagent` wait behavior, and prevented
   concurrent `worktree: false` workers from attributing sibling or parent
   workspace edits to their own `modified_files` and `outlines`.
 - Restored `glob` and `history_ref` as resident tools, and restored
