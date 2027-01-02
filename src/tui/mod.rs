@@ -126,6 +126,7 @@ enum KeyAction {
         persist: bool,
     },
     ClearSubagentModel(ModelPickerTarget),
+    CycleSubagentEffort(ModelPickerTarget),
     SelectAccount(String),
     RemoveAccount(String),
     SelectSession(PathBuf),
@@ -893,6 +894,9 @@ impl Frontend {
             KeyAction::ClearSubagentModel(target) => {
                 self.clear_subagent_model(target).await;
             }
+            KeyAction::CycleSubagentEffort(target) => {
+                self.cycle_subagent_effort(target).await;
+            }
             KeyAction::SelectAccount(name) => {
                 self.select_account(&name).await;
             }
@@ -1221,9 +1225,62 @@ impl Frontend {
         {
             self.app.saved_subagent_models = saved;
         }
+        if let Ok(saved) =
+            crate::model_default::SubagentModelDefaults::clear_effort(self.app.provider, role)
+        {
+            self.app.saved_subagent_models = saved;
+        }
         self.set_role_model(role, None).await;
-        self.app
-            .push_system(format!("Cleared {} model (now inheriting).", role.label()));
+        self.set_role_effort(role, None).await;
+        self.app.push_system(format!(
+            "Cleared {} model & thinking (now inheriting).",
+            role.label()
+        ));
+    }
+
+    async fn cycle_subagent_effort(&mut self, target: ModelPickerTarget) {
+        let Some(role) = target.subagent_role() else {
+            return;
+        };
+        let effective_model = self
+            .app
+            .subagent_models
+            .get(role)
+            .or(self.app.subagent_models.subagent.as_deref())
+            .unwrap_or(self.app.model.as_str())
+            .to_owned();
+        let next = crate::model_default::cycle_subagent_thinking_level(
+            self.app.provider,
+            &effective_model,
+            self.app.subagent_models.effort(role),
+        );
+        let save_res = match next.as_deref() {
+            Some(level) => crate::model_default::SubagentModelDefaults::set_effort(
+                self.app.provider,
+                role,
+                level,
+            ),
+            None => {
+                crate::model_default::SubagentModelDefaults::clear_effort(self.app.provider, role)
+            }
+        };
+        match save_res {
+            Ok(saved) => self.app.saved_subagent_models = saved,
+            Err(e) => {
+                self.app.push_system(format!("{e:#}"));
+                return;
+            }
+        }
+        self.set_role_effort(role, next.clone()).await;
+        match next {
+            Some(level) => self
+                .app
+                .push_system(format!("{} thinking saved: {level}", role.label())),
+            None => self.app.push_system(format!(
+                "Cleared {} thinking (now inheriting).",
+                role.label()
+            )),
+        }
     }
 
     fn probe_quota(&mut self) {

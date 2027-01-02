@@ -578,15 +578,16 @@ fn pick_model(spec: &SubagentSpec, parent: &ParentSubagentCtx) -> String {
     qualify_for_parent(overrides.resolve(spec.mode, &parent.parent_model).0, parent)
 }
 
-/// Resolve explicit task > environment > parent without an adaptive effort tier.
+/// Resolve explicit task > environment > configured role effort > parent without an adaptive effort tier.
 fn select_reasoning_effort(
     task: Option<&str>,
     env: Option<&str>,
+    configured: Option<&str>,
     parent: Option<&str>,
     provider: crate::provider::types::ProviderKind,
     model: &str,
 ) -> Option<String> {
-    let requested = [task, env]
+    let requested = [task, env, configured]
         .into_iter()
         .flatten()
         .map(str::trim)
@@ -602,6 +603,23 @@ fn select_reasoning_effort(
             provider, model, &level,
         )),
     }
+}
+
+/// Short bounded stagger before releasing sibling subagents 2..N in an initial
+/// wave so sibling #1 lands first and warms the shared prompt-cache prefix.
+fn sibling_warmup_stagger(initial_ready: usize, env_ms: Option<&str>) -> std::time::Duration {
+    if initial_ready <= 1 {
+        return std::time::Duration::ZERO;
+    }
+    let ms = match env_ms.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(0) => 0,
+            Ok(v) => v.min(5_000),
+            Err(_) => 1_500,
+        },
+        None => 1_500,
+    };
+    std::time::Duration::from_millis(ms)
 }
 
 fn sanitize_branch_part(raw: &str) -> String {
@@ -1245,6 +1263,7 @@ async fn run_one_subagent(
     child.reasoning_effort = select_reasoning_effort(
         spec.reasoning_effort.as_deref(),
         std::env::var("GAP_SUBAGENT_EFFORT").ok().as_deref(),
+        parent.parent_subagent_models.effective_effort(spec.mode),
         parent.parent_reasoning_effort.as_deref(),
         parent.provider.kind(),
         &model,
@@ -1829,10 +1848,17 @@ async fn execute_batch_graph(
     let shared_workspace_concurrent = progress_worker_id.is_some()
         || direct_workers > 1
         || parent.channels.running_worker_count() > 0;
+    let initial_stagger = sibling_warmup_stagger(
+        ready.len().min(max_conc),
+        std::env::var("GAP_SUBAGENT_STAGGER_MS").ok().as_deref(),
+    );
+    let mut initial_spawned = 0usize;
     let spawn_ready = |ready: &mut Vec<usize>,
                        join_set: &mut JoinSet<(usize, AsyncWorkerOutcome)>,
                        running_names: &mut HashMap<usize, String>,
-                       artifacts: &HashMap<usize, UpstreamArtifact>| {
+                       artifacts: &HashMap<usize, UpstreamArtifact>,
+                       initial_wave: bool,
+                       initial_spawned: &mut usize| {
         while join_set.len() < max_conc && !ready.is_empty() {
             let idx = ready.remove(0);
             let spec = batch.specs[idx].clone();
@@ -1843,10 +1869,24 @@ async fn execute_batch_graph(
             running_names.insert(idx, spec.label.clone());
             let cwd_buf = cwd.clone();
             let parent_clone = parent.clone();
-            let cancel = cancel_rx.clone();
+            let mut cancel = cancel_rx.clone();
             let contract = batch.contract.clone();
             let ui_id = ui_ids[idx].clone();
+            let warmup_delay = if initial_wave && *initial_spawned > 0 {
+                initial_stagger
+            } else {
+                std::time::Duration::ZERO
+            };
+            if initial_wave {
+                *initial_spawned += 1;
+            }
             join_set.spawn(async move {
+                if !warmup_delay.is_zero() && !*cancel.borrow() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(warmup_delay) => {}
+                        _ = cancel.changed() => {}
+                    }
+                }
                 let outcome = run_one_subagent_boxed(
                     spec,
                     cwd_buf,
@@ -1864,7 +1904,14 @@ async fn execute_batch_graph(
         }
     };
 
-    spawn_ready(&mut ready, &mut join_set, &mut running_names, &artifacts);
+    spawn_ready(
+        &mut ready,
+        &mut join_set,
+        &mut running_names,
+        &artifacts,
+        true,
+        &mut initial_spawned,
+    );
     if let Some(ref wid) = progress_worker_id {
         let active: Vec<String> = running_names.values().cloned().collect();
         parent.channels.update_worker_activity(
@@ -1956,7 +2003,14 @@ async fn execute_batch_graph(
 
         sort_ready(&mut ready, &batch.plan.priorities);
         if !*cancel_rx.borrow() {
-            spawn_ready(&mut ready, &mut join_set, &mut running_names, &artifacts);
+            spawn_ready(
+                &mut ready,
+                &mut join_set,
+                &mut running_names,
+                &artifacts,
+                false,
+                &mut initial_spawned,
+            );
         }
         if let Some(ref wid) = progress_worker_id {
             let active: Vec<String> = running_names.values().cloned().collect();
@@ -2517,36 +2571,71 @@ mod tests {
     }
 
     #[test]
-    fn subagent_effort_prefers_explicit_then_environment_then_inheritance() {
-        let effort = |task, env, parent| {
+    fn subagent_effort_prefers_explicit_then_environment_then_configured_then_inheritance() {
+        let effort = |task, env, configured, parent| {
             select_reasoning_effort(
                 task,
                 env,
+                configured,
                 parent,
                 crate::provider::types::ProviderKind::Codex,
                 "gpt-5.5",
             )
         };
-        assert_eq!(effort(None, None, None), None);
-        assert_eq!(effort(None, None, Some("high")).as_deref(), Some("high"));
+        assert_eq!(effort(None, None, None, None), None);
         assert_eq!(
-            effort(None, Some("low"), Some("high")).as_deref(),
-            Some("low")
+            effort(None, None, None, Some("high")).as_deref(),
+            Some("high")
         );
         assert_eq!(
-            effort(Some(" Medium "), Some("low"), Some("high")).as_deref(),
+            effort(None, None, Some("medium"), Some("high")).as_deref(),
             Some("medium")
         );
         assert_eq!(
-            effort(Some("inherit"), Some("low"), Some("high")).as_deref(),
+            effort(None, Some("low"), Some("medium"), Some("high")).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            effort(Some(" Medium "), Some("low"), Some("high"), Some("high")).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            effort(Some("inherit"), Some("low"), Some("medium"), Some("high")).as_deref(),
             Some("high")
         );
-        assert_eq!(effort(Some("inherit"), Some("low"), None), None);
         assert_eq!(
-            effort(Some("off"), Some("low"), Some("high")).as_deref(),
+            effort(Some("inherit"), Some("low"), Some("medium"), None),
+            None
+        );
+        assert_eq!(
+            effort(Some("off"), Some("low"), Some("medium"), Some("high")).as_deref(),
             Some("off")
         );
-        assert_eq!(effort(Some("minimal"), None, None).as_deref(), Some("low"));
+        assert_eq!(
+            effort(Some("minimal"), None, None, None).as_deref(),
+            Some("low")
+        );
+    }
+
+    #[test]
+    fn sibling_warmup_stagger_respects_fanout_and_env() {
+        assert_eq!(sibling_warmup_stagger(1, None), std::time::Duration::ZERO);
+        assert_eq!(
+            sibling_warmup_stagger(3, None),
+            std::time::Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            sibling_warmup_stagger(3, Some("0")),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            sibling_warmup_stagger(3, Some("800")),
+            std::time::Duration::from_millis(800)
+        );
+        assert_eq!(
+            sibling_warmup_stagger(3, Some("99999")),
+            std::time::Duration::from_millis(5_000)
+        );
     }
 
     #[test]
@@ -2640,6 +2729,7 @@ mod tests {
                 subagent: Some("gpt-6.2-mini".into()),
                 worker: None,
                 fast: Some("gpt-5.3-codex-spark".into()),
+                ..Default::default()
             },
             parent_context_window: 200_000,
             parent_reasoning_effort: Some("medium".into()),

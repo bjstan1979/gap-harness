@@ -1314,8 +1314,15 @@ fn subagent_model_picker_cycles_roles_and_supports_save_and_clear() {
             persist: true
         }) if model.id == "mini"
     ));
-    // Tab advances to Fast (Explore), Ctrl+R emits ClearSubagentModel(Fast).
+    // Tab advances to Fast (Explore), Ctrl+T cycles thinking, Ctrl+R emits ClearSubagentModel(Fast).
     handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)
+        ),
+        Some(KeyAction::CycleSubagentEffort(ModelPickerTarget::Fast))
+    ));
     assert!(matches!(
         handle_key(
             &mut app,

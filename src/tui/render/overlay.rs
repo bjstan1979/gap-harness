@@ -388,6 +388,7 @@ fn draw_model_picker(
         ModelPickerTarget::Compaction => &[("↑↓", "Move"), ("Enter", "Save"), ("Esc", "Close")],
         t_sub if t_sub.is_subagent() => &[
             ("Tab", "Role"),
+            ("Ctrl+T", "Thinking"),
             ("Enter", "Apply"),
             ("Ctrl+S", "Save"),
             ("Ctrl+R", "Clear"),
@@ -404,20 +405,23 @@ fn draw_model_picker(
                 ModelPickerTarget::Subagent,
                 "All",
                 app.subagent_models.subagent.as_deref(),
+                app.subagent_models.subagent_effort.as_deref(),
             ),
             (
                 ModelPickerTarget::Worker,
                 "Worker",
                 app.subagent_models.worker.as_deref(),
+                app.subagent_models.worker_effort.as_deref(),
             ),
             (
                 ModelPickerTarget::Fast,
                 "Explore",
                 app.subagent_models.fast.as_deref(),
+                app.subagent_models.fast_effort.as_deref(),
             ),
         ];
         let mut spans = vec![Span::styled(" ", Style::default().bg(t.overlay_bg))];
-        for (idx, (role_target, label, current)) in tabs.into_iter().enumerate() {
+        for (idx, (role_target, label, current, effort)) in tabs.into_iter().enumerate() {
             if idx > 0 {
                 spans.push(Span::styled("  ", Style::default().bg(t.overlay_bg)));
             }
@@ -425,12 +429,17 @@ fn draw_model_picker(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("inherit");
-            let short_val: String = val.chars().take(18).collect();
+            let short_val: String = val.chars().take(16).collect();
             let active_tab = target == role_target;
+            let effort_tag = match effort.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(e) => format!(" [{e}]"),
+                None if active_tab => " [inherit]".to_owned(),
+                None => String::new(),
+            };
             let text = if active_tab {
-                format!(" ● {label}: {short_val} ")
+                format!(" ● {label}: {short_val}{effort_tag} ")
             } else {
-                format!(" {label}: {short_val} ")
+                format!(" {label}: {short_val}{effort_tag} ")
             };
             let style = if active_tab {
                 Style::default()

@@ -84,20 +84,29 @@ fn receipt(content: &str, arguments: &str, id: &str) -> Option<String> {
         ));
     }
     let generated = args["patchFile"].is_string() || detail.starts_with(super::generated::TARGETS);
+    let recall = diff
+        .lines()
+        .last()
+        .filter(|l| l.starts_with("[edit output recall:") && l.contains("edit-output:"));
+    let applied_count = diff
+        .lines()
+        .filter(|line| line.starts_with("Applied "))
+        .count();
     if let Some(files) = args["files"]
         .as_array()
         .filter(|f| f.len() >= 3 || generated)
         && diff.len() >= 512
         && diff.starts_with("=== ")
         && !diff.contains("no-op skipped")
-        && !diff
-            .lines()
-            .any(|line| line.starts_with('[') && !line.starts_with("[line shift:"))
-        && diff
-            .lines()
-            .filter(|line| line.starts_with("Applied "))
-            .count()
-            == files.len()
+        && !diff.lines().any(|line| {
+            line.starts_with('[')
+                && !line.starts_with("[line shift:")
+                && !(recall.is_some()
+                    && (line.starts_with("[inline edit output truncated:")
+                        || line.starts_with("[edit output recall:")))
+        })
+        && ((recall.is_none() && applied_count == files.len())
+            || (recall.is_some() && generated && applied_count > 0))
         && files
             .iter()
             .all(|f| f["path"].is_string() && (generated || f["edits"].is_array()))
@@ -112,8 +121,9 @@ fn receipt(content: &str, arguments: &str, id: &str) -> Option<String> {
                 shifts.push_str(&format!("{path} {line}\n"));
             }
         }
+        let suffix = recall.map(|r| format!("\n{r}")).unwrap_or_default();
         return Some(format!(
-            "{}{shifts}Applied changes to {} files. Details: history_ref({{\"entryId\":\"{id}\"}})",
+            "{}{shifts}Applied changes to {} files. Details: history_ref({{\"entryId\":\"{id}\"}}){suffix}",
             prefix,
             files.len()
         ));
@@ -259,5 +269,25 @@ mod generated_tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn truncated_patch_file_compacts_to_short_receipt_with_recall() {
+        let targets = json!([
+            {"path": "a.py"},
+            {"path": "b.py"},
+            {"path": "c.py"},
+            {"path": "d.py"}
+        ]);
+        let body = format!(
+            "{}{targets}\n=== a.py ===\nApplied 1 edit(s) to a.py:\n@@ -1,1 +1,1 @@\n+   1 | {}\n[inline edit output truncated: 4526 of 12718 bytes omitted (6144..10670)]\n=== d.py ===\nApplied 1 edit(s) to d.py:\n[edit output recall: omitted bytes 6144..10670/12718; history_ref({{\"entryId\":\"edit-output:3:abc\",\"offset\":6144}}) (byte offset or pattern)]",
+            super::super::generated::TARGETS,
+            "x".repeat(700)
+        );
+        let short = receipt(&body, r#"{"patchFile":"p.json"}"#, "e_49").unwrap();
+        assert!(short.len() < 400, "expected compact receipt, got {short}");
+        assert!(short.contains("Applied changes to 4 files."));
+        assert!(short.contains(r#"history_ref({"entryId":"e_49"})"#));
+        assert!(short.contains("[edit output recall:"));
     }
 }

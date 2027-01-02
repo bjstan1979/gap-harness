@@ -592,6 +592,12 @@ pub struct ProviderSubagentModels {
     pub worker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_effort: Option<String>,
 }
 
 impl ProviderSubagentModels {
@@ -614,8 +620,68 @@ impl ProviderSubagentModels {
         }
     }
 
+    pub fn effort(&self, role: SubagentRole) -> Option<&str> {
+        match role {
+            SubagentRole::Subagent => self.subagent_effort.as_deref(),
+            SubagentRole::Worker => self.worker_effort.as_deref(),
+            SubagentRole::Fast => self.fast_effort.as_deref(),
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_effort(&mut self, role: SubagentRole, value: Option<String>) {
+        let cleaned = value
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "inherit" | "default"));
+        match role {
+            SubagentRole::Subagent => self.subagent_effort = cleaned,
+            SubagentRole::Worker => self.worker_effort = cleaned,
+            SubagentRole::Fast => self.fast_effort = cleaned,
+        }
+    }
+
+    pub fn effective_effort(&self, mode: crate::agent::runner::SubagentMode) -> Option<&str> {
+        match mode {
+            crate::agent::runner::SubagentMode::Worker => self
+                .effort(SubagentRole::Worker)
+                .or_else(|| self.effort(SubagentRole::Subagent)),
+            crate::agent::runner::SubagentMode::Explore => self
+                .effort(SubagentRole::Fast)
+                .or_else(|| self.effort(SubagentRole::Subagent)),
+            crate::agent::runner::SubagentMode::Root => self.effort(SubagentRole::Subagent),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.subagent.is_none() && self.worker.is_none() && self.fast.is_none()
+        self.subagent.is_none()
+            && self.worker.is_none()
+            && self.fast.is_none()
+            && self.subagent_effort.is_none()
+            && self.worker_effort.is_none()
+            && self.fast_effort.is_none()
+    }
+}
+
+/// Cycle a subagent role's thinking effort through `None` (inherit) -> supported
+/// levels for `model` -> `None` (inherit).
+pub fn cycle_subagent_thinking_level(
+    provider: ProviderKind,
+    model: &str,
+    current: Option<&str>,
+) -> Option<String> {
+    let levels = supported_thinking_levels(provider, model);
+    if levels.is_empty() {
+        return None;
+    }
+    let Some(cur) = current.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(levels[0].clone());
+    };
+    let clamped = clamp_thinking_level(provider, model, cur);
+    match levels.iter().position(|l| l == &clamped) {
+        Some(idx) if idx + 1 < levels.len() => Some(levels[idx + 1].clone()),
+        Some(_) => None,
+        None => Some(levels[0].clone()),
     }
 }
 
@@ -717,6 +783,64 @@ impl SubagentModelDefaults {
         let mut map = Self::load_all_from(path);
         let entry = map.entry(provider.as_str().to_owned()).or_default();
         entry.set_role(role, None);
+        let updated = entry.clone();
+        if entry.is_empty() {
+            map.remove(provider.as_str());
+        }
+        if path.exists() || !map.is_empty() {
+            atomic_write_checked(path, &serde_json::to_vec_pretty(&map)?, || Ok(()))
+                .with_context(|| format!("Cannot save subagent models to {}", path.display()))?;
+        }
+        Ok(updated)
+    }
+
+    pub fn set_effort(
+        provider: ProviderKind,
+        role: SubagentRole,
+        effort: &str,
+    ) -> Result<ProviderSubagentModels> {
+        let path = Self::path()?;
+        Self::set_effort_at(&path, provider, role, effort)
+    }
+
+    fn set_effort_at(
+        path: &Path,
+        provider: ProviderKind,
+        role: SubagentRole,
+        effort: &str,
+    ) -> Result<ProviderSubagentModels> {
+        let trimmed = effort.trim().to_ascii_lowercase();
+        ensure!(!trimmed.is_empty(), "Empty thinking level");
+        let mut map = Self::load_all_from(path);
+        let entry = map.entry(provider.as_str().to_owned()).or_default();
+        entry.set_effort(role, Some(trimmed));
+        let updated = entry.clone();
+        if entry.is_empty() {
+            map.remove(provider.as_str());
+        }
+        if path.exists() || !map.is_empty() {
+            atomic_write_checked(path, &serde_json::to_vec_pretty(&map)?, || Ok(()))
+                .with_context(|| format!("Cannot save subagent models to {}", path.display()))?;
+        }
+        Ok(updated)
+    }
+
+    pub fn clear_effort(
+        provider: ProviderKind,
+        role: SubagentRole,
+    ) -> Result<ProviderSubagentModels> {
+        let path = Self::path()?;
+        Self::clear_effort_at(&path, provider, role)
+    }
+
+    fn clear_effort_at(
+        path: &Path,
+        provider: ProviderKind,
+        role: SubagentRole,
+    ) -> Result<ProviderSubagentModels> {
+        let mut map = Self::load_all_from(path);
+        let entry = map.entry(provider.as_str().to_owned()).or_default();
+        entry.set_effort(role, None);
         let updated = entry.clone();
         if entry.is_empty() {
             map.remove(provider.as_str());
@@ -998,5 +1122,74 @@ mod tests {
             compaction_reasoning_effort(ProviderKind::Codex, "gpt-6.2-sol"),
             Some("low".into())
         );
+    }
+
+    #[test]
+    fn subagent_effort_persists_and_cycles() {
+        let dir = std::env::temp_dir().join(format!(
+            "gap_harness_subagent_effort_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("subagent-models.json");
+
+        let saved = SubagentModelDefaults::set_effort_at(
+            &path,
+            ProviderKind::Codex,
+            SubagentRole::Subagent,
+            "medium",
+        )
+        .unwrap();
+        assert_eq!(saved.effort(SubagentRole::Subagent), Some("medium"));
+        assert_eq!(
+            saved.effective_effort(crate::agent::runner::SubagentMode::Worker),
+            Some("medium")
+        );
+
+        let saved = SubagentModelDefaults::set_effort_at(
+            &path,
+            ProviderKind::Codex,
+            SubagentRole::Worker,
+            "low",
+        )
+        .unwrap();
+        assert_eq!(
+            saved.effective_effort(crate::agent::runner::SubagentMode::Worker),
+            Some("low")
+        );
+        assert_eq!(
+            saved.effective_effort(crate::agent::runner::SubagentMode::Explore),
+            Some("medium")
+        );
+
+        let reloaded = SubagentModelDefaults::load_for_from(&path, ProviderKind::Codex);
+        assert_eq!(reloaded.effort(SubagentRole::Worker), Some("low"));
+        assert_eq!(reloaded.effort(SubagentRole::Subagent), Some("medium"));
+
+        let cleared = SubagentModelDefaults::clear_effort_at(
+            &path,
+            ProviderKind::Codex,
+            SubagentRole::Worker,
+        )
+        .unwrap();
+        assert_eq!(cleared.effort(SubagentRole::Worker), None);
+        assert_eq!(
+            cleared.effective_effort(crate::agent::runner::SubagentMode::Worker),
+            Some("medium")
+        );
+
+        let levels = supported_thinking_levels(ProviderKind::Codex, "gpt-6.2-sol");
+        assert!(!levels.is_empty());
+        let first = cycle_subagent_thinking_level(ProviderKind::Codex, "gpt-6.2-sol", None);
+        assert_eq!(first.as_deref(), Some(levels[0].as_str()));
+        let wrap = cycle_subagent_thinking_level(
+            ProviderKind::Codex,
+            "gpt-6.2-sol",
+            Some(levels.last().unwrap()),
+        );
+        assert_eq!(wrap, None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

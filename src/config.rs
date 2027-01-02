@@ -98,10 +98,10 @@ impl ExecutionConfig {
         )
     }
     fn parse(login: Option<&str>, units: Option<&str>) -> Self {
-        // Default from the Codex 1..6 stream concurrency scaling probe.
+        // Default kept conservative (4) to avoid upstream TTFT tail spikes under burst fan-out.
         Self {
             login_shell: matches!(trimmed(login), Some("1" | "true" | "yes")),
-            concurrency: positive(units).unwrap_or(6).min(8),
+            concurrency: positive(units).unwrap_or(4).min(8),
         }
     }
 }
@@ -207,7 +207,7 @@ mod tests {
         let config = ContextConfig::parse(Some("false"), Some(" 22000 "));
         assert!(config.enabled);
         assert_eq!(config.override_tokens, Some(22000));
-        assert_eq!(ExecutionConfig::parse(None, Some("0")).concurrency, 6);
+        assert_eq!(ExecutionConfig::parse(None, Some("0")).concurrency, 4);
         assert!(!ExecutionConfig::parse(Some("TRUE"), None).login_shell);
         let exec = ExecutionConfig::parse(Some(" yes "), Some("99"));
         assert!(exec.login_shell);

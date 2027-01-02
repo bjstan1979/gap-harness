@@ -134,8 +134,20 @@ impl AgentRuntime {
         let (all_m, all_src) = self.effective_subagent_model();
         let (worker_m, worker_src) = self.effective_worker_model();
         let (fast_m, fast_src) = self.effective_fast_model();
+        let all_e = self
+            .subagent_models
+            .effective_effort(super::SubagentMode::Root)
+            .unwrap_or("inherit");
+        let worker_e = self
+            .subagent_models
+            .effective_effort(super::SubagentMode::Worker)
+            .unwrap_or("inherit");
+        let fast_e = self
+            .subagent_models
+            .effective_effort(super::SubagentMode::Explore)
+            .unwrap_or("inherit");
         format!(
-            "Subagent models:\n  All (fallback): {all_m} ({all_src})\n  Worker:         {worker_m} ({worker_src})\n  Explore (fast): {fast_m} ({fast_src})"
+            "Subagent models:\n  All (fallback): {all_m} ({all_src}) · thinking: {all_e}\n  Worker:         {worker_m} ({worker_src}) · thinking: {worker_e}\n  Explore (fast): {fast_m} ({fast_src}) · thinking: {fast_e}"
         )
     }
 

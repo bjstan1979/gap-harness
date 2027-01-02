@@ -291,6 +291,10 @@ impl Frontend {
             .split_once(char::is_whitespace)
             .map(|(h, r)| (h, r.trim()))
             .unwrap_or((arg, ""));
+        if head.eq_ignore_ascii_case("effort") || head.eq_ignore_ascii_case("thinking") {
+            self.role_effort(rest, SubagentRole::Subagent).await;
+            return;
+        }
         if head.eq_ignore_ascii_case("worker") {
             self.role_model(rest, SubagentRole::Worker).await;
             return;
@@ -352,9 +356,71 @@ impl Frontend {
             .await;
     }
 
+    pub(super) async fn set_role_effort(&mut self, role: SubagentRole, effort: Option<String>) {
+        self.app.subagent_models.set_effort(role, effort.clone());
+        self.configure(move |rt| rt.subagent_models.set_effort(role, effort))
+            .await;
+    }
+
+    /// `/subagent-model [worker|explore] effort <level|clear|inherit|status>`.
+    async fn role_effort(&mut self, arg: &str, role: SubagentRole) {
+        let arg = arg.trim();
+        let label = role.label();
+        if arg.is_empty() || arg.eq_ignore_ascii_case("status") {
+            let eff = self.app.subagent_models.effort(role).unwrap_or("inherit");
+            self.app.push_system(format!("{label} thinking: {eff}"));
+            return;
+        }
+        let lower = arg.to_ascii_lowercase();
+        let clear = matches!(lower.as_str(), "clear" | "reset" | "default" | "inherit");
+        if clear {
+            match SubagentModelDefaults::clear_effort(self.app.provider, role) {
+                Ok(saved) => self.app.saved_subagent_models = saved,
+                Err(e) => {
+                    self.app.push_system(format!("{e:#}"));
+                    return;
+                }
+            }
+            self.set_role_effort(role, None).await;
+            self.app
+                .push_system(format!("Cleared {label} thinking (now inheriting)."));
+            return;
+        }
+        let effective_model = self
+            .app
+            .subagent_models
+            .get(role)
+            .or(self.app.subagent_models.subagent.as_deref())
+            .unwrap_or(self.app.model.as_str())
+            .to_owned();
+        let clamped = if lower == "none" {
+            "off".to_owned()
+        } else {
+            crate::model_default::clamp_thinking_level(self.app.provider, &effective_model, &lower)
+        };
+        match SubagentModelDefaults::set_effort(self.app.provider, role, &clamped) {
+            Ok(saved) => self.app.saved_subagent_models = saved,
+            Err(e) => {
+                self.app.push_system(format!("{e:#}"));
+                return;
+            }
+        }
+        self.set_role_effort(role, Some(clamped.clone())).await;
+        self.app
+            .push_system(format!("{label} thinking saved: {clamped}"));
+    }
+
     /// `/subagent-model worker …` and `/subagent-model explore …`.
     async fn role_model(&mut self, arg: &str, role: SubagentRole) {
         let arg = arg.trim();
+        let (head, rest) = arg
+            .split_once(char::is_whitespace)
+            .map(|(h, r)| (h, r.trim()))
+            .unwrap_or((arg, ""));
+        if head.eq_ignore_ascii_case("effort") || head.eq_ignore_ascii_case("thinking") {
+            self.role_effort(rest, role).await;
+            return;
+        }
         let (picker, label, clear_message) = match role {
             SubagentRole::Worker => (
                 ModelPickerTarget::Worker,

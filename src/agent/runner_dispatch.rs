@@ -553,10 +553,7 @@ fn classify_call(name: &str, args: &Value) -> WaveKind {
             WaveKind::Read
         }
         Tool::Undo if args["action"].as_str() == Some("list") => WaveKind::Read,
-        Tool::Write if !args["sourceFile"].is_null() || !args["verify"].is_null() => {
-            WaveKind::Exclusive
-        }
-        Tool::Edit if !args["verify"].is_null() => WaveKind::Exclusive,
+        Tool::Write if !args["sourceFile"].is_null() => WaveKind::Exclusive,
         Tool::Edit | Tool::Write => WaveKind::Write,
         Tool::Subagent if subagent_needs_exclusive(args) => WaveKind::Exclusive,
         Tool::Bash | Tool::BgTask | Tool::Subagent | Tool::McpCall | Tool::ScriptCall => {
@@ -567,6 +564,14 @@ fn classify_call(name: &str, args: &Value) -> WaveKind {
 }
 
 impl PreparedCall {
+    fn has_verify(&self) -> bool {
+        matches!(self.tc.name.as_str(), "edit" | "write")
+            && self
+                .parsed
+                .as_ref()
+                .is_ok_and(|args| !args["verify"].is_null())
+    }
+
     fn target(&self, cwd: &Path) -> Option<PathBuf> {
         self.parsed.as_ref().ok()?["path"]
             .as_str()
@@ -775,12 +780,16 @@ fn next_wave(
 ) -> Option<(WaveKind, Vec<PreparedCall>)> {
     let first = data.pop_front()?;
     let mut kind = first.kind;
+    let mut wave_has_verify = first.has_verify();
     let mut wave = vec![first];
     let mut accesses = Vec::new();
     let ignore_paths = OnceCell::new();
     while let Some(next) = data.front() {
         match (kind, next.kind) {
             (WaveKind::Read | WaveKind::Write, WaveKind::Read | WaveKind::Write) => {
+                if wave_has_verify && next.kind == WaveKind::Read {
+                    break;
+                }
                 if kind == WaveKind::Write || next.kind == WaveKind::Write {
                     // Read-only waves do not need filesystem identity checks.
                     accesses.extend(wave[accesses.len()..].iter().map(|item| item.access(cwd)));
@@ -803,6 +812,7 @@ fn next_wave(
                     accesses.push(access);
                     kind = WaveKind::Write;
                 }
+                wave_has_verify |= next.has_verify();
             }
             (WaveKind::Exec, WaveKind::Exec) => {}
             _ => break,
@@ -1475,7 +1485,12 @@ impl AgentRuntime {
                                 out.content.insert_str(0, &targets);
                             }
                             redact_tool_output(&item.tc.name, item.parsed.as_ref().ok(), &mut out);
-                            if is_root
+                            let defer_verify = matches!(item.tc.name.as_str(), "edit" | "write")
+                                && decision.as_ref() == Some(&ToolAdmission::Allow)
+                                && !out.is_error
+                                && item.parsed.as_ref().is_ok_and(|a| a["verify"].is_string());
+                            if !defer_verify
+                                && is_root
                                 && decision.as_ref() == Some(&ToolAdmission::Allow)
                                 && let Ok(ref args) = item.parsed
                                 && plugins_ref.has_after_result_hook(&item.tc.name)
@@ -1489,22 +1504,24 @@ impl AgentRuntime {
                                     )
                                     .await;
                             }
-                            (idx, out, terminated)
+                            (idx, out, terminated, defer_verify)
                         }
                     })
                     .collect();
-                let mut outputs: Vec<Option<(ToolOutput, bool)>> =
+                let mut outputs: Vec<Option<(ToolOutput, bool, bool)>> =
                     (0..wave.len()).map(|_| None).collect();
-                while let Some((idx, out, terminated)) = pending.next().await {
+                while let Some((idx, out, terminated, defer_verify)) = pending.next().await {
                     // Completion is a live notification of the bounded body output.
                     // Ordered finalization below owns evidence processing on the
                     // model/journal result; never send a second completion event.
-                    // Inline verification always runs in the exclusive wave.
+                    // Calls with deferred inline verify emit ToolCallEnd after verify finishes.
                     if wave[idx].tc.name == Tool::Edit.name() && out.is_error {
                         self.telemetry.record_edit_error(false);
                     }
-                    emit_tool_end(event_tx, &self.telemetry, &wave[idx].tc, &out);
-                    outputs[idx] = Some((out, terminated));
+                    if !defer_verify {
+                        emit_tool_end(event_tx, &self.telemetry, &wave[idx].tc, &out);
+                    }
+                    outputs[idx] = Some((out, terminated, defer_verify));
                 }
                 outputs
             };
@@ -1517,17 +1534,22 @@ impl AgentRuntime {
                     self.gate.tracker.begin_check_results(&self.cwd)
                 });
             }
-            for (item, out) in wave.into_iter().zip(outputs) {
-                let (mut out, terminated) = out.expect("all wave futures completed");
+            // Phase 1 finalization: finalize every applied write/edit in wave order
+            // so EvidenceTracker and FileViewTracker see all wave writes before any
+            // deferred inline verify command runs.
+            let mut staged: Vec<(PreparedCall, ToolOutput, bool, bool)> =
+                Vec::with_capacity(wave.len());
+            for (mut item, out) in wave.into_iter().zip(outputs) {
+                let (mut out, terminated, defer_verify) = out.expect("all wave futures completed");
                 all_terminated &= terminated;
-                if let Ok(mut args) = item.parsed {
+                if let Ok(ref mut args) = item.parsed {
                     if item.tc.name == Tool::Edit.name() && !out.is_error {
-                        crate::agent::edit::generated::recover_targets(&mut args, &out.content);
+                        crate::agent::edit::generated::recover_targets(args, &out.content);
                     }
                     time_finalization(event_tx, &item.tc.id, &mut self.session, |persist| {
                         finalize_tool_result(
                             &item.tc.name,
-                            &args,
+                            args,
                             &mut out,
                             &[],
                             &self.cwd,
@@ -1535,6 +1557,45 @@ impl AgentRuntime {
                             persist,
                         );
                     });
+                }
+                staged.push((item, out, terminated, defer_verify));
+            }
+            if check_wave {
+                self.gate.tracker.end_check_results();
+            }
+
+            // Phase 2: run deferred inline verify commands sequentially after all
+            // disjoint wave writes are on disk, deduplicating identical commands.
+            let mut seen_verifies: HashMap<
+                String,
+                (bool, Option<crate::gap::evidence::ProcessStatus>),
+            > = HashMap::new();
+            for (item, mut out, _terminated, defer_verify) in staged {
+                if defer_verify && let Ok(ref args) = item.parsed {
+                    let cmd_key = args["verify"].as_str().unwrap_or("").trim().to_owned();
+                    if let Some((verify_err, proc_status)) = seen_verifies.get(&cmd_key) {
+                        out.is_error = *verify_err;
+                        out.process = proc_status.clone();
+                        out.content = crate::gap::evidence::verified_edit_output(
+                            *verify_err,
+                            out.process.as_ref(),
+                            "[verify deduplicated: identical command already ran after all wave writes applied]",
+                            &out.content,
+                        );
+                    } else {
+                        self.run_inline_verify(&item.tc.id, args, &mut out, event_tx, cancel_rx)
+                            .await;
+                        seen_verifies.insert(cmd_key, (out.is_error, out.process.clone()));
+                    }
+                    redact_tool_output(&item.tc.name, Some(args), &mut out);
+                    if self.subagent_mode == SubagentMode::Root
+                        && self.plugins.has_after_result_hook(&item.tc.name)
+                    {
+                        self.plugins
+                            .on_tool_after_result(&item.tc.id, &item.tc.name, args, &mut out)
+                            .await;
+                    }
+                    emit_tool_end(event_tx, &self.telemetry, &item.tc, &out);
                 }
                 let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
                 slots[item.orig_idx] = Some(ChatMessage::Tool {
@@ -1545,9 +1606,6 @@ impl AgentRuntime {
                     is_error: out.is_error,
                     images: out.images,
                 });
-            }
-            if check_wave {
-                self.gate.tracker.end_check_results();
             }
             self.flush_ordered_slots(&mut slots, &mut next_persist, event_tx)?;
         }
@@ -1899,87 +1957,8 @@ impl AgentRuntime {
             self.telemetry.record_edit_error(false);
         }
         if verify {
-            let verify_targets = crate::agent::edit::snapshot_verify_targets(
-                &self.views,
-                &self.cwd,
-                &crate::gap::evidence::write_edit_paths(&args),
-            );
-            let check =
-                serde_json::json!({"command":args["verify"], "timeout":args["verify_timeout_sec"]});
-            if self.gate.armed && self.gate.enable_evidence {
-                self.gate.tracker.before_shell(&check, &self.cwd);
-            }
-            let env = SharedToolEnv {
-                cwd: &self.cwd,
-                views: &self.views,
-                undo: &self.undo,
-                session: &self.session,
-                events: Some(event_tx),
-                subagent_ctx: None,
-                context_broker: None,
-                mcp_servers: &self.mcp_servers,
-            };
-            // Keep the original command for evidence and journal replay.
-            let mut execution = check.clone();
-            let script = args["verify"].as_str().unwrap();
-            #[cfg(windows)]
-            let bash = crate::agent::shell_launch::launch(script)
-                .0
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .ends_with("bash.exe");
-            #[cfg(not(windows))]
-            let bash = true;
-            if bash {
-                execution["command"] = format!("set -o pipefail\n{script}").into();
-            }
-            let mut result =
-                execute_concurrent_tool(&item.tc.id, "bash", &execution, &env, cancel_rx.clone())
-                    .await;
-            let verify_modified =
-                crate::agent::edit::refresh_verify_targets(&self.views, &verify_targets);
-            if !verify_modified.is_empty() {
-                out.content.push_str(&format!(
-                    "\n[note: verify modified edited file(s): {}; line numbers may have shifted — use oldText or read before line-based edits]",
-                    verify_modified.join(", ")
-                ));
-            }
-            time_finalization(event_tx, &item.tc.id, &mut self.session, |persist| {
-                finalize_tool_result(
-                    "bash",
-                    &check,
-                    &mut result,
-                    &[],
-                    &self.cwd,
-                    &mut self.gate,
-                    persist,
-                );
-            });
-            let verify_err = result.is_error || result.process.as_ref().is_some_and(|s| s.failed());
-            out.process = result.process.take();
-            out.is_error = verify_err;
-            if verify_err {
-                self.telemetry.record_edit_error(true);
-                let context =
-                    crate::agent::edit::verify_context(&result.content, &self.cwd, &verify_targets);
-                if !context.is_empty() {
-                    let at = if out
-                        .content
-                        .starts_with(crate::agent::edit::generated::TARGETS)
-                    {
-                        out.content.find('\n').map_or(0, |pos| pos + 1)
-                    } else {
-                        0
-                    };
-                    out.content.insert_str(at, &context);
-                }
-            }
-            out.content = crate::gap::evidence::verified_edit_output(
-                verify_err,
-                out.process.as_ref(),
-                &result.content,
-                &out.content,
-            );
+            self.run_inline_verify(&item.tc.id, &args, &mut out, event_tx, cancel_rx)
+                .await;
         }
         let _ = event_tx.send(AgentEvent::GapStatus(self.gap_status_label().into()));
         redact_tool_output(&item.tc.name, Some(&args), &mut out);
@@ -2009,6 +1988,96 @@ impl AgentRuntime {
             },
             terminated,
         ))
+    }
+
+    async fn run_inline_verify(
+        &mut self,
+        call_id: &str,
+        args: &Value,
+        out: &mut ToolOutput,
+        event_tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel_rx: &watch::Receiver<bool>,
+    ) {
+        let verify_targets = crate::agent::edit::snapshot_verify_targets(
+            &self.views,
+            &self.cwd,
+            &crate::gap::evidence::write_edit_paths(args),
+        );
+        let check =
+            serde_json::json!({"command":args["verify"], "timeout":args["verify_timeout_sec"]});
+        if self.gate.armed && self.gate.enable_evidence {
+            self.gate.tracker.before_shell(&check, &self.cwd);
+        }
+        let env = SharedToolEnv {
+            cwd: &self.cwd,
+            views: &self.views,
+            undo: &self.undo,
+            session: &self.session,
+            events: Some(event_tx),
+            subagent_ctx: None,
+            context_broker: None,
+            mcp_servers: &self.mcp_servers,
+        };
+        // Keep the original command for evidence and journal replay.
+        let mut execution = check.clone();
+        let script = args["verify"].as_str().unwrap();
+        #[cfg(windows)]
+        let bash = crate::agent::shell_launch::launch(script)
+            .0
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("bash.exe");
+        #[cfg(not(windows))]
+        let bash = true;
+        if bash {
+            execution["command"] = format!("set -o pipefail\n{script}").into();
+        }
+        let mut result =
+            execute_concurrent_tool(call_id, "bash", &execution, &env, cancel_rx.clone()).await;
+        let verify_modified =
+            crate::agent::edit::refresh_verify_targets(&self.views, &verify_targets);
+        if !verify_modified.is_empty() {
+            out.content.push_str(&format!(
+                "\n[note: verify modified edited file(s): {}; line numbers may have shifted — use oldText or read before line-based edits]",
+                verify_modified.join(", ")
+            ));
+        }
+        time_finalization(event_tx, call_id, &mut self.session, |persist| {
+            finalize_tool_result(
+                "bash",
+                &check,
+                &mut result,
+                &[],
+                &self.cwd,
+                &mut self.gate,
+                persist,
+            );
+        });
+        let verify_err = result.is_error || result.process.as_ref().is_some_and(|s| s.failed());
+        out.process = result.process.take();
+        out.is_error = verify_err;
+        if verify_err {
+            self.telemetry.record_edit_error(true);
+            let context =
+                crate::agent::edit::verify_context(&result.content, &self.cwd, &verify_targets);
+            if !context.is_empty() {
+                let at = if out
+                    .content
+                    .starts_with(crate::agent::edit::generated::TARGETS)
+                {
+                    out.content.find('\n').map_or(0, |pos| pos + 1)
+                } else {
+                    0
+                };
+                out.content.insert_str(at, &context);
+            }
+        }
+        out.content = crate::gap::evidence::verified_edit_output(
+            verify_err,
+            out.process.as_ref(),
+            &result.content,
+            &out.content,
+        );
     }
 }
 
@@ -3556,5 +3625,95 @@ mod tests {
             .unwrap();
         assert!(!last.1, "{}", last.0);
         assert!(last.0.contains("OK_WRITE_VERIFY"), "{}", last.0);
+    }
+
+    #[tokio::test]
+    async fn disjoint_writes_with_verify_apply_before_verify_and_deduplicate_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "old-a\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "old-b\n").unwrap();
+
+        let verify_cmd = "python3 -c \"import pathlib; assert pathlib.Path('a.txt').read_text() == 'new-a\\n'; assert pathlib.Path('b.txt').read_text() == 'new-b\\n'; p = pathlib.Path('verify_runs.txt'); p.write_text((p.read_text() if p.exists() else '') + '1\\n'); print('BOTH_PRESENT')\"";
+        let c1 = tc(
+            "e1",
+            "edit",
+            &serde_json::json!({"path":"a.txt","edits":[{"oldText":"old-a","newText":"new-a"}],"verify":verify_cmd}).to_string(),
+        );
+        let c2 = tc(
+            "e2",
+            "edit",
+            &serde_json::json!({"path":"b.txt","edits":[{"oldText":"old-b","newText":"new-b"}],"verify":verify_cmd}).to_string(),
+        );
+        let c3 = tc("r1", "read", r#"{"path":"a.txt"}"#);
+
+        // Disjoint writes with verify stay in one Write wave; trailing Read splits into next wave.
+        let (_, mut prepared) = prepare_calls(vec![c1.clone(), c2.clone(), c3]);
+        let (kind1, wave1) = next_wave(&mut prepared, &ws).unwrap();
+        assert_eq!(kind1, WaveKind::Write);
+        assert_eq!(wave1.len(), 2);
+        let (kind2, wave2) = next_wave(&mut prepared, &ws).unwrap();
+        assert_eq!(kind2, WaveKind::Read);
+        assert_eq!(wave2.len(), 1);
+
+        let session = SessionStore::open_at(dir.path().join("session.jsonl")).unwrap();
+        let mut rt = AgentRuntime::assemble_isolated(ws.clone(), "test".into(), session).unwrap();
+        rt.gate.begin_request();
+        let turn = Turn::new("two-phase-verify".into());
+        let mut budget = TurnBudget::load(&rt.session, None).unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let (_cancel, mut rx) = watch::channel(false);
+
+        rt.run_tool_batch(
+            None,
+            vec![c1, c2],
+            (&turn, &mut budget),
+            &tx,
+            &mut rx,
+            HashMap::new(),
+            || false,
+        )
+        .await
+        .unwrap();
+
+        // Both files were applied before verify ran, and the identical verify ran only once.
+        let runs = std::fs::read_to_string(ws.join("verify_runs.txt")).unwrap();
+        assert_eq!(
+            runs.lines().count(),
+            1,
+            "expected 1 verify run, got: {runs}"
+        );
+
+        let tool_msgs: Vec<_> = rt
+            .session
+            .entries
+            .iter()
+            .filter_map(|e| match &e.payload {
+                SessionPayload::Message {
+                    message:
+                        ChatMessage::Tool {
+                            tool_call_id,
+                            content,
+                            is_error,
+                            ..
+                        },
+                } => Some((tool_call_id.as_str(), content.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tool_msgs.len(), 2);
+        assert!(!tool_msgs[0].2, "{}", tool_msgs[0].1);
+        assert!(
+            tool_msgs[0].1.contains("BOTH_PRESENT"),
+            "{}",
+            tool_msgs[0].1
+        );
+        assert!(!tool_msgs[1].2, "{}", tool_msgs[1].1);
+        assert!(
+            tool_msgs[1].1.contains("[verify deduplicated:"),
+            "{}",
+            tool_msgs[1].1
+        );
     }
 }
