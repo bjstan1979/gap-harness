@@ -32,6 +32,35 @@ pub enum Outcome {
 }
 
 /// OS result and verification are independent of the tool transport status.
+const MAX_PROCESS_PIPELINES: usize = 16;
+const MAX_PROCESS_NONZERO_STEPS: usize = 16;
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+fn cap_pipelines(all: Vec<Vec<i32>>) -> (Vec<Vec<i32>>, usize) {
+    if all.len() <= MAX_PROCESS_PIPELINES {
+        return (all, 0);
+    }
+    let omitted = all.len() - MAX_PROCESS_PIPELINES;
+    let head = MAX_PROCESS_PIPELINES / 2;
+    let tail = MAX_PROCESS_PIPELINES - head;
+    let tail_start = all.len() - tail;
+    let mut kept = Vec::with_capacity(MAX_PROCESS_PIPELINES);
+    kept.extend_from_slice(&all[..head]);
+    kept.extend_from_slice(&all[tail_start..]);
+    // Ensure at least one failing pipeline is preserved when only middle rows failed.
+    if !kept.iter().any(|r| r.iter().any(|&n| n != 0))
+        && let Some(failing) = all[head..tail_start]
+            .iter()
+            .find(|r| r.iter().any(|&n| n != 0))
+    {
+        kept[head - 1] = failing.clone();
+    }
+    (kept, omitted)
+}
+
 /// None for verification means this command was not identified as a check.
 #[derive(Hash, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessStatus {
@@ -42,6 +71,8 @@ pub struct ProcessStatus {
     pub interruption: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pipelines: Vec<Vec<i32>>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pipelines_omitted: usize,
     // Bash can observe an earlier simple command failing even when a final
     // echo exits zero. Never infer these codes from user-controlled stdout.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -66,21 +97,26 @@ impl ProcessStatus {
             }
             parse::check_status(cmd, code, &rows, text)
         });
+        let nonzero_steps = if (cmd != original || verification.is_some()) && code == Some(0) {
+            rows.iter()
+                .filter_map(|row| match row.as_slice() {
+                    [n] if *n != 0 => Some(*n),
+                    _ => None,
+                })
+                .take(MAX_PROCESS_NONZERO_STEPS)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (pipelines, pipelines_omitted) =
+            cap_pipelines(rows.into_iter().filter(|r| r.len() > 1).collect());
         Self {
             exit_code: code,
             signal,
             interruption: interruption.map(str::to_owned),
-            nonzero_steps: if (cmd != original || verification.is_some()) && code == Some(0) {
-                rows.iter()
-                    .filter_map(|row| match row.as_slice() {
-                        [n] if *n != 0 => Some(*n),
-                        _ => None,
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            },
-            pipelines: rows.into_iter().filter(|r| r.len() > 1).collect(),
+            pipelines,
+            pipelines_omitted,
+            nonzero_steps,
             verification,
         }
     }

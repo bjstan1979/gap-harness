@@ -55,6 +55,12 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 
 ### Fixed
 
+- Bounded `pipelines` in `[process ...]` shell headers to 16 entries (with
+  `pipelines_omitted` and failure preservation) so shell loops containing
+  hundreds of pipes do not flood tool output with repeated exit arrays.
+- Deduplicated repeated outside-cwd boundary notices per target path in live
+  `<channels>` feedback so working in a temporary directory outside the repo
+  warns once instead of repeating on every command.
 - Turn statistics count rejected edit retries and malformed edit arguments
   even when the edit never reaches execution.
 

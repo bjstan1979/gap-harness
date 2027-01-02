@@ -11,6 +11,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 pub(super) struct Feedback {
     pub(super) uncertain: BTreeSet<u64>,
     boundaries: usize,
+    reported_boundaries: BTreeSet<(String, String, String)>,
     pub(super) invalidated: BTreeSet<u64>,
     recent: Vec<u64>,
     repeating: bool,
@@ -49,6 +50,13 @@ impl Feedback {
 impl EvidenceTracker {
     pub(crate) fn commit_feedback(&mut self) {
         self.feedback.uncertain.clear();
+        for event in self.boundary_events.iter().skip(self.feedback.boundaries) {
+            self.feedback.reported_boundaries.insert((
+                event.kind.clone(),
+                event.tool.clone(),
+                event.target.clone(),
+            ));
+        }
         self.feedback.boundaries = self.boundary_events.len();
         self.feedback.invalidated.clear();
         self.feedback.repeat = None;
@@ -57,12 +65,15 @@ impl EvidenceTracker {
 
     pub fn live_status_line(&self) -> Option<String> {
         let mut parts = Vec::new();
-        for event in self
-            .boundary_events
-            .iter()
-            .skip(self.feedback.boundaries)
-            .take(3)
-        {
+        let mut seen_this_frame = BTreeSet::new();
+        for event in self.boundary_events.iter().skip(self.feedback.boundaries) {
+            let key = (event.kind.clone(), event.tool.clone(), event.target.clone());
+            if self.feedback.reported_boundaries.contains(&key) || !seen_this_frame.insert(key) {
+                continue;
+            }
+            if parts.len() >= 3 {
+                break;
+            }
             if event.kind == "possible_outside_cwd_write" {
                 parts.push(format!(
                     "Possible shell write outside session cwd: {}. Check task constraints.",

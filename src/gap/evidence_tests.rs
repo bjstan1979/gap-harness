@@ -1311,3 +1311,76 @@ fn applied_edit_distinguishes_command_errors_from_check_failures() {
         Some(("x", "diff"))
     );
 }
+
+#[test]
+fn process_status_bounds_large_pipeline_loops_and_preserves_failures() {
+    let mut rows = vec![vec![0, 0]; 100];
+    rows[50] = vec![0, 1];
+    let p = ProcessStatus::new(
+        "for f in *; do file $f | grep -q x; done",
+        Some(0),
+        None,
+        None,
+        rows,
+        "ok\n",
+    );
+    assert_eq!(p.pipelines.len(), 16);
+    assert_eq!(p.pipelines_omitted, 84);
+    assert!(p.pipelines.contains(&vec![0, 1]), "{:?}", p.pipelines);
+    let annotated = p.annotate("ok\n".into());
+    assert!(
+        annotated.contains("\"pipelines_omitted\":84"),
+        "{annotated}"
+    );
+    assert!(
+        annotated.len() < 400,
+        "header must stay compact: {annotated}"
+    );
+
+    // Small pipeline lists stay byte-identical without pipelines_omitted.
+    let small = ProcessStatus::new("a | b", Some(0), None, None, vec![vec![0, 1]], "ok\n");
+    assert_eq!(small.pipelines_omitted, 0);
+    let small_annotated = small.annotate("ok\n".into());
+    assert!(
+        small_annotated.starts_with(
+            "[process {\"exit_code\":0,\"pipelines\":[[0,1]],\"verification\":null}]\n"
+        ),
+        "{small_annotated}"
+    );
+}
+
+#[test]
+fn boundary_feedback_deduplicates_repeated_targets_and_alerts_on_new_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    let scratch_a = tmp.path().join("scratch_a");
+    let scratch_b = tmp.path().join("scratch_b");
+    let cmd_a = json!({"command": format!("mkdir -p '{}'", scratch_a.display())});
+    let cmd_b = json!({"command": format!("mkdir -p '{}'", scratch_b.display())});
+
+    let mut t = EvidenceTracker::default();
+    let ev1 = detect_boundary_event("bash", &cmd_a, false, &root).unwrap();
+    t.record_boundary_event(ev1);
+    let first = t.live_status_line().unwrap();
+    assert!(first.contains("scratch_a"), "{first}");
+    // Rendering without commit must not consume the notice.
+    assert!(t.live_status_line().unwrap().contains("scratch_a"));
+    t.commit_feedback();
+    assert!(t.live_status_line().is_none());
+
+    // Repeated writes to the same target are recorded for audit, but do not spam live feedback.
+    let ev2 = detect_boundary_event("bash", &cmd_a, false, &root).unwrap();
+    t.record_boundary_event(ev2);
+    assert!(t.live_status_line().is_none());
+    t.commit_feedback();
+
+    // A new outside target still triggers an immediate notice.
+    let ev3 = detect_boundary_event("bash", &cmd_b, false, &root).unwrap();
+    t.record_boundary_event(ev3);
+    let second = t.live_status_line().unwrap();
+    assert!(
+        second.contains("scratch_b") && !second.contains("scratch_a"),
+        "{second}"
+    );
+}
