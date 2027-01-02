@@ -1111,7 +1111,15 @@ fn exec_edit_batch(
         let path = resolve_path(cwd, &raw_path);
         super::sandbox::check(&path)?;
         if auto {
-            generated::check_target(cwd, &raw_path, &path)?;
+            if let Some(changes) = &changes
+                && changes
+                    .get(&raw_path)
+                    .is_some_and(|change| change.before.is_none())
+            {
+                generated::check_target_or_new(cwd, &raw_path, &path)?;
+            } else {
+                generated::check_target(cwd, &raw_path, &path)?;
+            }
         }
         let key = super::edit::file_key(&path);
         // A missing suffix cannot be canonicalized. Compare it using the
@@ -1139,6 +1147,16 @@ fn exec_edit_batch(
             let change = changes
                 .get(&raw_path)
                 .with_context(|| format!("Missing patchFile entry for {raw_path}"))?;
+            if change.before.is_none() {
+                let content = generated::plan_create(&path, &change.after)?;
+                bases.push_str("create");
+                items.push(BatchItem::Create {
+                    raw_path,
+                    path,
+                    content,
+                });
+                return Ok(());
+            }
             generated::plan(&path, change, view)?
         } else if let Some(content) = entry.get("content").and_then(Value::as_str) {
             anyhow::ensure!(
@@ -1305,6 +1323,9 @@ fn exec_edit_batch(
                 );
                 if let Some(w) = warn {
                     report.push_str(&format!("\n[note: {w}]"));
+                }
+                if auto {
+                    applied.push(serde_json::json!({"path": raw_path}));
                 }
                 out_parts.push(report);
             }

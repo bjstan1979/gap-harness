@@ -11,8 +11,10 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 
 - Support `*** Apply Patch File: <path>` in Codex Lark `edit` patches to apply
   locally generated `.patch` files or JSON `{path, before, after}` manifests
-  atomically inside the workspace without retranscribing bulk or generated
-  outputs through model tokens.
+  (with `"before": null` for creating new files) atomically inside the
+  workspace without retranscribing bulk or generated outputs through model
+  tokens; Turn-0 workspace snapshots on large repositories also include a
+  bounded 2-level directory file-count summary.
 - Apply locally generated changes with `edit.patchFile` (1..20 workspace targets,
   with concurrent waves for disjoint patch batches) and import generated reports
   into new files with `write.sourceFile`. Both support per-file undo.
@@ -71,7 +73,10 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 - Tighten `auto_context` subagent inheritance to skip explicitly excluded or
   unrelated files and remind subagents not to re-read preloaded files; align
   root system prompt edit guidance with the active wire edit format (Lark patch
-  vs JSON edit) and encourage same-turn `*** Verify:` checks.
+  vs JSON edit), encourage same-turn `*** Verify:` checks and parallel worker
+  overlap for large separable components, and prevent git pathspec exclusions
+  and session-authored verification scripts from triggering false unknown
+  evidence notices.
 - Removed `mcp_search` from read-only `explore` subagents (which do not have
   `mcp_call`) while keeping `web_search`/`web_fetch` available to explore
   subagents and `mcp_search`/`mcp_call` available to `worker` subagents when

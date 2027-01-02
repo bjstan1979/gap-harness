@@ -897,18 +897,29 @@ impl EvidenceTracker {
             };
             // Explicit file arguments may be outside the scan (e.g. an
             // ignored build tree). Never grant them freshness by omission.
+            // Ignore git pathspec magic tokens (`:(exclude)...`, `:!...`) and
+            // workspace files explicitly authored via tools in this session.
             let mut probes = 0;
             let targets = steps
                 .iter()
                 .flat_map(|step| unwrap_check(step).1.split_whitespace().skip(1))
                 .filter(|arg| !arg.starts_with('-'))
                 .filter_map(|arg| {
-                    let path = dir.join(arg.trim_matches(['\'', '"']));
-                    let rel = path.strip_prefix(root.as_deref().unwrap_or(cwd)).ok();
-                    if let Some(rel) = rel
-                        && (self.replaying || self.workspace.as_ref()?.contains(rel))
+                    let cleaned = arg.trim_matches(['\'', '"']);
+                    if cleaned.is_empty() || cleaned.starts_with(":(") || cleaned.starts_with(":!")
                     {
-                        return Some(rel.to_owned());
+                        return None;
+                    }
+                    let path = dir.join(cleaned);
+                    let rel = path.strip_prefix(root.as_deref().unwrap_or(cwd)).ok();
+                    if let Some(rel) = rel {
+                        let norm = rel.to_string_lossy().replace('\\', "/");
+                        if self.replaying
+                            || self.workspace.as_ref().is_some_and(|ws| ws.contains(rel))
+                            || self.modified_via_tools.contains(&norm)
+                        {
+                            return Some(rel.to_owned());
+                        }
                     }
                     if validity == Validity::Current && path.extension().is_some() {
                         probes += 1;

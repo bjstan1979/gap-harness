@@ -265,8 +265,11 @@ pub fn list_workspace_snapshot(cwd: &Path) -> Option<String> {
     }
 
     let mut top: Vec<String> = Vec::new();
+    let mut scan_budget: usize = 2_000;
     if let Ok(rd) = fs::read_dir(cwd) {
-        for entry in rd.flatten() {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
             if matches!(
                 name.as_str(),
@@ -274,15 +277,18 @@ pub fn list_workspace_snapshot(cwd: &Path) -> Option<String> {
             ) {
                 continue;
             }
-            let suffix = if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                "/"
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                let summary = summarize_top_dir(&entry.path(), &mut scan_budget);
+                if summary.is_empty() {
+                    top.push(format!("{name}/"));
+                } else {
+                    top.push(format!("{name}/ ({summary})"));
+                }
             } else {
-                ""
-            };
-            top.push(format!("{name}{suffix}"));
+                top.push(name);
+            }
         }
     }
-    top.sort();
     if top.is_empty() {
         return None;
     }
@@ -303,6 +309,82 @@ pub fn list_workspace_snapshot(cwd: &Path) -> Option<String> {
         "Workspace top-level ({scope_note}): {}{tail}",
         top.join(", ")
     ))
+}
+
+/// Compact deterministic 1-level child summary for a top-level directory when
+/// the full file list overflows, bounded by a shared entry budget so Turn-0
+/// environment probing stays <5ms even on large monorepos.
+fn summarize_top_dir(dir: &Path, budget: &mut usize) -> String {
+    const MAX_CHILDREN_SHOWN: usize = 6;
+    if *budget == 0 {
+        return String::new();
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return String::new();
+    };
+    let mut subdirs: Vec<(String, usize, bool)> = Vec::new();
+    let mut direct_files = 0usize;
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(
+            name.as_str(),
+            ".git" | "node_modules" | "target" | "__pycache__" | ".venv" | "venv"
+        ) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            let mut count = 0usize;
+            let mut capped = false;
+            if let Ok(sub_rd) = fs::read_dir(entry.path()) {
+                for sub_e in sub_rd.flatten() {
+                    let sub_name = sub_e.file_name();
+                    if matches!(
+                        sub_name.to_str(),
+                        Some(".git" | "node_modules" | "target" | "__pycache__")
+                    ) {
+                        continue;
+                    }
+                    if *budget == 0 {
+                        capped = true;
+                        break;
+                    }
+                    *budget -= 1;
+                    count += 1;
+                }
+            }
+            subdirs.push((name, count, capped));
+        } else if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            direct_files += 1;
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let hidden_dirs = subdirs.len().saturating_sub(MAX_CHILDREN_SHOWN);
+    for (name, count, capped) in subdirs.into_iter().take(MAX_CHILDREN_SHOWN) {
+        if count == 0 {
+            parts.push(format!("{name}/"));
+        } else if capped {
+            parts.push(format!("{name}/ {count}+"));
+        } else {
+            parts.push(format!("{name}/ {count}"));
+        }
+    }
+    if hidden_dirs > 0 {
+        parts.push(format!("+{hidden_dirs} dirs"));
+    }
+    if direct_files > 0 {
+        parts.push(if direct_files == 1 {
+            "1 file".into()
+        } else {
+            format!("{direct_files} files")
+        });
+    }
+    parts.join(", ")
 }
 
 /// Use the same names, precedence and limits as /tools and skill(load).

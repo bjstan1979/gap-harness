@@ -29,15 +29,36 @@ fn read_text(path: &Path) -> Result<String> {
 }
 
 // An array avoids ambiguous duplicate JSON object keys.
+// `before: null` (or omitted) creates a new file inside the workspace.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Entry {
     pub path: String,
-    pub before: String,
+    #[serde(default)]
+    pub before: Option<String>,
     pub after: String,
 }
 
+pub(crate) fn plan_create(path: &Path, after: &str) -> Result<String> {
+    ensure!(
+        !after.contains('\0') && after.len() as u64 <= MAX_EDIT_BYTES,
+        "Generated content for {} contains NUL or exceeds edit size limit",
+        path.display()
+    );
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(after.to_owned()),
+        Err(err) => Err(err).with_context(|| format!("Inspecting {}", path.display())),
+        Ok(_) => anyhow::bail!(
+            "{} already exists; provide 'before' text to update an existing file",
+            path.display()
+        ),
+    }
+}
+
 pub(crate) fn plan(path: &Path, change: &Entry, view: Option<FileView>) -> Result<EditPlan> {
+    let before = change.before.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("Missing 'before' text for existing file {}", path.display())
+    })?;
     let old = read_text(path)?;
     let base = sha256_hex(old.as_bytes());
     ensure!(
@@ -53,7 +74,7 @@ pub(crate) fn plan(path: &Path, change: &Entry, view: Option<FileView>) -> Resul
             .replace("\r\n", "\n")
     };
     ensure!(
-        normalized == normalize(&change.before),
+        normalized == normalize(before),
         "Generated base mismatch for {}",
         path.display()
     );

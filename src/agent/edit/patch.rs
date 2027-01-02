@@ -571,6 +571,18 @@ fn apply_json_manifest(
         (1..=MAX_PATCH_FILE_TARGETS).contains(&entries.len()),
         "Patch file '{raw_manifest}' must contain 1..={MAX_PATCH_FILE_TARGETS} entries"
     );
+    enum ManifestItem {
+        Create {
+            raw_path: String,
+            path: PathBuf,
+            content: String,
+        },
+        Edit {
+            raw_path: String,
+            path: PathBuf,
+            plan: super::EditPlan,
+        },
+    }
     let mut seen = std::collections::HashSet::new();
     let mut all_paths = BTreeSet::new();
     let mut staged = Vec::with_capacity(entries.len());
@@ -578,50 +590,119 @@ fn apply_json_manifest(
         validate_file_target_path(&entry.path, "edit")?;
         let resolved = resolve_path(cwd, &entry.path);
         crate::agent::sandbox::check(&resolved)?;
-        super::generated::check_target(cwd, &entry.path, &resolved)?;
+        if entry.before.is_none() {
+            super::generated::check_target_or_new(cwd, &entry.path, &resolved)?;
+        } else {
+            super::generated::check_target(cwd, &entry.path, &resolved)?;
+        }
         ensure!(
             seen.insert(file_key(&resolved)),
             "Duplicate path '{}' in patch file '{raw_manifest}'",
             entry.path
         );
         all_paths.insert(resolved.clone());
-        let view = views
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .snapshot(&resolved);
-        let plan = super::generated::plan(&resolved, entry, view)?;
-        staged.push((entry.path.clone(), resolved, plan));
+        if entry.before.is_none() {
+            let content = super::generated::plan_create(&resolved, &entry.after)?;
+            staged.push(ManifestItem::Create {
+                raw_path: entry.path.clone(),
+                path: resolved,
+                content,
+            });
+        } else {
+            let view = views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(&resolved);
+            let plan = super::generated::plan(&resolved, entry, view)?;
+            staged.push(ManifestItem::Edit {
+                raw_path: entry.path.clone(),
+                path: resolved,
+                plan,
+            });
+        }
     }
-    if staged
-        .iter()
-        .all(|(_, _, p)| matches!(p, super::EditPlan::Unchanged { .. }))
-    {
+    if staged.iter().all(|item| {
+        matches!(
+            item,
+            ManifestItem::Edit {
+                plan: super::EditPlan::Unchanged { .. },
+                ..
+            }
+        )
+    }) {
         bail!("All entries in '{raw_manifest}' are no-ops; nothing written.");
     }
     let undo_handle = undo.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let locks = lock_files(all_paths.iter().map(PathBuf::as_path))?;
-    // Re-check hashes under held locks before publishing.
-    for (_, path, plan) in &staged {
-        let base = match plan {
-            super::EditPlan::Changed(p) => &p.base,
-            super::EditPlan::Unchanged { base } => base,
-        };
-        ensure!(
-            fs::symlink_metadata(path)?.is_file()
-                && fs::metadata(path)?.len() <= MAX_EDIT_BYTES
-                && sha256_hex(&fs::read(path)?) == *base,
-            "File changed while preparing patch file: {}",
-            path.display()
-        );
+    // Re-check hashes and absence of newly created targets under held locks before publishing.
+    for item in &staged {
+        match item {
+            ManifestItem::Create { path, .. } => {
+                ensure!(
+                    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                    "File appeared while preparing patch file: {}",
+                    path.display()
+                );
+            }
+            ManifestItem::Edit { path, plan, .. } => {
+                let base = match plan {
+                    super::EditPlan::Changed(p) => &p.base,
+                    super::EditPlan::Unchanged { base } => base,
+                };
+                ensure!(
+                    fs::symlink_metadata(path)?.is_file()
+                        && fs::metadata(path)?.len() <= MAX_EDIT_BYTES
+                        && sha256_hex(&fs::read(path)?) == *base,
+                    "File changed while preparing patch file: {}",
+                    path.display()
+                );
+            }
+        }
     }
     let mut reports = Vec::with_capacity(staged.len());
     let mut applied_targets = Vec::new();
-    for (raw_path, path, plan) in staged {
-        match plan {
-            super::EditPlan::Unchanged { .. } => {
+    for item in staged {
+        match item {
+            ManifestItem::Create {
+                raw_path,
+                path,
+                content,
+            } => {
+                let file = super::WriteGuard::for_path(&locks, &path)?;
+                let warn = undo_handle.write_and_record_locked(
+                    &path,
+                    content.as_bytes(),
+                    None,
+                    "create",
+                    file,
+                )?;
+                {
+                    let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.record_created(&path, content.as_bytes());
+                }
+                applied_targets.push(serde_json::json!({ "path": raw_path }));
+                let mut report = format!(
+                    "=== {raw_path} ===\nWrote {raw_path} ({} bytes, {} lines).",
+                    content.len(),
+                    content.lines().count()
+                );
+                if let Some(note) = warn {
+                    report.push_str(&format!("\n[note: {note}]"));
+                }
+                reports.push(report);
+            }
+            ManifestItem::Edit {
+                raw_path,
+                plan: super::EditPlan::Unchanged { .. },
+                ..
+            } => {
                 reports.push(format!("=== {raw_path} ===\nUnchanged (no-op skipped)."));
             }
-            super::EditPlan::Changed(prepared) => {
+            ManifestItem::Edit {
+                raw_path,
+                path,
+                plan: super::EditPlan::Changed(prepared),
+            } => {
                 let file = super::WriteGuard::for_path(&locks, &path)?;
                 let warn = undo_handle.write_and_record_locked(
                     &path,
@@ -1149,12 +1230,19 @@ mod tests {
         let paths = crate::gap::evidence::write_edit_paths(&args);
         assert_eq!(paths, vec!["crlf.py", "reports/audit.json"]);
 
-        // JSON manifest support via the same directive.
-        let manifest = serde_json::json!([{
-            "path": "plain.py",
-            "before": "a = 10\n",
-            "after": "a = 99\n"
-        }])
+        // JSON manifest support via the same directive (both updates and before:null creates).
+        let manifest = serde_json::json!([
+            {
+                "path": "plain.py",
+                "before": "a = 10\n",
+                "after": "a = 99\n"
+            },
+            {
+                "path": "nested/created.json",
+                "before": null,
+                "after": "{\"created\": true}\n"
+            }
+        ])
         .to_string();
         fs::write(dir.path().join("gen.json"), manifest).unwrap();
         let out_json = apply_patch(
@@ -1168,6 +1256,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("plain.py")).unwrap(),
             "a = 99\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("nested/created.json")).unwrap(),
+            "{\"created\": true}\n"
         );
 
         // Reject nested Apply Patch File and parent-escape targets.

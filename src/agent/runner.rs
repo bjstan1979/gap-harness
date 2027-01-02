@@ -62,12 +62,12 @@ const HOST_OS: &str = "macOS";
 #[cfg(not(any(windows, target_os = "macos")))]
 const HOST_OS: &str = "Linux";
 
-const BASE_SYSTEM_PROMPT_PRE: &str = "Follow the user's scope and adapt the depth of investigation, implementation and verification to the task. Batch independent reads when helpful. ";
+const BASE_SYSTEM_PROMPT_PRE: &str = "Follow the user's scope and adapt the depth of investigation, implementation and verification to the task. Batch independent reads, searches, and compact shell inspections (summaries/distinct patterns rather than dumping many full files) in parallel in the same turn instead of running them one per turn. ";
 
 const EDIT_PROMPT_RAW_PATCH: &str = concat!(
     "Use `edit` (`*** Begin Patch` ... `*** End Patch`) to create, update, move, or delete files, preserving working code. ",
-    "Include `*** Verify: <cmd>` right after `*** Begin Patch` to run a script or test check in the same turn instead of spending a separate bash round-trip (disjoint edits in one turn apply concurrently before verify runs, and identical verify commands deduplicate). ",
-    "For large deterministic outputs or bulk scripted edits, write a local `.patch` or JSON manifest file and apply it via `*** Apply Patch File: <path>` rather than retranscribing generated content through model output tokens. "
+    "Keep code and temporary helper scripts concise and direct, and include `*** Verify: <cmd>` right after `*** Begin Patch` to run a script or test check in the same turn instead of spending a separate bash round-trip (disjoint edits in one turn apply concurrently before verify runs, and identical verify commands deduplicate). ",
+    "For large deterministic outputs or bulk scripted edits (updates and/or new files via `\"before\": null`), write a local `.patch` or JSON manifest file and apply it in one call via `*** Apply Patch File: <path>` rather than retranscribing generated content through model output tokens. "
 );
 
 const EDIT_PROMPT_JSON: &str = concat!(
@@ -79,8 +79,9 @@ const EDIT_PROMPT_JSON: &str = concat!(
 
 const BASE_SYSTEM_PROMPT_POST: &str = concat!(
     "For parallel work, prefer a direct local script or command whenever a single deterministic command can scan or verify in seconds instead of spawning multi-turn `explore` subagents. ",
-    "When delegating, match subagent action to dependencies: use action='run' when upcoming implementation depends on all parallel findings (do not start writing implementation before prerequisite exploration completes); use action='start' only when the parent has truly independent work to overlap, without duplicating delegated searches or polling status—if no independent work remains while background workers are running, end your turn with no tool calls to wait at 0 tokens (completions auto-merge and wake you automatically), or call action='wait' only if you must block mid-turn. Subagents have full main-agent tools, support per-task verify, and return harness-attested evidence receipts—consume verified subagent findings directly instead of re-scanning or re-verifying unless evidence shows a gap or stale check. ",
-    "Once the requested work and relevant checks are complete, finish. Reopen files or run further checks only to resolve a specific risk or unmet requirement. ",
+    "When a task requires writing large separable code or helper modules (>150 lines total, e.g. parser/oracle vs patch generator/verifier, or independent implementation units), split and overlap them by starting a background `worker` subagent (`action='start'`, `mode='worker'`) for one component while writing the other concurrently rather than generating one huge monolithic file in a single turn. ",
+    "Match subagent action to dependencies: use action='run' when upcoming implementation depends on all parallel findings; use action='start' when the parent has independent work to overlap, without duplicating delegated work or polling status—if no independent work remains while background workers are running, end your turn with no tool calls to wait at 0 tokens (completions auto-merge and wake you automatically), or call action='wait' only if you must block mid-turn. Subagents have full main-agent tools, support per-task verify, and return harness-attested evidence receipts—consume verified subagent findings directly instead of re-scanning or re-verifying unless evidence shows a gap or stale check. ",
+    "Once the requested work and relevant checks pass once, finish—avoid redundant second verification passes or reopening files unless resolving a specific risk or unmet requirement. ",
     "Reuse existing code and test fixtures where practical. Report what was verified and any material uncertainty. ",
     "<environment> lists the workspace, local skills and host CLIs. Skill instructions are available via `skill` or SKILL.md. ",
     "<channels> contains runtime observations, not user requests."
