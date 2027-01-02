@@ -1107,8 +1107,7 @@ impl AgentRuntime {
         // preceding waves), not time spent inside the tool or waiting for ordered writes.
         let queued_at = Instant::now();
         let total = tool_calls.len();
-        let can_yield_check =
-            self.subagent_mode == SubagentMode::Root && self.is_tool_allowed(Tool::BgTask.name());
+        let can_yield_check = self.is_tool_allowed(Tool::BgTask.name());
         let (control_calls, mut data) = plan_batch(tool_calls, &self.session.entries);
         if self.subagent_mode == SubagentMode::Root && !self.plugins.is_disabled() {
             for item in &mut data {

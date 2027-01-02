@@ -66,26 +66,22 @@ def subagents_get_only_the_tools_of_their_mode(lab):
         assert "nested subagents are unavailable" in sys_prompt, sys_prompt
         assert "outline" in tools["read"]["parameters"]["properties"]["mode"]["enum"], tools["read"]
         assert "symbols" in tools["grep"]["parameters"]["properties"]["mode"]["enum"], tools["grep"]
-    # Without configured MCP servers, mcp_search and mcp_call are omitted from subagent schemas.
-    assert allowed["explore"] == {"read", "glob", "grep", "repo_map", "web_fetch", "web_search",
-                                  "history_ref"}, allowed["explore"]
-    assert allowed["worker"] == allowed["explore"] | {
-        "edit", "write", "bash", "bg_task", "skill", "script_call", "undo"}, allowed["worker"]
+    # Both explore and worker subagents share full main-agent resident tools (minus root-only subagent/schedule)
+    # and can mount deferred tools via tool_search.
+    resident = {"read", "glob", "grep", "repo_map", "write", "edit", "bash", "bg_task", "tool_search", "history_ref"}
+    assert allowed["explore"] == resident, allowed["explore"]
+    assert allowed["worker"] == resident, allowed["worker"]
 
-    # When an MCP server is configured, worker subagents receive mcp_search/mcp_call,
-    # while read-only explore subagents omit mcp_search (they cannot call mcp_call)
-    # and retain web_search/web_fetch.
+    # When an MCP server is configured, both explore and worker subagents advertise mcp_search/mcp_call
+    # in their deferred tool roster while keeping the resident wire schema lean.
     conn = lab.wd / "connections.json"
     conn.write_text(json.dumps({"mcpServers": {"demo": {"command": "true", "args": []}}}))
     for mode in ("explore", "worker"):
         lab.run([[call("subagent", prompt="look", mode=mode), DONE], OK, OK],
                 sid=f"{mode}-mcp", GAP_CONNECTIONS_PATH=str(conn))
-        names = {tool["name"] for tool in lab.bodies[1]["tools"]}
-        assert {"web_search", "web_fetch"} <= names, (mode, names)
-        if mode == "explore":
-            assert "mcp_search" not in names and "mcp_call" not in names, names
-        else:
-            assert {"mcp_search", "mcp_call"} <= names, names
+        sys_prompt = lab.bodies[1]["input"][0]["content"][0]["text"]
+        assert "mcp_search" in sys_prompt and "mcp_call" in sys_prompt, (mode, sys_prompt)
+        assert "web_search" in sys_prompt and "web_fetch" in sys_prompt, (mode, sys_prompt)
 
 
 @case

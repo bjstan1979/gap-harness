@@ -425,6 +425,37 @@ impl EvidenceTracker {
         checks
     }
 
+    /// Machine-attested verification receipt for subagent handoffs.
+    pub fn evidence_receipt(&mut self, cwd: &Path) -> Value {
+        if !self.checks.is_empty() {
+            self.observe(cwd);
+        }
+        let checks: Vec<Value> = self
+            .sorted_checks()
+            .into_iter()
+            .map(|run| {
+                let mut obj = serde_json::json!({
+                    "command": run.cmd,
+                    "passed": run.passed,
+                    "validity": run.validity,
+                    "summary": run.summary,
+                });
+                if let Some(reason) = run.reason {
+                    obj["reason"] = serde_json::json!(reason);
+                }
+                obj
+            })
+            .collect();
+        let mut receipt = serde_json::json!({
+            "checks": checks,
+            "modified_count": self.modified_via_tools.len(),
+        });
+        if let Some(summary) = self.delivery_snapshot_line() {
+            receipt["delivery_summary"] = serde_json::json!(summary);
+        }
+        receipt
+    }
+
     fn check_snapshot_line(&self) -> Option<String> {
         if self.checks.is_empty() {
             let paths = self.modified_via_tools.len();

@@ -39,14 +39,6 @@ impl GapGate {
         }
     }
 
-    pub fn disabled() -> Self {
-        Self {
-            enable_evidence: false,
-            tracker: EvidenceTracker::default(),
-            armed: false,
-        }
-    }
-
     pub fn begin_request(&mut self) {
         self.tracker.reset();
         self.armed = true;

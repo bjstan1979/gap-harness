@@ -137,6 +137,24 @@ impl ToolFaceState {
         out
     }
 
+    pub fn render_roster_for_subagent(has_mcp: bool) -> String {
+        if all_tools_resident_env() {
+            return String::new();
+        }
+        let mut out = String::from(
+            "\nAdditional tools are available with schemas loaded on demand via `tool_search` (their full schemas arrive on the next turn):\n",
+        );
+        for entry in Tool::ALL.iter().map(|tool| tool.traits()).filter(|e| {
+            e.tier == ToolTier::Deferred
+                && e.explore
+                && !disabled(e.name)
+                && (has_mcp || !matches!(e.name, "mcp_search" | "mcp_call"))
+        }) {
+            out.push_str(&format!("- `{}`: {}\n", entry.name, entry.capability));
+        }
+        out
+    }
+
     /// Search deferred tools by explicit names and/or keyword query,
     /// mount matching tools onto the wire, and return concise inline schema summaries
     /// so the model can invoke them on the very next turn without extra lookups.

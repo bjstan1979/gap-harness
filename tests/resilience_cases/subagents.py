@@ -310,7 +310,7 @@ def merge_conflict_is_a_tool_error_in_a_partially_successful_batch(lab):
 
 
 def parent_request(lab):
-    return any(t["name"] == "tool_search" for t in lab.request.body.get("tools", []))
+    return any(t["name"] == "subagent" for t in lab.request.body.get("tools", []))
 
 
 @case
@@ -708,3 +708,43 @@ def sibling_worktree_workers_share_system_and_contract_context_prefix(lab):
     end0 = u0.index("CONTRACT_CORE_BODY") + len("CONTRACT_CORE_BODY")
     end1 = u1.index("CONTRACT_CORE_BODY") + len("CONTRACT_CORE_BODY")
     assert end0 == end1 and u0[:end0] == u1[:end1]
+
+
+@case
+def subagent_unit_verify_gate_loops_until_green_and_emits_evidence(lab):
+    lab.env["GAP_RAW_WRITE"] = "0"
+    child_steps = []
+
+    def reply():
+        body = lab.request.body
+        if parent_request(lab):
+            outputs = [m for m in body["input"] if m.get("type") == "function_call_output"]
+            if not outputs:
+                return [call("subagent", tasks=[dict(
+                    name="checked-unit",
+                    mode="explore",
+                    prompt="Produce answer.txt containing OK",
+                    produces=["answer.txt"],
+                    verify="python3 -c \"assert open('answer.txt').read().strip() == 'OK'\"",
+                )]), DONE]
+            return OK
+        child_steps.append(body["input"])
+        step = len(child_steps)
+        if step == 1:
+            return [call("write", path="answer.txt", content="WRONG\n"), DONE]
+        if step == 2:
+            return [text("Claimed done while broken"), DONE]
+        if step == 3:
+            # Verify gate must have bounced back the AssertionError; now fix it.
+            assert "Harness verify gate" in str(body["input"]), body["input"]
+            return [call("write", path="answer.txt", content="OK\n"), DONE]
+        return [text("Verified OK"), DONE]
+
+    lab.run([reply] * 8, sid="unit-verify-gate")
+    assert len(child_steps) == 4, len(child_steps)
+    out = json.loads(lab.output())
+    assert out["status"] == "completed", out
+    assert out["unit_verify"]["passed"] is True, out
+    assert out["unit_verify"]["exit_code"] == 0, out
+    assert out["evidence"]["checks"], out["evidence"]
+    assert (lab.wd / "answer.txt").read_text().strip() == "OK"

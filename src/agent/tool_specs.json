@@ -387,7 +387,7 @@
   },
   {
     "name": "subagent",
-    "description": "1..12 concurrent tasks. Use action='run' for parallel prerequisite exploration/audits needed before writing code; use action='start' (non-blocking background; group completions coalesce in <channels>) when the parent has truly independent work to overlap. Wait/status/cancel manage background workers. Default explore is read-only. Use mode=worker for edits (worktree default). Inherits user text and cwd listing. auto_context reuses parent reads, prioritizing files named in the task. Shared context_files load first, even when disabled.",
+    "description": "1..12 concurrent tasks with full main-agent tools, GapGate verification, and harness-attested evidence receipts. Use action='run' for parallel prerequisite exploration/audits needed before writing code; use action='start' (non-blocking background; group completions coalesce in <channels>) when the parent has truly independent work to overlap. Wait/status/cancel manage background workers. Pass per-task verify on tasks[] to enforce self-verification inside each subagent before it returns (top-level verify runs post-merge). Inherits user text and cwd listing. auto_context reuses parent reads, prioritizing files named in the task. Shared context_files load first, even when disabled.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -437,6 +437,7 @@
               "context_files": {"type": "array", "items": {"type": "string"}},
               "depends_on": {"type": "array", "items": {"type": "string"}},
               "produces": {"type": "array", "items": {"type": "string"}},
+              "verify": {"description": "Optional per-task verification command string or {command,cwd?,timeout?} enforced inside the subagent before it returns."},
               "max_calls": {"type": "integer", "description": "Overrides top-level max_calls (defaults: explore 90, worker 150; max 300; each batched call counts)."}
             }
           }

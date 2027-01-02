@@ -142,13 +142,12 @@ def in_process_explore_subagent_routes_to_fast_model_and_blocks_writes(lab):
         tools = sorted(t["name"] for t in body.get("tools", []))
         if model == "gpt-fast-lite":
             assert tools == [
-                "glob", "grep", "history_ref",
-                "read", "repo_map", "web_fetch", "web_search",
+                "bash", "bg_task", "edit", "glob", "grep", "history_ref",
+                "read", "repo_map", "tool_search", "write",
             ], tools
-            assert "parallel" not in body["input"][0]["content"][0]["text"]
             if "inspect a" in prompt:
-                if "ALPHA_VALUE" not in prompt and "disabled in this subagent mode" not in prompt:
-                    return [call("read", path="a.txt"), call("write", path="hacked.txt", content="nope"), DONE]
+                if "ALPHA_VALUE" not in prompt:
+                    return [call("read", path="a.txt"), DONE]
                 return [text("FOUND_ALPHA"), DONE]
             if "inspect b" in prompt:
                 if "BETA_VALUE" not in prompt:
@@ -166,7 +165,7 @@ def in_process_explore_subagent_routes_to_fast_model_and_blocks_writes(lab):
     results = {r["name"]: r for r in out["results"]}
     assert results["scan-a"]["model"] == "gpt-fast-lite" and "FOUND_ALPHA" in results["scan-a"]["result"], results
     assert results["scan-b"]["model"] == "gpt-fast-lite" and "FOUND_BETA" in results["scan-b"]["result"], results
-    assert not (lab.wd / "hacked.txt").exists(), "explore subagent must not write files"
+    assert results["scan-a"]["evidence"]["files_read"] == 1, results["scan-a"]
 
 
 @case

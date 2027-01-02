@@ -146,7 +146,7 @@ tools! {
         effect: Change,
         on_cancel: Finish,
         speculative: false,
-        explore: false,
+        explore: true,
         worker: true,
         icon: "＋",
         acp_kind: "edit",
@@ -158,7 +158,7 @@ tools! {
         effect: Change,
         on_cancel: Finish,
         speculative: false,
-        explore: false,
+        explore: true,
         worker: true,
         icon: "✎",
         acp_kind: "edit",
@@ -170,7 +170,7 @@ tools! {
         effect: Change,
         on_cancel: CleanUp,
         speculative: false,
-        explore: false,
+        explore: true,
         worker: true,
         icon: "❯",
         acp_kind: "execute",
@@ -182,7 +182,7 @@ tools! {
         effect: Change,
         on_cancel: CleanUp,
         speculative: false,
-        explore: false,
+        explore: true,
         worker: true,
         icon: "⚙",
         acp_kind: "execute",
@@ -194,8 +194,8 @@ tools! {
         effect: Session,
         on_cancel: Finish,
         speculative: false,
-        explore: false,
-        worker: false,
+        explore: true,
+        worker: true,
         icon: "⚙",
         acp_kind: "other",
     }
@@ -242,7 +242,7 @@ tools! {
         effect: Observe,
         on_cancel: StopWaiting,
         speculative: false,
-        explore: false,
+        explore: true,
         worker: true,
         icon: "⚙",
         acp_kind: "read",
@@ -254,7 +254,7 @@ tools! {
         effect: Fetch,
         on_cancel: StopWaiting,
         speculative: false,
-        explore: false,
+        explore: true,
         worker: true,
         icon: "⚙",
         acp_kind: "search",
@@ -266,7 +266,7 @@ tools! {
         effect: Change,
         on_cancel: CleanUp,
         speculative: false,
-        explore: false,
+        explore: true,
         worker: true,
         icon: "⚙",
         acp_kind: "other",
@@ -278,8 +278,8 @@ tools! {
         effect: Change,
         on_cancel: Finish,
         speculative: false,
-        explore: false,
-        worker: false,
+        explore: true,
+        worker: true,
         icon: "⚙",
         acp_kind: "other",
     }
@@ -290,7 +290,7 @@ tools! {
         effect: Change,
         on_cancel: CleanUp,
         speculative: false,
-        explore: false,
+        explore: true,
         worker: true,
         icon: "⚙",
         acp_kind: "execute",
@@ -314,8 +314,8 @@ tools! {
         effect: Session,
         on_cancel: Finish,
         speculative: false,
-        explore: false,
-        worker: false,
+        explore: true,
+        worker: true,
         icon: "≡",
         acp_kind: "think",
     }
@@ -326,7 +326,7 @@ tools! {
         effect: Change,
         on_cancel: Finish,
         speculative: false,
-        explore: false,
+        explore: true,
         worker: true,
         icon: "↶",
         acp_kind: "edit",
@@ -381,7 +381,7 @@ mod tests {
                 assert_eq!(partner.traits().companion, Some(tool), "{tool:?}");
                 assert_eq!(partner.traits().tier, traits.tier, "{tool:?}");
             }
-            if traits.speculative || traits.explore {
+            if traits.speculative {
                 assert!(tool.is_harmless(), "{tool:?} may change something");
             }
             if traits.speculative {

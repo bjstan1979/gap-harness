@@ -185,6 +185,7 @@ struct SubagentSpec {
     auto_context: bool,
     depends_on: Vec<String>,
     produces: Vec<String>,
+    verify: Option<VerificationRecipe>,
     max_calls: u64,
 }
 
@@ -231,7 +232,12 @@ struct SharedTaskDefaults {
     max_calls: Option<u64>,
 }
 
-fn parse_one_spec(v: &Value, index: usize, shared: &SharedTaskDefaults) -> Result<SubagentSpec> {
+fn parse_one_spec(
+    v: &Value,
+    index: usize,
+    shared: &SharedTaskDefaults,
+    parse_unit_verify: bool,
+) -> Result<SubagentSpec> {
     let prompt = v
         .get("prompt")
         .or_else(|| v.get("task"))
@@ -330,6 +336,11 @@ fn parse_one_spec(v: &Value, index: usize, shared: &SharedTaskDefaults) -> Resul
     }
     let depends_on = parse_string_list(v.get("depends_on"));
     let produces = parse_string_list(v.get("produces"));
+    let verify = if parse_unit_verify {
+        execution_graph::parse_verify_recipe(v.get("verify"))?
+    } else {
+        None
+    };
     let default_calls = match mode {
         SubagentMode::Explore => DEFAULT_EXPLORE_MAX_CALLS,
         SubagentMode::Worker | SubagentMode::Root => DEFAULT_WORKER_MAX_CALLS,
@@ -362,6 +373,7 @@ fn parse_one_spec(v: &Value, index: usize, shared: &SharedTaskDefaults) -> Resul
             .unwrap_or(true),
         depends_on,
         produces,
+        verify,
         max_calls,
     })
 }
@@ -405,10 +417,15 @@ fn parse_batch(args: &Value) -> Result<ParsedBatch> {
         );
         arr.iter()
             .enumerate()
-            .map(|(i, v)| parse_one_spec(v, i, &shared))
+            .map(|(i, v)| parse_one_spec(v, i, &shared, true))
             .collect::<Result<Vec<_>>>()?
     } else {
-        vec![parse_one_spec(args, 0, &SharedTaskDefaults::default())?]
+        vec![parse_one_spec(
+            args,
+            0,
+            &SharedTaskDefaults::default(),
+            false,
+        )?]
     };
     let contract = args.get("contract").filter(|v| !v.is_null()).cloned();
     let verify = execution_graph::parse_verify_recipe(args.get("verify"))?;
@@ -1270,6 +1287,8 @@ async fn run_one_subagent(
     );
     child.telemetry = parent.channels.telemetry().clone();
     child.actor_name = spec.label.clone();
+    child.unit_verify = spec.verify.clone();
+    child.unit_produces = spec.produces.clone();
 
     let capsule = parent.context_broker.compose_subagent_prompt(
         &spec.prompt,
@@ -1405,7 +1424,7 @@ async fn run_one_subagent(
         (total, requests, tool_calls, last_error)
     });
 
-    let direct_ignored = if worktree.is_none() && spec.mode == SubagentMode::Worker {
+    let direct_ignored = if worktree.is_none() {
         Some(crate::gap::evidence::ignored_directories(&base_cwd))
     } else {
         None
@@ -1421,7 +1440,7 @@ async fn run_one_subagent(
         .unwrap_or_else(|_| (Usage::default(), 0, 0, None));
 
     let answer = extract_last_assistant_text(&child.session);
-    let direct_modified: Vec<String> = if worktree.is_none() && spec.mode == SubagentMode::Worker {
+    let direct_modified: Vec<String> = if worktree.is_none() {
         let raw_mods = collect_session_edited_paths(&child.session.entries);
         let base_canon = std::fs::canonicalize(&base_cwd).unwrap_or_else(|_| base_cwd.clone());
         let mut tool_rels = Vec::new();
@@ -1525,6 +1544,14 @@ async fn run_one_subagent(
         Err(e) => ("failed", Some(format!("{e:#}"))),
     };
 
+    let mut evidence = child.gate.tracker.evidence_receipt(&run_cwd);
+    let stats = collect_session_evidence_stats(&child.session.entries);
+    if let Some(obj) = evidence.as_object_mut() {
+        obj.insert("files_read".into(), json!(stats.files_read));
+        obj.insert("grep_truncated".into(), json!(stats.grep_truncated));
+        obj.insert("bash_calls".into(), json!(stats.bash_calls));
+    }
+
     let mut out = json!({
         "name": spec.label,
         "mode": match spec.mode {
@@ -1540,8 +1567,12 @@ async fn run_one_subagent(
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
         "cached_tokens": usage.cached_tokens,
+        "evidence": evidence,
         "result": answer,
     });
+    if let Some(uv) = child.last_unit_verify.take() {
+        out["unit_verify"] = uv;
+    }
     if !inherited_files.is_empty() {
         out["inherited_context_files"] = json!(inherited_files);
     }
@@ -1628,6 +1659,64 @@ fn extract_last_assistant_text(session: &SessionStore) -> String {
         }
     }
     last.to_owned()
+}
+
+struct SessionEvidenceStats {
+    files_read: usize,
+    grep_truncated: usize,
+    bash_calls: usize,
+}
+
+fn collect_session_evidence_stats(
+    entries: &[crate::agent::session::SessionEntry],
+) -> SessionEvidenceStats {
+    use crate::agent::session::SessionPayload;
+    let mut read_paths = BTreeSet::new();
+    let mut grep_truncated = 0usize;
+    let mut bash_calls = 0usize;
+    for entry in entries {
+        match &entry.payload {
+            SessionPayload::Message {
+                message: ChatMessage::Assistant { tool_calls, .. },
+            } => {
+                for call in tool_calls {
+                    match call.name.as_str() {
+                        "read" => {
+                            if let Ok(args) = serde_json::from_str::<Value>(&call.arguments)
+                                && let Some(p) = args.get("path").and_then(Value::as_str)
+                                && !p.trim().is_empty()
+                            {
+                                read_paths.insert(p.trim().to_owned());
+                            }
+                        }
+                        "bash" => bash_calls += 1,
+                        _ => {}
+                    }
+                }
+            }
+            SessionPayload::Message {
+                message:
+                    ChatMessage::Tool {
+                        tool_name, content, ..
+                    },
+            } if tool_name == "grep" => {
+                let lower = content.to_ascii_lowercase();
+                if lower.contains("truncated")
+                    || lower.contains("limit reached")
+                    || lower.contains("more matches")
+                    || lower.contains("omitted")
+                {
+                    grep_truncated += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    SessionEvidenceStats {
+        files_read: read_paths.len(),
+        grep_truncated,
+        bash_calls,
+    }
 }
 
 fn collect_session_edited_paths(entries: &[crate::agent::session::SessionEntry]) -> Vec<String> {
@@ -2774,6 +2863,7 @@ mod tests {
             auto_context: true,
             depends_on: Vec::new(),
             produces: Vec::new(),
+            verify: None,
             max_calls: 20,
         };
 
@@ -2953,6 +3043,146 @@ mod tests {
             collect_session_edited_paths(&entries),
             vec!["src/a.rs", "src/b.rs", "src/c.rs"]
         );
+    }
+
+    #[test]
+    fn subagents_have_full_main_tools_and_gap_gate_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [SubagentMode::Explore, SubagentMode::Worker] {
+            let rt = AgentRuntime::new_subagent(
+                dir.path().to_path_buf(),
+                "test-model".into(),
+                SessionStore::open_at(dir.path().join(format!("{mode:?}.jsonl"))).unwrap(),
+                mode,
+                1,
+                String::new(),
+                30,
+            )
+            .unwrap();
+            assert!(
+                rt.gate.enable_evidence,
+                "GapGate must be enabled for {mode:?}"
+            );
+            for name in [
+                "read",
+                "glob",
+                "grep",
+                "repo_map",
+                "write",
+                "edit",
+                "bash",
+                "bg_task",
+                "tool_search",
+                "history_ref",
+                "web_fetch",
+                "web_search",
+                "skill",
+                "mcp_search",
+                "mcp_call",
+                "tool_register",
+                "script_call",
+                "update_plan",
+                "undo",
+            ] {
+                assert!(
+                    rt.is_tool_allowed(name),
+                    "tool {name} must be allowed in {mode:?}"
+                );
+            }
+            assert!(!rt.is_tool_allowed("subagent"));
+            assert!(!rt.is_tool_allowed("schedule"));
+        }
+    }
+
+    #[test]
+    fn parse_batch_accepts_per_task_verify_independently_of_batch_verify() {
+        let batch = parse_batch(&json!({
+            "verify": "cargo test --workspace",
+            "tasks": [
+                {"name": "a", "prompt": "audit a", "verify": "python3 -c 'assert True'"},
+                {"name": "b", "prompt": "fix b", "mode": "worker", "verify": {"command": "pytest -q", "timeout": 45}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            batch.verify.as_ref().map(|v| v.command.as_str()),
+            Some("cargo test --workspace")
+        );
+        assert_eq!(
+            batch.specs[0].verify.as_ref().map(|v| v.command.as_str()),
+            Some("python3 -c 'assert True'")
+        );
+        assert_eq!(
+            batch.specs[1].verify.as_ref().map(|v| v.command.as_str()),
+            Some("pytest -q")
+        );
+        assert_eq!(
+            batch.specs[1].verify.as_ref().map(|v| v.timeout_secs),
+            Some(45)
+        );
+    }
+
+    #[test]
+    fn session_evidence_stats_counts_reads_bash_and_grep_truncation() {
+        use crate::agent::session::{SessionEntry, SessionPayload};
+        use crate::provider::types::ToolCall;
+        let mk = |id: &str, payload: SessionPayload| SessionEntry {
+            id: id.into(),
+            timestamp: String::new(),
+            payload,
+        };
+        let entries = vec![
+            mk(
+                "e1",
+                SessionPayload::Message {
+                    message: ChatMessage::Assistant {
+                        content: String::new(),
+                        thinking: String::new(),
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "c1".into(),
+                                name: "read".into(),
+                                arguments: r#"{"path":"a.py"}"#.into(),
+                            },
+                            ToolCall {
+                                id: "c2".into(),
+                                name: "read".into(),
+                                arguments: r#"{"path":"a.py"}"#.into(),
+                            },
+                            ToolCall {
+                                id: "c3".into(),
+                                name: "read".into(),
+                                arguments: r#"{"path":"b.py"}"#.into(),
+                            },
+                            ToolCall {
+                                id: "c4".into(),
+                                name: "bash".into(),
+                                arguments: r#"{"command":"python3 check.py"}"#.into(),
+                            },
+                        ],
+                        responses: None,
+                        anthropic: None,
+                    },
+                },
+            ),
+            mk(
+                "e2",
+                SessionPayload::Message {
+                    message: ChatMessage::Tool {
+                        tool_call_id: "c5".into(),
+                        tool_name: "grep".into(),
+                        content: "a.py:1: hit\n[truncated: limit reached]".into(),
+                        is_error: false,
+                        images: Vec::new(),
+                        process: None,
+                    },
+                },
+            ),
+        ];
+        let stats = collect_session_evidence_stats(&entries);
+        assert_eq!(stats.files_read, 2);
+        assert_eq!(stats.bash_calls, 1);
+        assert_eq!(stats.grep_truncated, 1);
     }
 }
 

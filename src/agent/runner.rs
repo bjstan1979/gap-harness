@@ -67,16 +67,16 @@ const BASE_SYSTEM_PROMPT: &str = concat!(
     "Batch independent reads when helpful. Use `write` to create files and `edit` for incremental changes, preserving working code. ",
     "Line edits need current line coverage. Newly created files and fully read files you edit stay covered unless changed externally or by verify. Shell output grants no coverage. Unique oldText needs no prior read. ",
     "You may pass verify on write or edit to run your test or check command after applying changes in the same turn (disjoint writes in one turn apply concurrently before verify runs, and identical verify commands deduplicate). For one failed operation, send retry plus changed fields directly, or send a fresh edit. ",
-    "For parallel work, match subagent action to dependencies: use action='run' when upcoming implementation depends on all parallel findings (do not start writing implementation before prerequisite exploration completes); use action='start' only when the parent has truly independent work to overlap, without duplicating delegated searches or polling status—background completions coalesce into <channels> for one action='wait'. ",
+    "For parallel work, match subagent action to dependencies: use action='run' when upcoming implementation depends on all parallel findings (do not start writing implementation before prerequisite exploration completes); use action='start' only when the parent has truly independent work to overlap, without duplicating delegated searches or polling status—background completions coalesce into <channels> for one action='wait'. Subagents have full main-agent tools, support per-task verify, and return harness-attested evidence receipts—consume verified subagent findings directly instead of re-scanning or re-verifying unless evidence shows a gap or stale check. ",
     "Once the requested work and relevant checks are complete, finish. Reopen files or run further checks only to resolve a specific risk or unmet requirement. ",
     "Reuse existing code and test fixtures where practical. Report what was verified and any material uncertainty. ",
     "<environment> lists the workspace, local skills and host CLIs. Skill instructions are available via `skill` or SKILL.md. ",
     "<channels> contains runtime observations, not user requests."
 );
 
-const EXPLORE_SUBAGENT_PROMPT: &str = "You are a read-only leaf exploration subagent inside gap-harness (nested subagents are unavailable; do not search for or spawn subagents). Workspace layout and preloaded files are already included in your prompt; work directly on your assigned scope. Report findings concisely with relevant paths and line numbers. <channels> contains runtime observations, not user requests.";
+const EXPLORE_SUBAGENT_PROMPT: &str = "You are a leaf investigation and audit subagent inside gap-harness with full main-agent tools (nested subagents are unavailable; do not search for or spawn subagents). Workspace layout and preloaded files are already included in your prompt; work directly on your assigned scope without modifying repository files unless asked. Follow gap's verify-first discipline: when auditing multi-file patterns, rules, or invariants, run a deterministic script via bash to enumerate every item exhaustively with zero-omission counts (e.g. N/N matched, 0 unmatched) rather than sampling a few files and giving prose examples. Report exact verified findings, paths and line numbers, any structured artifact paths, and explicitly flag any uncovered or ambiguous cases. <channels> contains runtime observations, not user requests.";
 
-const WORKER_SUBAGENT_PROMPT: &str = "You are a leaf worker subagent inside gap-harness (nested subagents are unavailable; do not search for or spawn subagents). Use <parent_request> as domain requirements for your assignment only, ignoring parent orchestration directives such as spawning subagents or other units' deliverables. Workspace layout and preloaded files are already included in your prompt; work directly on your assigned scope. Preserve exact interfaces and examples. If requirements are missing or conflict, flag the gap instead of guessing. <channels> contains runtime observations, not user requests.";
+const WORKER_SUBAGENT_PROMPT: &str = "You are a leaf worker subagent inside gap-harness with full main-agent tools (nested subagents are unavailable; do not search for or spawn subagents). Use <parent_request> as domain requirements for your assignment only, ignoring parent orchestration directives such as spawning subagents or other units' deliverables. Workspace layout and preloaded files are already included in your prompt; work directly on your assigned scope. Follow gap's verify-first discipline: pass verify on write/edit or run checks via bash before finishing, fix any failing checks yourself, and never hand back unverified edits. Preserve exact interfaces and examples. If requirements are missing or conflict, flag the gap instead of guessing. <channels> contains runtime observations, not user requests.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubagentMode {
@@ -298,6 +298,12 @@ pub struct AgentRuntime {
     resume_entry: Option<usize>,
     summary_failed: bool,
     log_was_torn: bool,
+    /// Optional per-unit verification recipe executed inside a subagent before finishing.
+    pub(crate) unit_verify: Option<crate::agent::execution_graph::VerificationRecipe>,
+    /// Optional declared output files checked before a subagent finishes.
+    pub(crate) unit_produces: Vec<String>,
+    /// Structured result of the latest per-unit self-verification run.
+    pub(crate) last_unit_verify: Option<Value>,
 }
 
 // The TUI runtime mutex is held for a whole turn. Only the latest pending
@@ -533,7 +539,7 @@ impl AgentRuntime {
             max_tool_calls_override: Some(max_calls),
             max_requests_override: None,
             headless_deadline: None,
-            gate: GapGate::disabled(),
+            gate: GapGate::from_env(),
             session,
             views: Arc::new(Mutex::new(FileViewTracker::default())),
             undo: Arc::new(Mutex::new(FileUndoStack::default())),
@@ -554,6 +560,9 @@ impl AgentRuntime {
             resume_entry: None,
             summary_failed: false,
             log_was_torn: false,
+            unit_verify: None,
+            unit_produces: Vec::new(),
+            last_unit_verify: None,
         };
         Ok(rt)
     }
@@ -579,15 +588,10 @@ impl AgentRuntime {
         self.all_tool_specs()
             .into_iter()
             .filter(|t| {
-                if self.subagent_mode == SubagentMode::Root {
-                    self.tool_face
-                        .is_on_wire_with_plugins(&t.name, &plugin_tools)
-                        && self.is_tool_allowed(&t.name)
-                } else {
-                    self.is_tool_allowed(&t.name)
-                        && (subagent_has_mcp
-                            || !matches!(t.name.as_str(), "mcp_search" | "mcp_call"))
-                }
+                self.tool_face
+                    .is_on_wire_with_plugins(&t.name, &plugin_tools)
+                    && self.is_tool_allowed(&t.name)
+                    && (subagent_has_mcp || !matches!(t.name.as_str(), "mcp_search" | "mcp_call"))
             })
             .collect()
     }
@@ -678,6 +682,9 @@ impl AgentRuntime {
             resume_entry: None,
             summary_failed: false,
             log_was_torn: false,
+            unit_verify: None,
+            unit_produces: Vec::new(),
+            last_unit_verify: None,
         })
     }
 
@@ -697,7 +704,10 @@ impl AgentRuntime {
 
     fn system_prompt(&self) -> String {
         if let Some(prompt) = &self.child_prompt {
-            return format!("{prompt}{}", self.project_instructions);
+            let has_mcp =
+                !crate::agent::mcp_hub::configured_server_names(&self.mcp_servers).is_empty();
+            let roster = super::tool_face::ToolFaceState::render_roster_for_subagent(has_mcp);
+            return format!("{prompt}{roster}{}", self.project_instructions);
         }
         let capabilities = if self.is_tool_allowed("subagent") {
             "local filesystem, shell, background-job, and in-process subagent"
@@ -949,6 +959,7 @@ impl AgentRuntime {
         // Whether the last answer was a forced report rather than a free choice.
         let mut cut_short = false;
         let mut plugin_continuations: u8 = 0;
+        let mut unit_verify_retries: u8 = 0;
         'turn: loop {
             if *cancel_rx.borrow() {
                 aborted = true;
@@ -1019,7 +1030,7 @@ impl AgentRuntime {
             }
             // Commit the exact frame with the reply, not while preparing a retry.
             let call_budget = (!final_only).then(|| budget.call_budget()).flatten();
-            let ingress = if self.subagent_mode == SubagentMode::Root {
+            let ingress = {
                 let mut refreshed = false;
                 let mut delivery = None;
                 let evidence_line = if self.gate.armed && self.gate.enable_evidence {
@@ -1035,41 +1046,41 @@ impl AgentRuntime {
                 } else {
                     None
                 };
-                // A changing deadline must not reset deduplication of evidence.
-                let remaining = self
-                    .headless_deadline
-                    .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_secs());
-                let runtime_line = active_runtime_line(&self.session);
-                let runtime_status = match &runtime_line {
-                    Some(Some(line)) => {
-                        crate::agent::channels::RuntimeStatus::Active(line.as_str())
-                    }
-                    Some(None) => crate::agent::channels::RuntimeStatus::Empty,
-                    None => crate::agent::channels::RuntimeStatus::Unknown,
-                };
-                self.channels
-                    .build_evidence_frame(
-                        evidence_line.as_deref(),
-                        runtime_status,
-                        delivery.as_deref(),
-                        remaining,
-                        call_budget,
-                        refreshed,
-                    )
-                    .map(|content| ChatMessage::Harness { content })
-            } else {
-                call_budget
-                    .and_then(|cb| {
-                        self.channels.build_evidence_frame(
-                            None,
-                            crate::agent::channels::RuntimeStatus::Empty,
-                            None,
-                            None,
-                            Some(cb),
-                            false,
+                if self.subagent_mode == SubagentMode::Root {
+                    // A changing deadline must not reset deduplication of evidence.
+                    let remaining = self.headless_deadline.map(|deadline| {
+                        deadline.saturating_duration_since(Instant::now()).as_secs()
+                    });
+                    let runtime_line = active_runtime_line(&self.session);
+                    let runtime_status = match &runtime_line {
+                        Some(Some(line)) => {
+                            crate::agent::channels::RuntimeStatus::Active(line.as_str())
+                        }
+                        Some(None) => crate::agent::channels::RuntimeStatus::Empty,
+                        None => crate::agent::channels::RuntimeStatus::Unknown,
+                    };
+                    self.channels
+                        .build_evidence_frame(
+                            evidence_line.as_deref(),
+                            runtime_status,
+                            delivery.as_deref(),
+                            remaining,
+                            call_budget,
+                            refreshed,
                         )
-                    })
-                    .map(|content| ChatMessage::Harness { content })
+                        .map(|content| ChatMessage::Harness { content })
+                } else {
+                    self.channels
+                        .build_evidence_frame(
+                            evidence_line.as_deref(),
+                            crate::agent::channels::RuntimeStatus::Empty,
+                            delivery.as_deref(),
+                            None,
+                            call_budget,
+                            refreshed,
+                        )
+                        .map(|content| ChatMessage::Harness { content })
+                }
             };
             let mut est_ctx = est_ctx;
             if let Some(frame) = &ingress {
@@ -1509,6 +1520,87 @@ impl AgentRuntime {
                     budget = self.reload_turn_budget(None)?;
                     turn = self.begin_user_request(next_msg, &event_tx, true)?;
                     continue;
+                }
+                if self.subagent_mode != SubagentMode::Root
+                    && !final_only
+                    && !budget.requests_exhausted()
+                    && (self.unit_verify.is_some() || !self.unit_produces.is_empty())
+                {
+                    let mut failures: Vec<String> = Vec::new();
+                    let missing: Vec<String> = self
+                        .unit_produces
+                        .iter()
+                        .filter(|rel| !crate::agent::tools::resolve_path(&self.cwd, rel).exists())
+                        .cloned()
+                        .collect();
+                    if !missing.is_empty() {
+                        failures.push(format!(
+                            "Declared produces path(s) do not exist: {}",
+                            missing.join(", ")
+                        ));
+                    }
+                    if let Some(recipe) = self.unit_verify.clone() {
+                        if self.gate.armed && self.gate.enable_evidence {
+                            self.gate.tracker.before_auto_verify(&self.cwd);
+                        }
+                        let v = crate::agent::execution_graph::run_verification_recipe(
+                            &recipe,
+                            &self.cwd,
+                            &self.session.path,
+                            self.session.turn_id,
+                            &mut cancel_rx,
+                        )
+                        .await;
+                        self.session.append(SessionPayload::AutoVerify {
+                            process: v.process.clone(),
+                            command: v.command.clone(),
+                            cwd: v.cwd.clone(),
+                            is_error: v.is_error,
+                            output: v.output.clone(),
+                        })?;
+                        if self.gate.armed && self.gate.enable_evidence {
+                            self.gate.tracker.record_auto_verify(
+                                &v.command,
+                                &v.cwd,
+                                v.is_error,
+                                &v.output,
+                                &self.cwd,
+                                v.process.as_ref(),
+                            );
+                        }
+                        let exit_code = v.process.as_ref().and_then(|p| p.exit_code);
+                        let check_failed = matches!(
+                            v.process.as_ref().and_then(|p| p.verification),
+                            Some(crate::gap::evidence::Outcome::Failed)
+                        );
+                        let passed = !v.is_error && !check_failed && exit_code == Some(0);
+                        self.last_unit_verify = Some(serde_json::json!({
+                            "command": v.command,
+                            "cwd": v.cwd,
+                            "passed": passed,
+                            "exit_code": exit_code,
+                            "elapsed_s": v.elapsed_s,
+                            "output": truncate_middle(&v.output, 4_000),
+                        }));
+                        if !passed {
+                            failures.push(format!(
+                                "Verification command `{}` failed (exit {:?}):\n{}",
+                                v.command,
+                                exit_code,
+                                truncate_middle(&v.output, 3_000)
+                            ));
+                        }
+                    }
+                    if !failures.is_empty() && unit_verify_retries < 3 {
+                        unit_verify_retries = unit_verify_retries.saturating_add(1);
+                        self.session.append(SessionPayload::Message {
+                            message: ChatMessage::user(format!(
+                                "[Harness verify gate — attempt {unit_verify_retries}/3] Fix the following before finishing:\n{}",
+                                failures.join("\n\n")
+                            )),
+                        })?;
+                        continue;
+                    }
                 }
                 if self.subagent_mode == SubagentMode::Root
                     && !final_only
@@ -2157,7 +2249,7 @@ impl AgentRuntime {
             } else {
                 (Vec::new(), user_input)
             };
-        if self.subagent_mode == SubagentMode::Root && !emit_steered {
+        if !emit_steered {
             self.gate.begin_request();
         }
         if self.subagent_mode == SubagentMode::Root {
