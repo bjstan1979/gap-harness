@@ -387,14 +387,14 @@
   },
   {
     "name": "subagent",
-    "description": "1..12 concurrent tasks. Prefer action='start' (non-blocking background; returns IDs immediately so parent work overlaps with subagents and group completions coalesce in <channels>); use action='run' only to block inline. Wait/status/cancel manage background workers. Default explore is read-only. Use mode=worker for edits (worktree default). Inherits user text and cwd listing. auto_context reuses parent reads, prioritizing files named in the task. Shared context_files load first, even when disabled.",
+    "description": "1..12 concurrent tasks. Use action='run' for parallel prerequisite exploration/audits needed before writing code; use action='start' (non-blocking background; group completions coalesce in <channels>) when the parent has truly independent work to overlap. Wait/status/cancel manage background workers. Default explore is read-only. Use mode=worker for edits (worktree default). Inherits user text and cwd listing. auto_context reuses parent reads, prioritizing files named in the task. Shared context_files load first, even when disabled.",
     "parameters": {
       "type": "object",
       "properties": {
         "action": {
           "type": "string",
-          "enum": ["start", "run", "status", "wait", "cancel"],
-          "description": "Prefer 'start' for non-blocking background overlap; use 'run' only to block inline, and 'wait'/'status'/'cancel' for background workers."
+          "enum": ["run", "start", "status", "wait", "cancel"],
+          "description": "Use 'run' for parallel tasks whose results gate the next step; use 'start' for non-blocking background overlap with independent parent work; use 'wait'/'status'/'cancel' for background workers."
         },
         "ids": {
           "type": "array",
