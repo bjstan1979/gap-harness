@@ -7,7 +7,12 @@
       "properties": {
         "path": {"type": "string", "description": "File or directory"},
         "offset": {"type": "integer", "description": "1-based start line (default 1)"},
-        "limit": {"type": "integer", "description": "Max lines to read (default 250, max 2000)"}
+        "limit": {"type": "integer", "description": "Max lines to read (default 250, max 2000)"},
+        "mode": {
+          "type": "string",
+          "enum": ["lines", "outline"],
+          "description": "'outline': declarations with lines in file or directory"
+        }
       },
       "required": ["path"]
     }
@@ -34,7 +39,7 @@
         "pattern": {"type": "string", "description": "PCRE-style regex or literal. \\n spans lines"},
         "path": {"type": "string", "description": "File or directory (default cwd)"},
         "glob": {"type": "string", "description": "Filename globs, e.g. '*.rs,!tests/**'"},
-        "mode": {"type": "string", "enum": ["matches", "files", "count"], "description": "Default matches"},
+        "mode": {"type": "string", "enum": ["matches", "files", "count", "symbols"], "description": "Default matches; symbols finds declarations by name (^run$), 512 KiB/file, 32 MiB total"},
         "case_insensitive": {"type": "boolean"},
         "literal": {"type": "boolean"},
         "context": {"type": "integer", "description": "Lines around hits (0..5)"},
@@ -61,7 +66,7 @@
   },
   {
     "name": "tool_search",
-    "description": "Search and load full schemas for deferred tools (such as glob, history_ref, web_fetch, web_search, skill, mcp_search, mcp_call, tool_register, script_call, update_plan, undo, schedule). Paired tools (web_search+web_fetch, mcp_search+mcp_call, tool_register+script_call) auto-load together in one call. Matched tools are mounted onto the next turn's schema and summarized immediately.",
+    "description": "Search and load full schemas for deferred tools (such as web_fetch, web_search, skill, mcp_search, mcp_call, tool_register, script_call, update_plan, undo, schedule). Paired tools (web_search+web_fetch, mcp_search+mcp_call, tool_register+script_call) auto-load together in one call. Matched tools are mounted onto the next turn's schema and summarized immediately.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -204,10 +209,16 @@
   },
   {
     "name": "write",
-    "description": "Create one UTF-8 file (empty allowed). Replace only small fully read files (<=120 lines or 400 if session-created, <=16 KiB); use edit for patches. Undo per file.",
+    "description": "Create one UTF-8 file (empty allowed). Replace only small fully read files (<=120 lines or 400 if session-created, <=16 KiB); use edit for patches. Pass verify to run a check command right after writing. Undo per file.",
     "parameters": {
       "type": "object",
-      "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "sourceFile":{"type":"string","description":"New target only. Import generated UTF-8 file instead of content."}},
+      "properties": {
+        "path": {"type": "string"},
+        "content": {"type": "string"},
+        "sourceFile": {"type": "string", "description": "New target only. Import generated UTF-8 file instead of content."},
+        "verify": {"type": "string", "description": "Post-write shell (Bash pipefail). Failure keeps file. Use &&."},
+        "verify_timeout_sec": {"type": "integer", "minimum": 1}
+      },
       "required": ["path"],
       "additionalProperties": false
     }
@@ -219,9 +230,9 @@
       "type": "object",
       "properties": {
         "path": {"type": "string"},
-        "patchFile": {"type":"string","description":"For generated changes, have a script save JSON [{path,before,after}] with full UTF-8 texts locally. Omit files to apply all 1..20 workspace targets directly. Optional files:[{path}] selects a subset. Omit edits. Use dryRun:true for grouped samples and unique changes instead of printing a full diff, then retry with dryRun:false. Checks originals, preserves LF/CRLF and BOM."},
-        "verify": {"type": "string", "description": "Post-edit shell (Bash pipefail). Failure keeps edits. Use &&. Omit with dryRun. Leading cargo fmt/rustfmt checks may autoformat numbered Rust edits only."},
-        "retry": {"type":"string","description":"Draft ID. For one failed operation send only retry and changed fields at top level, e.g. {\"retry\":\"id\",\"nearLine\":42}. Omit path/edits/files. Apply preview with dryRun:false. Batch distinct patchFile retries together. Send other retries alone."},
+        "patchFile": {"type":"string","description":"Path to local JSON [{path,before,after}] with full UTF-8 texts. Applies 1..20 workspace targets directly after checking originals. Optional files:[{path}] selects a subset. Omit edits. Preserves LF/CRLF and BOM."},
+        "verify": {"type": "string", "description": "Post-edit shell (Bash pipefail). Failure keeps edits. Use &&. Leading cargo fmt/rustfmt checks may autoformat numbered Rust edits only."},
+        "retry": {"type":"string","description":"Draft ID. For one failed operation send only retry and changed fields at top level, e.g. {\"retry\":\"id\",\"nearLine\":42}. Omit path/edits/files. Send a retry alone."},
         "oldText":{"type":"string"},"newText":{"type":"string"},"nearLine":{"type":"integer"},"replaceAll":{"type":"boolean"},
         "startLine":{"type":"integer"},"endLine":{"type":"integer"},"beforeLine":{"type":"integer","minimum":1},"afterLine":{"type":"integer"},"removeField":{"type":"string"},
         "fixes": {"type":"array","description":"Multiple corrections: 1-based file/op plus changed fields per item, e.g. [{file:2,op:3,endLine:42}]. Next op appends.","items":{"type":"object","properties":{"file":{"type":"integer"},"op":{"type":"integer"}},"additionalProperties":true,"required":["file","op"]}},
@@ -271,8 +282,7 @@
               }
             }
           }
-        },
-        "dryRun": {"type": "boolean"}
+        }
       }
     }
   },
@@ -297,7 +307,6 @@
       "properties": {
         "command": {"type": "string"},
         "cwd": {"type": "string"},
-        "fullOutput": {"type":"boolean","description":"Skip automatic sampling of repetitive foreground results. Normal output limits still apply."},
         "background": {"type": "boolean", "description": "True starts a managed job immediately."},
         "yield_ms": {"type": "integer", "minimum": 0, "maximum": 600000, "description": "Wait before returning a running bg_task ID. Default 10000 for trailing checks, builds, installs, transfers, curl and gh; otherwise 0 (stay foreground). Use 0 for dependencies. On yield continue independent work or bg_task wait; never restart."},
         "lifecycle": {
@@ -378,7 +387,7 @@
   },
   {
     "name": "subagent",
-    "description": "1..12 parallel tasks. run waits, start returns IDs for status/wait/cancel. Default explore reads only. Use worker for edits (worktree default). Inherits user text and cwd listing. auto_context reuses parent reads and relevant numeric Bash results in the same workspace. Shared context_files load even when disabled.",
+    "description": "1..12 concurrent tasks. run waits, start returns IDs for status/wait/cancel. Default explore is read-only. Use mode=worker for edits (worktree default). Inherits user text and cwd listing. auto_context reuses parent reads, prioritizing files named in the task. Shared context_files load first, even when disabled.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -388,8 +397,8 @@
           "items": {"type": "string"},
           "description": "Worker IDs for status/wait/cancel. Omit to wait for all."
         },
-        "wait_all": {"type": "boolean", "description": "Default true; false returns on first completion."},
-        "timeout": {"type": "integer", "description": "Wait: 300s default, returns when ready."},
+        "wait_all": {"type": "boolean", "description": "Default true (wait for all listed/active units in one call); false returns on first completion."},
+        "timeout": {"type": "integer", "description": "Wait: omit for 300s default (returns immediately once ready; avoid short polling timeouts)."},
         "prompt": {"type": "string"},
         "name": {"type": "string"},
         "mode": {"type": "string", "enum": ["explore", "worker"]},
@@ -400,10 +409,10 @@
         "auto_merge": {"type": "boolean"},
         "branch": {"type": "string"},
         "auto_context": {"type": "boolean"},
-        "context_files": {"type": "array", "items": {"type": "string"}},
+        "context_files": {"type": "array", "items": {"type": "string"}, "description": "Shared files preloaded first for all units (even with auto_context:false)"},
         "contract": {"description": "Shared interfaces, schemas, CLI examples and ownership decisions for all units"},
         "verify": {"description": "Optional post-merge check command string or {command,cwd?,timeout?}"},
-        "max_calls": {"type": "integer", "description": "Tool-call cap per unit (defaults: explore 80, worker 120; max 300). Each call in a batch counts individually."},
+        "max_calls": {"type": "integer", "description": "Tool-call cap per unit (defaults: explore 24, worker 60; max 300). Each call in a batch counts individually."},
         "tasks": {
           "type": "array",
           "description": "1..12 units (inherit top-level mode/worktree/auto_merge/auto_context/context_files/max_calls)",
@@ -424,7 +433,7 @@
               "context_files": {"type": "array", "items": {"type": "string"}},
               "depends_on": {"type": "array", "items": {"type": "string"}},
               "produces": {"type": "array", "items": {"type": "string"}},
-              "max_calls": {"type": "integer", "description": "Overrides top-level max_calls (defaults: explore 80, worker 120; max 300; each batched call counts)."}
+              "max_calls": {"type": "integer", "description": "Overrides top-level max_calls (defaults: explore 24, worker 60; max 300; each batched call counts)."}
             }
           }
         }

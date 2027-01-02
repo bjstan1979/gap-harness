@@ -43,8 +43,8 @@ mod worktree_cache;
 #[path = "worktree_merge.rs"]
 mod worktree_merge;
 
-pub(crate) const DEFAULT_EXPLORE_MAX_CALLS: u64 = 80;
-pub(crate) const DEFAULT_WORKER_MAX_CALLS: u64 = 120;
+pub(crate) const DEFAULT_EXPLORE_MAX_CALLS: u64 = 24;
+pub(crate) const DEFAULT_WORKER_MAX_CALLS: u64 = 60;
 pub(crate) const MAX_SUBAGENT_CALLS: u64 = 300;
 const MAX_OUTLINE_FILES: usize = 8;
 const MAX_OUTLINE_TOTAL_CHARS: usize = 3_200;
@@ -180,6 +180,7 @@ struct SubagentSpec {
     worktree: bool,
     auto_merge: bool,
     branch: Option<String>,
+    shared_context_files: Vec<String>,
     context_files: Vec<String>,
     auto_context: bool,
     depends_on: Vec<String>,
@@ -314,12 +315,15 @@ fn parse_one_spec(v: &Value, index: usize, shared: &SharedTaskDefaults) -> Resul
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let mut shared_context_files = Vec::new();
     let mut context_files = Vec::new();
     let mut seen = BTreeSet::new();
-    for p in parse_string_list(v.get("context_files"))
-        .into_iter()
-        .chain(shared.context_files.iter().cloned())
-    {
+    for p in &shared.context_files {
+        if seen.insert(p.clone()) {
+            shared_context_files.push(p.clone());
+        }
+    }
+    for p in parse_string_list(v.get("context_files")) {
         if seen.insert(p.clone()) {
             context_files.push(p);
         }
@@ -349,6 +353,7 @@ fn parse_one_spec(v: &Value, index: usize, shared: &SharedTaskDefaults) -> Resul
         worktree,
         auto_merge,
         branch,
+        shared_context_files,
         context_files,
         auto_context: v
             .get("auto_context")
@@ -1068,6 +1073,7 @@ async fn run_one_subagent(
     ui_id: String,
     contract: Option<Value>,
     upstream: Vec<UpstreamArtifact>,
+    shared_workspace_concurrent: bool,
 ) -> AsyncWorkerOutcome {
     let started = Instant::now();
     let mode_label = match spec.mode {
@@ -1248,7 +1254,7 @@ async fn run_one_subagent(
 
     let capsule = parent.context_broker.compose_subagent_prompt(
         &spec.prompt,
-        &parent.parent_request,
+        &spec.shared_context_files,
         &spec.context_files,
         spec.auto_context,
         contract.as_ref(),
@@ -1273,7 +1279,7 @@ async fn run_one_subagent(
     let mut final_prompt = capsule.prompt;
     if !parent.parent_request.is_empty() && !spec.prompt.contains(parent.parent_request.as_ref()) {
         final_prompt = format!(
-            "<parent_request>\n{}\n</parent_request>\n\nApply these requirements only within the assignment below. Later user instructions take precedence.\n\n{final_prompt}",
+            "<parent_request>\n{}\n</parent_request>\n\nApply only the task requirements relevant to the assignment below; ignore parent orchestration directives (e.g. using subagents or other units' deliverables). Later user instructions take precedence.\n\n{final_prompt}",
             parent.parent_request
         );
     }
@@ -1399,31 +1405,41 @@ async fn run_one_subagent(
     let direct_modified: Vec<String> = if worktree.is_none() && spec.mode == SubagentMode::Worker {
         let raw_mods = collect_session_edited_paths(&child.session.entries);
         let base_canon = std::fs::canonicalize(&base_cwd).unwrap_or_else(|_| base_cwd.clone());
-        let mut rels = Vec::new();
+        let mut tool_rels = Vec::new();
         for p in raw_mods {
             let abs = resolve_path(&run_cwd, &p);
             let abs_canon = std::fs::canonicalize(&abs).unwrap_or(abs);
             if let Ok(rel) = abs_canon.strip_prefix(&base_canon) {
                 let norm = rel.to_string_lossy().replace('\\', "/");
-                if !norm.is_empty() && !rels.contains(&norm) {
-                    rels.push(norm);
+                if !norm.is_empty() && !tool_rels.contains(&norm) {
+                    tool_rels.push(norm);
                 }
             }
         }
+        let mut workspace_changes = tool_rels.clone();
         if let (Some(pre_snap), Some(ignored)) = (pre_direct_snap.as_ref(), direct_ignored.as_ref())
         {
             let post_snap = crate::gap::workspace::Workspace::capture(&base_cwd, ignored);
             for changed in pre_snap.changes(&post_snap) {
                 let norm = changed.to_string_lossy().replace('\\', "/");
-                if !norm.is_empty() && !rels.contains(&norm) {
-                    rels.push(norm);
+                if !norm.is_empty() && !workspace_changes.contains(&norm) {
+                    workspace_changes.push(norm);
                 }
             }
         }
-        if !rels.is_empty() {
-            parent.channels.record_merged_files(&rels);
+        if !workspace_changes.is_empty() {
+            parent.channels.record_merged_files(&workspace_changes);
         }
-        rels
+        // When multiple writers share the same workspace concurrently (async
+        // start or concurrent worktree=false batches), a directory snapshot
+        // diff includes edits from siblings and the parent. Keep those in
+        // parent evidence tracking above, but attribute only this worker's own
+        // edit/write paths to its `modified_files` and `outlines`.
+        if shared_workspace_concurrent {
+            tool_rels
+        } else {
+            workspace_changes
+        }
     } else {
         Vec::new()
     };
@@ -1637,15 +1653,6 @@ fn collect_session_edited_paths(entries: &[crate::agent::session::SessionEntry])
                 } else {
                     args
                 };
-                let is_dry_run = args
-                    .get("dryRun")
-                    .filter(|v| !v.is_null())
-                    .or_else(|| args.get("dry_run"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
-                if is_dry_run {
-                    continue;
-                }
                 crate::agent::edit::generated::recover_targets(&mut args, content);
                 for p in crate::gap::evidence::write_edit_paths(&args) {
                     if !paths.iter().any(|existing| existing == p) {
@@ -1676,9 +1683,18 @@ fn run_one_subagent_boxed(
     ui_id: String,
     contract: Option<Value>,
     upstream: Vec<UpstreamArtifact>,
+    shared_workspace_concurrent: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AsyncWorkerOutcome> + Send>> {
     Box::pin(run_one_subagent(
-        spec, base_cwd, parent, cancel_rx, worker_id, ui_id, contract, upstream,
+        spec,
+        base_cwd,
+        parent,
+        cancel_rx,
+        worker_id,
+        ui_id,
+        contract,
+        upstream,
+        shared_workspace_concurrent,
     ))
 }
 
@@ -1805,6 +1821,14 @@ async fn execute_batch_graph(
     };
     sort_ready(&mut ready, &batch.plan.priorities);
 
+    let direct_workers = batch
+        .specs
+        .iter()
+        .filter(|s| !s.worktree && s.mode == SubagentMode::Worker)
+        .count();
+    let shared_workspace_concurrent = progress_worker_id.is_some()
+        || direct_workers > 1
+        || parent.channels.running_worker_count() > 0;
     let spawn_ready = |ready: &mut Vec<usize>,
                        join_set: &mut JoinSet<(usize, AsyncWorkerOutcome)>,
                        running_names: &mut HashMap<usize, String>,
@@ -1832,6 +1856,7 @@ async fn execute_batch_graph(
                     ui_id,
                     contract,
                     upstream,
+                    shared_workspace_concurrent,
                 )
                 .await;
                 (idx, outcome)
@@ -2306,6 +2331,7 @@ pub async fn execute(
                         id_for_task.clone(),
                         contract_clone,
                         Vec::new(),
+                        true,
                     )
                     .await;
                     parent_clone.channels.complete_worker(&id_for_task, outcome);
@@ -2429,7 +2455,8 @@ mod tests {
         assert_eq!(batch.specs[0].mode, SubagentMode::Worker);
         assert!(batch.specs[0].worktree);
         assert!(batch.specs[0].auto_merge);
-        assert_eq!(batch.specs[0].context_files, vec!["a.py", "SPEC.md"]);
+        assert_eq!(batch.specs[0].shared_context_files, vec!["SPEC.md"]);
+        assert_eq!(batch.specs[0].context_files, vec!["a.py"]);
         assert_eq!(batch.specs[0].produces, vec!["a.py"]);
         assert_eq!(batch.specs[1].depends_on, vec!["impl-a"]);
         assert!(!batch.specs[1].auto_merge);
@@ -2460,13 +2487,13 @@ mod tests {
     fn max_calls_uses_role_defaults_inherits_top_level_and_clamps_to_ceiling() {
         let explore = parse_batch(&json!({"prompt": "scan repo"})).unwrap().specs;
         assert_eq!(explore[0].max_calls, DEFAULT_EXPLORE_MAX_CALLS);
-        assert_eq!(explore[0].max_calls, 80);
+        assert_eq!(explore[0].max_calls, 24);
 
         let worker = parse_batch(&json!({"prompt": "edit file", "mode": "worker"}))
             .unwrap()
             .specs;
         assert_eq!(worker[0].max_calls, DEFAULT_WORKER_MAX_CALLS);
-        assert_eq!(worker[0].max_calls, 120);
+        assert_eq!(worker[0].max_calls, 60);
 
         let clamped = parse_batch(&json!({"prompt": "deep audit", "max_calls": 999}))
             .unwrap()
@@ -2636,6 +2663,7 @@ mod tests {
             worktree: false,
             auto_merge: false,
             branch: None,
+            shared_context_files: Vec::new(),
             context_files: Vec::new(),
             auto_context: true,
             depends_on: Vec::new(),
@@ -2776,19 +2804,6 @@ mod tests {
                         tool_call_id: "c_ok".into(),
                         tool_name: "edit".into(),
                         content: "Created src/a.rs".into(),
-                        is_error: false,
-                        images: Vec::new(),
-                        process: None,
-                    },
-                },
-            ),
-            mk(
-                "e3",
-                SessionPayload::Message {
-                    message: ChatMessage::Tool {
-                        tool_call_id: "c_dry".into(),
-                        tool_name: "edit".into(),
-                        content: "[edit draft c_dry] Preview only.".into(),
                         is_error: false,
                         images: Vec::new(),
                         process: None,

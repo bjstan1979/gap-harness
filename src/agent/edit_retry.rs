@@ -1,5 +1,5 @@
-//! A draft lives in the existing journal. Only preflight failures and previews
-//! can be retried. Never infer replayability from an arbitrary tool error.
+//! A draft lives in the existing journal. Only preflight failures can be
+//! retried. Never infer replayability from an arbitrary tool error.
 use super::session::{SessionEntry, SessionPayload};
 use crate::provider::types::ChatMessage;
 use anyhow::{Result, bail, ensure};
@@ -8,12 +8,6 @@ use serde_json::Value;
 pub(super) const INVALID: &str = "Invalid edit retry: ";
 const PREFIX: &str = "[edit draft ";
 
-pub(super) fn preview(id: &str, diff: &str) -> String {
-    format!(
-        "{PREFIX}{id}] Preview only. Apply without resending code: edit(retry={id:?}, dryRun=false).\n{diff}"
-    )
-}
-
 // Historical drafts may contain whole-file operations. Resolve those only for
 // journal reconstruction; exec_edit rejects content on all live calls.
 fn is_content_entry(entry: &Value) -> bool {
@@ -21,13 +15,7 @@ fn is_content_entry(entry: &Value) -> bool {
 }
 
 pub(super) fn hint(id: &str, args: &Value, file: usize, error: &str) -> String {
-    let preview = args["dryRun"]
-        .as_bool()
-        .or_else(|| args["dry_run"].as_bool())
-        == Some(true);
-    let mode = if preview {
-        " Retry stays in preview unless dryRun:false."
-    } else if args["verify"].is_string() {
+    let mode = if args["verify"].is_string() {
         " Retry retains verify unless overridden."
     } else {
         ""
@@ -141,73 +129,8 @@ fn expand_shortcut(request: &mut Value, id: &str, receipt: &str) -> Result<()> {
 // Recover the most recent draft, including any prior corrections, without
 // copying large generated files back into subsequent model requests.
 pub(crate) fn resolve(entries: &[SessionEntry], request: &Value) -> Result<Value> {
-    if let Some(draft) = patch_preview(entries, request) {
-        return draft;
-    }
-    resolve_latest(entries, request)
-}
-
-// A generated preview is bound to both manifest bytes and every target base.
-// Unlike a failed text edit it can survive sibling previews and a report write.
-// Resolve from the original receipt, never from the current manifest on disk.
-pub(super) fn patch_preview(entries: &[SessionEntry], request: &Value) -> Option<Result<Value>> {
-    let id = request["retry"].as_str().filter(|s| !s.is_empty())?;
-    if request["dryRun"] != false && request["dry_run"] != false {
-        return None;
-    }
-    for (index, entry) in entries.iter().enumerate().rev() {
-        let message = match &entry.payload {
-            SessionPayload::Message { message } => message,
-            SessionPayload::Compaction { .. } | SessionPayload::Run { .. } => break,
-            _ => continue,
-        };
-        match message {
-            ChatMessage::User { content, .. } if !super::runner::is_async_notice(content) => break,
-            ChatMessage::Tool {
-                tool_call_id,
-                tool_name,
-                content,
-                is_error,
-                ..
-            } if tool_name == "edit" => {
-                if content.starts_with(INVALID) {
-                    continue;
-                }
-                let args =
-                    super::session::receipt_args(&entries[..index], tool_name, tool_call_id)?;
-                if tool_call_id == id {
-                    if *is_error
-                        || !args["patchFile"].is_string()
-                        || !content.starts_with(&format!("{PREFIX}{id}] Preview only."))
-                    {
-                        return None;
-                    }
-                    return Some(resolve_latest(&entries[..=index], request));
-                }
-                if args["retry"] == id {
-                    return Some(Err(anyhow::anyhow!(
-                        "Patch preview already used. Preview again."
-                    )));
-                }
-                if args["patchFile"].is_null() && args["retry"].is_null() {
-                    break;
-                }
-            }
-            ChatMessage::Tool { tool_name, .. }
-                if tool_name != "write" && !super::tool::is_harmless(tool_name) =>
-            {
-                break;
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn resolve_latest(entries: &[SessionEntry], request: &Value) -> Result<Value> {
     let mut pending = vec![request.clone()];
     let mut expected = None;
-    let mut preview_base = None;
     for (index, entry) in entries.iter().enumerate().rev() {
         if matches!(entry.payload, SessionPayload::Compaction { .. }) {
             break;
@@ -242,19 +165,6 @@ fn resolve_latest(entries: &[SessionEntry], request: &Value) -> Result<Value> {
                         && content.starts_with(&format!("{PREFIX}{retry}]")),
                     "No matching current edit draft. Only an uncommitted edit can be retried."
                 );
-                // A later read refreshes the file view, but must never authorize
-                // applying a preview's old line numbers to different bytes.
-                if content.starts_with(&format!("{PREFIX}{retry}] Preview only.")) {
-                    let base = content
-                        .lines()
-                        .nth(1)
-                        .and_then(|line| line.strip_prefix("Preview base: "))
-                        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("Preview has no valid base. Send a fresh edit.")
-                        })?;
-                    preview_base = Some(base);
-                }
                 expand_shortcut(pending.last_mut().unwrap(), tool_call_id, content)?;
                 expected = Some(tool_call_id);
             }
@@ -290,9 +200,6 @@ fn resolve_latest(entries: &[SessionEntry], request: &Value) -> Result<Value> {
                 for patch in pending.into_iter().rev() {
                     correct(&mut args, patch)?;
                 }
-                if let Some(base) = preview_base {
-                    args["_preview_base"] = Value::from(base);
-                }
                 return Ok(args);
             }
             _ => {}
@@ -307,7 +214,7 @@ fn correct(args: &mut Value, request: Value) -> Result<()> {
         .ok_or_else(|| anyhow::anyhow!("Expected retry object"))?;
     for key in fields.keys() {
         match key.as_str() {
-            "retry" | "fixes" | "dryRun" | "dry_run" | "verify" | "verify_timeout_sec" => {}
+            "retry" | "fixes" | "verify" | "verify_timeout_sec" => {}
             "path" => {
                 // A redundant path may confirm the original target, never select one.
                 ensure!(
@@ -430,15 +337,6 @@ fn correct(args: &mut Value, request: Value) -> Result<()> {
                 target.insert(key.clone(), v.clone());
             }
         }
-    }
-    ensure!(
-        !fields.contains_key("dryRun") || !fields.contains_key("dry_run"),
-        "Specify only one of dryRun or dry_run"
-    );
-    if let Some(dry) = request.get("dryRun").or_else(|| request.get("dry_run")) {
-        ensure!(dry.is_boolean(), "dryRun must be boolean");
-        args.as_object_mut().unwrap().remove("dry_run");
-        args["dryRun"] = dry.clone();
     }
     for key in ["verify", "verify_timeout_sec"] {
         if let Some(v) = request.get(key) {

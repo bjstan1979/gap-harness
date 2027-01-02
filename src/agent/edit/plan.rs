@@ -257,7 +257,6 @@ mod tests {
                         original,
                         "base",
                         &ops,
-                        false,
                         Some(&view),
                         None,
                     );

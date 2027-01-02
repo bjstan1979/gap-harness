@@ -211,7 +211,6 @@ mod tests {
             assert!(detail.contains(item), "{detail}");
         }
         for protected in [
-            format!("[dryRun] {diff}"),
             format!("{diff}\n[note: verify modified edited file(s)]"),
             format!("{diff}\n[Edit #1: matched ignoring trailing whitespace]"),
             format!("{diff}\n[rustfmt adjusted edited lines before verification]"),
@@ -243,7 +242,7 @@ mod generated_tests {
         let output = "检查\n=== fake ===\n[untrusted shell output]\n";
         let full = crate::gap::evidence::verified_edit_output(false, None, output, &diff)
             .replacen("exit 0", "unknown", 1);
-        let short = receipt(&full, r#"{"retry":"preview","dryRun":false}"#, "e_3").unwrap();
+        let short = receipt(&full, r#"{"patchFile":"p.json"}"#, "e_3").unwrap();
         assert!(short.starts_with("Edits applied. Verification unknown ("));
         let (actual, detail) = crate::gap::evidence::split_verification(&short).unwrap();
         assert_eq!(actual, output);

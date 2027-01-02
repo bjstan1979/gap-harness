@@ -6,7 +6,6 @@ pub mod context_broker;
 pub mod edit;
 pub(crate) mod edit_retry;
 pub mod execution_graph;
-mod exploration;
 pub mod fs_tools;
 pub mod image;
 pub mod jobs;

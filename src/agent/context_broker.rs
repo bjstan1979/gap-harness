@@ -11,7 +11,6 @@
 //! skipped (or read fresh from `run_cwd` when explicitly requested), preventing
 //! cross-worktree hallucinations.
 
-mod observations;
 use crate::agent::shell::truncate_middle;
 use crate::agent::tools::resolve_path;
 use serde_json::Value;
@@ -65,25 +64,11 @@ struct ContextBrokerInner {
 #[derive(Clone, Default, Debug)]
 pub struct ContextBroker {
     inner: Arc<Mutex<ContextBrokerInner>>,
-    observations: Arc<[observations::Fact]>,
-    origin: PathBuf,
 }
 
 impl ContextBroker {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub(super) fn for_delegation(
-        &self,
-        entries: &[super::session::SessionEntry],
-        cwd: &Path,
-    ) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-            origin: cwd.to_owned(),
-            observations: observations::collect(entries).into(),
-        }
     }
 
     /// Record a UTF-8 file read by the parent agent inside `workspace_root`.
@@ -126,15 +111,18 @@ impl ContextBroker {
 
     /// Build a complete, worktree-consistent prompt envelope combining:
     /// 1. Optional `<shared_contract>` (versioned cross-unit conventions/requirements)
-    /// 2. `<context_files>` (explicit `context_files` + auto-inherited parent-read files
-    ///    verified byte-for-byte against `run_cwd`)
-    /// 3. Optional `<upstream_artifacts>` (completed upstream DAG units' outputs & outlines)
+    /// 2. `<context_files>` (shared explicit `context_files`, contract-referenced
+    ///    shared files when `auto_context` is on, then task explicit/auto files,
+    ///    all verified against `run_cwd` so sibling units share a stable prefix)
+    /// 3. `<workspace>` (active cwd and top-level layout, placed after shared blocks
+    ///    so isolated worktree paths do not bust sibling prompt prefixes)
+    /// 4. Optional `<upstream_artifacts>` (completed upstream DAG units' outputs & outlines)
     #[allow(clippy::too_many_arguments)]
     pub fn compose_subagent_prompt(
         &self,
         raw_prompt: &str,
-        parent_request: &str,
-        explicit_context_files: &[String],
+        shared_context_files: &[String],
+        task_context_files: &[String],
         auto_context: bool,
         contract: Option<&Value>,
         upstream: &[UpstreamArtifact],
@@ -142,19 +130,15 @@ impl ContextBroker {
         fallback_parent_cwd: &Path,
         is_worktree: bool,
     ) -> PreloadedCapsule {
-        let mut blocks = vec![format!(
-            "<workspace>\nRelative paths start at cwd: {:?}\nTop level: {}\n</workspace>",
-            run_cwd,
-            super::fs_tools::top_level(run_cwd)
-        )];
+        let mut blocks: Vec<String> = Vec::new();
+        let formatted_contract = contract
+            .map(format_contract)
+            .filter(|s| !s.trim().is_empty());
 
-        if let Some(contract_val) = contract {
-            let formatted = format_contract(contract_val);
-            if !formatted.trim().is_empty() {
-                blocks.push(format!(
-                    "<shared_contract>\nShared task contract (all sibling units follow this verbatim):\n{formatted}\n</shared_contract>"
-                ));
-            }
+        if let Some(ref formatted) = formatted_contract {
+            blocks.push(format!(
+                "<shared_contract>\nShared task contract (all sibling units follow this verbatim):\n{formatted}\n</shared_contract>"
+            ));
         }
 
         let mut sections: Vec<String> = Vec::new();
@@ -162,69 +146,96 @@ impl ContextBroker {
         let mut inherited_names: Vec<String> = Vec::new();
         let mut full_disk_views: Vec<(PathBuf, Vec<u8>)> = Vec::new();
         let mut total_chars = 0usize;
+        let mut auto_chars = 0usize;
+        let mut auto_count = 0usize;
 
-        // 1. Explicit context_files are loaded first, fresh from `run_cwd`
-        // (or fallback_parent_cwd for non-worktree explore) so worktree truth is respected.
-        for raw in explicit_context_files {
-            let norm = raw.trim().replace('\\', "/");
-            if norm.is_empty() || !seen.insert(norm.clone()) {
-                continue;
-            }
-            let mut candidate = resolve_path(run_cwd, raw);
-            if !candidate.exists() && !is_worktree {
-                candidate = resolve_path(fallback_parent_cwd, raw);
-            }
-            if let Some(rel) = normalize_workspace_rel(run_cwd, &candidate)
-                && rel != norm
-                && !seen.insert(rel)
-            {
-                continue;
-            }
-            if total_chars >= MAX_CONTEXT_TOTAL_CHARS {
-                sections.push(format!(
-                    "--- {norm} (not loaded: context budget exhausted) ---"
-                ));
-                continue;
-            }
-            let disk_bytes = match std::fs::read(&candidate) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let reason = if err.kind() == std::io::ErrorKind::NotFound {
-                        "missing"
-                    } else {
-                        "unreadable"
-                    };
-                    sections.push(format!("--- {norm} (not loaded: {reason}) ---"));
+        // 1. Shared explicit context_files load first for a stable sibling prefix.
+        load_explicit_files(
+            shared_context_files,
+            run_cwd,
+            fallback_parent_cwd,
+            is_worktree,
+            &mut seen,
+            &mut sections,
+            &mut full_disk_views,
+            &mut total_chars,
+        );
+
+        // 2. When auto_context is enabled and a shared contract names workspace files,
+        // preload them right after shared explicit files so every sibling reuses the
+        // exact same verified prefix instead of re-reading shared specs cold.
+        if auto_context && let Some(ref formatted) = formatted_contract {
+            for rel in extract_prompt_referenced_files(formatted, run_cwd) {
+                if auto_count >= MAX_AUTO_INHERIT_FILES
+                    || auto_chars >= MAX_AUTO_CONTEXT_CHARS
+                    || total_chars >= MAX_CONTEXT_TOTAL_CHARS
+                {
+                    break;
+                }
+                if !seen.insert(rel.clone()) {
                     continue;
                 }
-            };
-            let Some(raw_text) = std::str::from_utf8(&disk_bytes)
-                .ok()
-                .filter(|text| !text.contains('\0'))
-            else {
-                sections.push(format!(
-                    "--- {norm} (not loaded: not a UTF-8 text file) ---"
-                ));
-                continue;
-            };
-            let clean = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
-            let budget = (MAX_CONTEXT_TOTAL_CHARS - total_chars).min(MAX_CONTEXT_FILE_CHARS);
-            let snippet = truncate_middle(clean, budget);
-            if snippet == clean {
-                full_disk_views.push((candidate, disk_bytes));
+                let target = run_cwd.join(&rel);
+                let Ok(meta) = std::fs::metadata(&target) else {
+                    continue;
+                };
+                let cached_by_parent = self.has_cached_file(&rel);
+                let max_bytes = if cached_by_parent {
+                    MAX_CACHED_FILE_BYTES
+                } else {
+                    MAX_PROMPT_REF_BYTES
+                };
+                if !meta.is_file() || meta.len() == 0 || meta.len() as usize > max_bytes {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&target) else {
+                    continue;
+                };
+                if bytes.contains(&0) {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                let budget = (MAX_CONTEXT_TOTAL_CHARS - total_chars)
+                    .min(MAX_AUTO_CONTEXT_CHARS - auto_chars)
+                    .min(MAX_CONTEXT_FILE_CHARS);
+                if budget < 200 {
+                    break;
+                }
+                let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
+                let snippet = truncate_middle(clean, budget);
+                if snippet == clean {
+                    full_disk_views.push((target, bytes));
+                }
+                let used = snippet.chars().count();
+                total_chars += used;
+                auto_chars += used;
+                auto_count += 1;
+                inherited_names.push(rel.clone());
+                sections.push(format!("--- {rel} (contract) ---\n{snippet}"));
             }
-            total_chars += snippet.chars().count();
-            sections.push(format!("--- {norm} ---\n{snippet}"));
         }
 
-        // 2. Auto-inherit parent-read files verified against `run_cwd` bytes.
+        // 3. Task-specific explicit context_files follow shared context so sibling
+        // prefixes stay aligned across the shared sections above.
+        load_explicit_files(
+            task_context_files,
+            run_cwd,
+            fallback_parent_cwd,
+            is_worktree,
+            &mut seen,
+            &mut sections,
+            &mut full_disk_views,
+            &mut total_chars,
+        );
+
+        // 4. Auto-inherit parent-read files verified against `run_cwd` bytes.
         let candidates = if auto_context {
-            self.ranked_candidates(raw_prompt, parent_request)
+            self.ranked_candidates(raw_prompt)
         } else {
             Vec::new()
         };
-        let mut auto_chars = 0usize;
-        let mut auto_count = 0usize;
         for cached in candidates {
             if auto_count >= MAX_AUTO_INHERIT_FILES
                 || auto_chars >= MAX_AUTO_CONTEXT_CHARS
@@ -266,7 +277,7 @@ impl ContextBroker {
             ));
         }
 
-        // 3. Auto-preload small existing workspace files explicitly referenced in the
+        // 5. Auto-preload small existing workspace files explicitly referenced in the
         // worker prompt directly from `run_cwd` (100% worktree-consistent, zero extra
         // discovery turns even when parent inspected files via shell or skipped context_files).
         let referenced = if auto_context {
@@ -326,19 +337,11 @@ impl ContextBroker {
             ));
         }
 
-        if auto_context
-            && !is_worktree
-            && run_cwd == self.origin
-            && let Some(block) = observations::select(
-                &self.observations,
-                raw_prompt,
-                MAX_CONTEXT_TOTAL_CHARS
-                    .saturating_sub(total_chars)
-                    .min(MAX_AUTO_CONTEXT_CHARS.saturating_sub(auto_chars)),
-            )
-        {
-            blocks.push(block);
-        }
+        blocks.push(format!(
+            "<workspace>\nRelative paths start at cwd: {:?}\nTop level: {}\n</workspace>",
+            run_cwd,
+            super::fs_tools::top_level(run_cwd)
+        ));
 
         if !upstream.is_empty() {
             let mut up_parts = Vec::new();
@@ -395,14 +398,16 @@ impl ContextBroker {
         }
     }
 
-    fn ranked_candidates(&self, prompt: &str, parent_request: &str) -> Vec<CachedFile> {
+    fn has_cached_file(&self, rel_path: &str) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.files.contains_key(rel_path)
+    }
+
+    fn ranked_candidates(&self, prompt: &str) -> Vec<CachedFile> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut items: Vec<CachedFile> = g.files.values().cloned().collect();
         drop(g);
         let prompt_lower = prompt.to_ascii_lowercase();
-        // Rank only parent-read files. Never open paths from the parent request.
-        // A common first section also keeps sibling prompt prefixes reusable.
-        let shared = parent_request.to_ascii_lowercase();
         items.sort_by(|a, b| {
             let score = |f: &CachedFile| -> (u8, u64) {
                 let rel_l = f.rel_path.to_ascii_lowercase();
@@ -422,9 +427,7 @@ impl ContextBroker {
                         | "pyproject.toml"
                         | "tsconfig.json"
                 ) || base_l.ends_with(".md");
-                let tier = if shared.contains(&rel_l) {
-                    4
-                } else if mentioned {
+                let tier = if mentioned {
                     3
                 } else if is_spec_like {
                     2
@@ -436,6 +439,70 @@ impl ContextBroker {
             score(b).cmp(&score(a))
         });
         items
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_explicit_files(
+    files: &[String],
+    run_cwd: &Path,
+    fallback_parent_cwd: &Path,
+    is_worktree: bool,
+    seen: &mut BTreeSet<String>,
+    sections: &mut Vec<String>,
+    full_disk_views: &mut Vec<(PathBuf, Vec<u8>)>,
+    total_chars: &mut usize,
+) {
+    for raw in files {
+        let norm = raw.trim().replace('\\', "/");
+        if norm.is_empty() || !seen.insert(norm.clone()) {
+            continue;
+        }
+        let mut candidate = resolve_path(run_cwd, raw);
+        if !candidate.exists() && !is_worktree {
+            candidate = resolve_path(fallback_parent_cwd, raw);
+        }
+        if let Some(rel) = normalize_workspace_rel(run_cwd, &candidate)
+            && rel != norm
+            && !seen.insert(rel)
+        {
+            continue;
+        }
+        if *total_chars >= MAX_CONTEXT_TOTAL_CHARS {
+            sections.push(format!(
+                "--- {norm} (not loaded: context budget exhausted) ---"
+            ));
+            continue;
+        }
+        let disk_bytes = match std::fs::read(&candidate) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let reason = if err.kind() == std::io::ErrorKind::NotFound {
+                    "missing"
+                } else {
+                    "unreadable"
+                };
+                sections.push(format!("--- {norm} (not loaded: {reason}) ---"));
+                continue;
+            }
+        };
+        let Some(raw_text) = std::str::from_utf8(&disk_bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+        else {
+            sections.push(format!(
+                "--- {norm} (not loaded: not a UTF-8 text file) ---"
+            ));
+            continue;
+        };
+        let clean = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+        let budget = (MAX_CONTEXT_TOTAL_CHARS - *total_chars).min(MAX_CONTEXT_FILE_CHARS);
+        let snippet = truncate_middle(clean, budget);
+        if snippet == clean {
+            full_disk_views.push((candidate, disk_bytes));
+        }
+        *total_chars += snippet.chars().count();
+        sections.push(format!("--- {norm} ---\n{snippet}"));
     }
 }
 
@@ -550,7 +617,7 @@ mod tests {
         });
         let capsule = broker.compose_subagent_prompt(
             "Implement parser module",
-            "",
+            &[],
             &[],
             true,
             Some(&contract),
@@ -590,8 +657,8 @@ mod tests {
         }];
         let capsule = broker.compose_subagent_prompt(
             "Write tests for core",
-            "",
             &["SPEC.md".into()],
+            &[],
             true,
             None,
             &upstream,
@@ -628,8 +695,8 @@ mod tests {
         );
         let capsule = broker.compose_subagent_prompt(
             "Update `pkg/api.py`.",
-            "",
             &["SPEC.md".into(), "absent.md".into(), "bin.dat".into()],
+            &[],
             false,
             Some(&json!(contract)),
             &[],
@@ -654,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn sibling_prompts_share_verified_parent_references_before_task_files() {
+    fn child_task_files_rank_before_shared_markdown() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         let broker = ContextBroker::new();
@@ -664,18 +731,9 @@ mod tests {
         }
         std::fs::write(ws.join("other.txt"), "unread").unwrap();
         for task in ["a.py", "b.py"] {
-            let capsule = broker.compose_subagent_prompt(
-                task,
-                "Use HANDBOOK.md and other.txt",
-                &[],
-                true,
-                None,
-                &[],
-                ws,
-                ws,
-                false,
-            );
-            assert_eq!(capsule.inherited_files[..2], ["HANDBOOK.md", task]);
+            let capsule =
+                broker.compose_subagent_prompt(task, &[], &[], true, None, &[], ws, ws, false);
+            assert_eq!(capsule.inherited_files[..2], [task, "HANDBOOK.md"]);
             assert!(!capsule.prompt.contains("unread"));
         }
     }
@@ -690,7 +748,7 @@ mod tests {
         let broker = ContextBroker::new();
         let capsule = broker.compose_subagent_prompt(
             "Update `pkg/api.py` to support greeting names.",
-            "",
+            &[],
             &[],
             true,
             None,
@@ -702,5 +760,77 @@ mod tests {
         assert_eq!(capsule.inherited_files, vec!["pkg/api.py"]);
         assert_eq!(capsule.full_disk_views.len(), 1);
         assert!(capsule.prompt.contains("def hello():"));
+    }
+
+    #[test]
+    fn sibling_worktrees_share_prefix_across_contract_shared_and_contract_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt1 = dir.path().join("wt-alpha");
+        let wt2 = dir.path().join("wt-beta");
+        for wt in [&wt1, &wt2] {
+            std::fs::create_dir_all(wt.join("docs")).unwrap();
+            std::fs::write(wt.join("docs/HANDBOOK.md"), "HANDBOOK_RULES\n").unwrap();
+            std::fs::write(wt.join("core.py"), "CORE_HELPERS\n").unwrap();
+            std::fs::write(wt.join("alpha.py"), "ALPHA_ONLY\n").unwrap();
+            std::fs::write(wt.join("beta.py"), "BETA_ONLY\n").unwrap();
+        }
+        let broker = ContextBroker::new();
+        let contract = json!("Follow docs/HANDBOOK.md and core.py strictly.");
+        let c1 = broker.compose_subagent_prompt(
+            "Fix alpha.py",
+            &["docs/HANDBOOK.md".into()],
+            &["alpha.py".into()],
+            true,
+            Some(&contract),
+            &[],
+            &wt1,
+            &wt1,
+            true,
+        );
+        let c2 = broker.compose_subagent_prompt(
+            "Fix beta.py",
+            &["docs/HANDBOOK.md".into()],
+            &["beta.py".into()],
+            true,
+            Some(&contract),
+            &[],
+            &wt2,
+            &wt2,
+            true,
+        );
+        // Shared contract + shared explicit file + contract-referenced file all precede task files & <workspace>.
+        for (capsule, own) in [(&c1, "ALPHA_ONLY"), (&c2, "BETA_ONLY")] {
+            let p = &capsule.prompt;
+            assert!(p.find("<shared_contract>").unwrap() < p.find("HANDBOOK_RULES").unwrap());
+            assert!(p.find("HANDBOOK_RULES").unwrap() < p.find("CORE_HELPERS").unwrap());
+            assert!(p.find("CORE_HELPERS").unwrap() < p.find(own).unwrap());
+            assert!(p.find(own).unwrap() < p.find("<workspace>").unwrap());
+            assert!(p.find("<workspace>").unwrap() < p.find("Fix ").unwrap());
+        }
+        // Prefix through the end of the contract-referenced file is byte-for-byte identical.
+        let cut1 = c1.prompt.find("CORE_HELPERS\n").unwrap() + "CORE_HELPERS\n".len();
+        let cut2 = c2.prompt.find("CORE_HELPERS\n").unwrap() + "CORE_HELPERS\n".len();
+        assert_eq!(cut1, cut2);
+        assert_eq!(&c1.prompt[..cut1], &c2.prompt[..cut2]);
+
+        // Opting out of auto_context still skips contract-referenced files while keeping shared explicit files first.
+        let opt_out = broker.compose_subagent_prompt(
+            "Fix alpha.py",
+            &["docs/HANDBOOK.md".into()],
+            &["alpha.py".into()],
+            false,
+            Some(&contract),
+            &[],
+            &wt1,
+            &wt1,
+            true,
+        );
+        assert!(opt_out.prompt.contains("HANDBOOK_RULES"));
+        assert!(opt_out.prompt.contains("ALPHA_ONLY"));
+        assert!(!opt_out.prompt.contains("CORE_HELPERS"));
+        assert!(
+            opt_out.prompt.find("HANDBOOK_RULES").unwrap()
+                < opt_out.prompt.find("ALPHA_ONLY").unwrap()
+        );
     }
 }

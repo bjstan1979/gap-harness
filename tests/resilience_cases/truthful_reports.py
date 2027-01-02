@@ -574,25 +574,25 @@ def edit_and_tools_tolerate_zero_filled_optional_fields(lab):
         # read with offset=0, limit=0 still reads the file instead of returning 0 lines
         [call("read", path="plan.md", offset=0, limit=0), DONE],
         # afterLine with zero-filled oldText/startLine/endLine/nearLine appends cleanly
-        [call("edit", path="plan.md", dryRun=False, edits=[{
+        [call("edit", path="plan.md", edits=[{
             "oldText": "", "newText": "four", "startLine": 0, "endLine": 0,
             "nearLine": 0, "afterLine": 5, "replaceAll": False,
         }]), DONE],
         # modify via bash so the read view becomes stale
         [bash("echo five >> plan.md"), DONE],
         # single-line / nearLine oldText on a stale view is rejected until re-read
-        [call("edit", path="plan.md", dryRun=False, edits=[{
+        [call("edit", path="plan.md", edits=[{
             "oldText": "five", "newText": "FIVE", "startLine": 0, "endLine": 0,
             "nearLine": 7, "afterLine": 0, "replaceAll": False,
         }]), DONE],
         # re-read with zero-filled offset/limit, then oldText with zero-filled startLine/endLine/afterLine succeeds
         [call("read", path="plan.md", offset=0, limit=0), DONE],
-        [call("edit", path="plan.md", dryRun=False, edits=[{
+        [call("edit", path="plan.md", edits=[{
             "oldText": "five", "newText": "FIVE", "startLine": 0, "endLine": 0,
             "nearLine": 7, "afterLine": 0, "replaceAll": False,
         }]), DONE],
         # ambiguous oldText with nearLine: 0 must NOT silently pick the first occurrence
-        [call("edit", path="plan.md", dryRun=False, edits=[{
+        [call("edit", path="plan.md", edits=[{
             "oldText": "dup", "newText": "DUP", "startLine": 0, "endLine": 0,
             "nearLine": 0, "afterLine": 0, "replaceAll": False,
         }]), DONE],

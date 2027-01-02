@@ -469,7 +469,12 @@ fn is_executable(path: &Path) -> bool {
     meta.is_file()
 }
 
-fn read_agents_section(dir: &Path, path: &Path, remaining: &mut usize, sections: &mut Vec<String>) {
+fn read_agents_section(
+    scope: &str,
+    path: &Path,
+    remaining: &mut usize,
+    sections: &mut Vec<String>,
+) {
     use std::io::Read;
     let mut bytes = Vec::new();
     let read =
@@ -479,7 +484,7 @@ fn read_agents_section(dir: &Path, path: &Path, remaining: &mut usize, sections:
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim_start_matches('\u{feff}').trim();
     if read.is_err() || truncated || !text.is_empty() {
-        let mut section = format!("Scope: {}\n", dir.display());
+        let mut section = format!("Scope: {scope}\n");
         if read.is_ok() {
             section.push_str(text);
             *remaining -= bytes.len();
@@ -491,8 +496,29 @@ fn read_agents_section(dir: &Path, path: &Path, remaining: &mut usize, sections:
     }
 }
 
+fn scope_label(dir: &Path, depth: usize, relative_scope: bool) -> String {
+    if !relative_scope {
+        return dir.display().to_string();
+    }
+    if depth == 0 {
+        ".".to_owned()
+    } else {
+        vec![".."; depth].join("/")
+    }
+}
+
 /// Snapshot project guidance once per runtime. Only walk above cwd inside a Git worktree.
 pub fn project_instructions(cwd: &Path) -> String {
+    collect_project_instructions(cwd, false)
+}
+
+/// Snapshot project guidance using cwd-relative `Scope:` labels (`.` / `..`) so
+/// isolated sibling worktrees share an identical system prompt prefix.
+pub fn project_instructions_relative(cwd: &Path) -> String {
+    collect_project_instructions(cwd, true)
+}
+
+fn collect_project_instructions(cwd: &Path, relative_scope: bool) -> String {
     use std::collections::HashSet;
     const LIMIT: usize = 16 * 1024;
     let Ok(cwd) = cwd.canonicalize() else {
@@ -506,7 +532,8 @@ pub fn project_instructions(cwd: &Path) -> String {
     let mut sections = Vec::new();
     let mut seen_files = HashSet::new();
     // Reserve space for the closest scope first, render outer scopes first.
-    for dir in cwd.ancestors() {
+    for (depth, dir) in cwd.ancestors().enumerate() {
+        let scope = scope_label(dir, depth, relative_scope);
         let path = dir.join("AGENTS.md");
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if meta.is_file() {
@@ -514,7 +541,7 @@ pub fn project_instructions(cwd: &Path) -> String {
                     .canonicalize()
                     .map_or(true, |canon| seen_files.insert(canon))
                 {
-                    read_agents_section(dir, &path, &mut remaining, &mut sections);
+                    read_agents_section(&scope, &path, &mut remaining, &mut sections);
                 }
             } else if meta.file_type().is_symlink() {
                 match fs::canonicalize(&path) {
@@ -524,13 +551,12 @@ pub fn project_instructions(cwd: &Path) -> String {
                             && crate::agent::secrets::check_read(&target).is_ok() =>
                     {
                         if seen_files.insert(target.clone()) {
-                            read_agents_section(dir, &target, &mut remaining, &mut sections);
+                            read_agents_section(&scope, &target, &mut remaining, &mut sections);
                         }
                     }
                     _ => {
                         sections.push(format!(
-                            "Scope: {}\n[Skipped AGENTS.md symlink: target must be a readable file inside the repository root.]",
-                            dir.display()
+                            "Scope: {scope}\n[Skipped AGENTS.md symlink: target must be a readable file inside the repository root.]"
                         ));
                     }
                 }
@@ -636,6 +662,26 @@ mod tests {
             assert!(outside.contains("Skipped AGENTS.md symlink"), "{outside}");
             assert!(!outside.contains("界"), "{outside}");
         }
+    }
+
+    #[test]
+    fn relative_project_instructions_match_across_worktrees() {
+        let temp = tempfile::tempdir().unwrap();
+        let wt1 = temp.path().join("wt-alpha");
+        let wt2 = temp.path().join("wt-beta");
+        for wt in [&wt1, &wt2] {
+            let sub = wt.join("pkg/sub");
+            fs::create_dir_all(&sub).unwrap();
+            fs::create_dir(wt.join(".git")).unwrap();
+            fs::write(wt.join("AGENTS.md"), "root rules").unwrap();
+            fs::write(sub.join("AGENTS.md"), "sub rules").unwrap();
+        }
+        let s1 = project_instructions_relative(&wt1.join("pkg/sub"));
+        let s2 = project_instructions_relative(&wt2.join("pkg/sub"));
+        assert_eq!(s1, s2);
+        assert!(s1.contains("Scope: ../..\nroot rules"), "{s1}");
+        assert!(s1.contains("Scope: .\nsub rules"), "{s1}");
+        assert!(!s1.contains("wt-alpha") && !s1.contains("wt-beta"), "{s1}");
     }
 
     #[test]

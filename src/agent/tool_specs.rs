@@ -77,4 +77,34 @@ mod tests {
             assert!(desc.to_ascii_lowercase().contains("batch"), "{desc}");
         }
     }
+
+    #[test]
+    fn exploration_schemas_expose_read_outline_and_grep_symbols() {
+        let specs = builtin_tool_specs();
+        let read = specs.iter().find(|t| t.name == "read").unwrap();
+        let read_modes = read.parameters["properties"]["mode"]["enum"]
+            .as_array()
+            .expect("read.mode enum must be exposed");
+        assert!(read_modes.iter().any(|v| v == "outline"), "{read_modes:?}");
+
+        let grep = specs.iter().find(|t| t.name == "grep").unwrap();
+        let grep_modes = grep.parameters["properties"]["mode"]["enum"]
+            .as_array()
+            .expect("grep.mode enum must be exposed");
+        assert!(grep_modes.iter().any(|v| v == "symbols"), "{grep_modes:?}");
+    }
+
+    #[test]
+    fn subagent_wait_schema_discourages_short_polling() {
+        let specs = builtin_tool_specs();
+        let subagent = specs.iter().find(|t| t.name == "subagent").unwrap();
+        let timeout_desc = subagent.parameters["properties"]["timeout"]["description"]
+            .as_str()
+            .expect("subagent timeout must have description");
+        assert!(timeout_desc.contains("300s"), "{timeout_desc}");
+        assert!(
+            timeout_desc.to_ascii_lowercase().contains("polling"),
+            "{timeout_desc}"
+        );
+    }
 }

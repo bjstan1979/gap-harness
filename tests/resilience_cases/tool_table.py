@@ -60,8 +60,73 @@ def subagents_get_only_the_tools_of_their_mode(lab):
     allowed = {}
     for mode in ("explore", "worker"):
         lab.run([[call("subagent", prompt="look", mode=mode), DONE], OK, OK], sid=mode)
-        allowed[mode] = {tool["name"] for tool in lab.bodies[1]["tools"]}
+        tools = {tool["name"]: tool for tool in lab.bodies[1]["tools"]}
+        allowed[mode] = set(tools)
+        sys_prompt = lab.bodies[1]["input"][0]["content"][0]["text"]
+        assert "nested subagents are unavailable" in sys_prompt, sys_prompt
+        assert "outline" in tools["read"]["parameters"]["properties"]["mode"]["enum"], tools["read"]
+        assert "symbols" in tools["grep"]["parameters"]["properties"]["mode"]["enum"], tools["grep"]
+    # Without configured MCP servers, mcp_search and mcp_call are omitted from subagent schemas.
     assert allowed["explore"] == {"read", "glob", "grep", "repo_map", "web_fetch", "web_search",
-                                  "mcp_search", "history_ref"}, allowed["explore"]
+                                  "history_ref"}, allowed["explore"]
     assert allowed["worker"] == allowed["explore"] | {
-        "edit", "write", "bash", "bg_task", "skill", "mcp_call", "script_call", "undo"}, allowed["worker"]
+        "edit", "write", "bash", "bg_task", "skill", "script_call", "undo"}, allowed["worker"]
+
+    # When an MCP server is configured, subagents receive their mode's MCP tools.
+    conn = lab.wd / "connections.json"
+    conn.write_text(json.dumps({"mcpServers": {"demo": {"command": "true", "args": []}}}))
+    for mode, expected in (("explore", {"mcp_search"}), ("worker", {"mcp_search", "mcp_call"})):
+        lab.run([[call("subagent", prompt="look", mode=mode), DONE], OK, OK],
+                sid=f"{mode}-mcp", GAP_CONNECTIONS_PATH=str(conn))
+        names = {tool["name"] for tool in lab.bodies[1]["tools"]}
+        assert expected <= names, (mode, names)
+        if mode == "explore":
+            assert "mcp_call" not in names, names
+
+
+@case
+def concurrent_shared_workspace_workers_do_not_misattribute_sibling_edits(lab):
+    lab.env["GAP_RAW_WRITE"] = "0"
+    (lab.wd / "note.txt").write_text("base\n")
+
+    def router():
+        body = lab.bodies[-1]
+        sys_prompt = body["input"][0]["content"][0]["text"]
+        prompt = str(body["input"])
+        if len(lab.bodies) == 1:
+            return [call("subagent", mode="worker", worktree=False, tasks=[
+                {"name": "writer", "prompt": "create sibling.py"},
+                {"name": "observer", "prompt": "inspect note.txt without editing"},
+            ]), DONE]
+        if "leaf worker subagent" in sys_prompt:
+            if "create sibling.py" in prompt:
+                if "Wrote sibling.py" not in prompt:
+                    return [call("write", path="sibling.py", content="def helper():\n    return 1\n"), DONE]
+                return [text("WROTE_SIBLING"), DONE]
+            if "inspect note.txt without editing" in prompt:
+                if "base" not in prompt:
+                    return [call("read", path="note.txt"), DONE]
+                return [text("OBSERVED_ONLY"), DONE]
+        return OK
+
+    lab.run([router] * 12)
+    out = json.loads(lab.output())
+    results = {r["name"]: r for r in out["results"]}
+    assert results["writer"].get("modified_files") == ["sibling.py"], results["writer"]
+    assert "sibling.py" in (results["writer"].get("outlines") or {}), results["writer"]
+    assert "modified_files" not in results["observer"], results["observer"]
+    assert "outlines" not in results["observer"], results["observer"]
+
+
+@case
+def edit_rejects_removed_dry_run_and_keeps_patch_file(lab):
+    target = lab.wd / "data"
+    target.write_text("old")
+    (lab.wd / "patch").write_text(json.dumps([dict(path="data", before="old", after="new")]))
+    lab.run([[call("edit", patchFile="patch", dryRun=True), DONE],
+             [call("edit", patchFile="patch"), DONE], OK])
+    spec = next(t for t in lab.bodies[0]["tools"] if t["name"] == "edit")
+    assert "patchFile" in spec["parameters"]["properties"]
+    assert all(key not in json.dumps(spec) for key in ("dryRun", "dry_run", "preview"))
+    assert "Unknown edit field 'dryRun'" in lab.output(body=1)
+    assert target.read_text() == "new"

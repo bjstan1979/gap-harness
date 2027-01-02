@@ -57,9 +57,8 @@ CASES = {
         {"a.txt": "one\ntwo\nthree\n", "b.txt": "x\ny\n"},
         {"a.txt": "zero\none\nTWO\nthree\nend\n", "b.txt": "x\n", "c.txt": "C\n"},
         (
-            "First preview ONE batch with dryRun=true. In a.txt prepend zero, uppercase two, "
-            "append end on separate lines. Delete the y line in b.txt. "
-            "Then apply using ONLY the returned retry ID and dryRun=false. Finally use write to create c.txt containing C and LF. All final lines end with LF."
+            "Using ONE edit(files=...) batch, prepend zero, uppercase two, and append end on separate lines in a.txt, "
+            "and delete the y line in b.txt. Finally use write to create c.txt containing C and LF. All final lines end with LF."
         ),
     ),
     "fragments": (

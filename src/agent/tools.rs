@@ -363,14 +363,6 @@ async fn run_edit(call_id: &str, original: &Value, env: &SharedToolEnv<'_>) -> T
     let undo = Arc::clone(env.undo);
     let result =
         match tokio::task::spawn_blocking(move || exec_edit(&args, &cwd, &views, &undo)).await {
-            Ok(Ok(diff))
-                if original["dryRun"]
-                    .as_bool()
-                    .or_else(|| original["dry_run"].as_bool())
-                    == Some(true) =>
-            {
-                Ok(super::edit_retry::preview(call_id, &diff))
-            }
             Ok(Err(e)) if e.is::<EditPreflight>() => {
                 let problem = e.downcast::<EditPreflight>().unwrap();
                 let mut content =
@@ -802,14 +794,6 @@ fn parse_edit_ops(value: &serde_json::Value, file: usize) -> Result<Vec<EditOp>,
         .collect()
 }
 
-fn check_preview(args: &Value, base: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        args["_preview_base"].is_null() || args["_preview_base"] == base,
-        "Files changed since preview. Nothing written. Read the current files and send a fresh edit."
-    );
-    Ok(())
-}
-
 // Generated artifacts are create-only and grant no model read coverage.
 fn exec_write(
     args: &Value,
@@ -821,10 +805,25 @@ fn exec_write(
         .as_object()
         .context("write requires path and content")?;
     anyhow::ensure!(
-        fields
-            .keys()
-            .all(|k| matches!(k.as_str(), "path" | "content" | "sourceFile")),
-        "write accepts path and either content or sourceFile. Run verification separately with bash."
+        fields.keys().all(|k| matches!(
+            k.as_str(),
+            "path" | "content" | "sourceFile" | "verify" | "verify_timeout_sec"
+        )),
+        "write accepts path, content or sourceFile, and optional verify/verify_timeout_sec."
+    );
+    if !args["verify"].is_null() {
+        anyhow::ensure!(
+            args["verify"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "verify requires a nonempty command"
+        );
+    }
+    anyhow::ensure!(
+        args["verify_timeout_sec"].is_null()
+            || (!args["verify"].is_null()
+                && args["verify_timeout_sec"].as_u64().is_some_and(|n| n > 0)),
+        "verify_timeout_sec requires verify and a positive integer"
     );
     let raw = args["path"]
         .as_str()
@@ -930,38 +929,20 @@ fn exec_edit(
                     | "fixes"
                     | "verify"
                     | "verify_timeout_sec"
-                    | "dryRun"
-                    | "dry_run"
-                    | "_preview_base"
             ),
-            "Unknown edit field '{key}'. Use dryRun for preview and put operations inside edits."
+            "Unknown edit field '{key}'. Put operations inside edits."
         );
     }
-    anyhow::ensure!(
-        args["dryRun"].is_null() || args["dry_run"].is_null(),
-        "Specify only one of dryRun or dry_run"
-    );
     anyhow::ensure!(
         args["retry"].is_null() && args["fixes"].is_null(),
         "Use fixes only with a draft retry ID. For a fresh edit send path and edits=[{{...}}]."
     );
-    let dry_run = match args
-        .get("dryRun")
-        .filter(|v| !v.is_null())
-        .or_else(|| args.get("dry_run").filter(|v| !v.is_null()))
-    {
-        None => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| anyhow::anyhow!("edit 'dryRun' must be a boolean"))?,
-    };
     if !args["verify"].is_null() {
         anyhow::ensure!(
-            !dry_run
-                && args["verify"]
-                    .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()),
-            "verify requires a nonempty command and cannot accompany dryRun"
+            args["verify"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "verify requires a nonempty command"
         );
     }
     anyhow::ensure!(
@@ -975,7 +956,7 @@ fn exec_edit(
             ["path", "edits"].iter().all(|key| args[*key].is_null()),
             "use files or path, not both"
         );
-        return exec_edit_batch(args, dry_run, cwd, views, undo);
+        return exec_edit_batch(args, cwd, views, undo);
     }
     let raw_path = args
         .get("path")
@@ -989,8 +970,8 @@ fn exec_edit(
     let edits = parse_edit_ops(edits_val, 1)?;
     let path = resolve_path(cwd, raw_path);
     super::sandbox::check(&path)?;
-    let undo = (!dry_run).then(|| undo.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    let file = (!dry_run).then(|| lock_file(&path)).transpose()?;
+    let undo = undo.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let file = lock_file(&path)?;
     let view = views
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -998,7 +979,6 @@ fn exec_edit(
     let mut prepared = match plan_edits(
         &path,
         &edits,
-        dry_run,
         view,
         super::edit::format::edition(args, cwd, &path),
     )
@@ -1011,28 +991,19 @@ fn exec_edit(
             );
         }
     };
-    check_preview(args, &prepared.base)?;
-    if dry_run {
-        return Ok(format!(
-            "Preview base: {}\n{}",
-            prepared.base, prepared.diff
-        ));
+    let warn = undo.write_and_record_locked(
+        &path,
+        prepared.content.as_bytes(),
+        Some(&prepared.base),
+        "edit",
+        &file,
+    )?;
+    {
+        let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
+        prepared.record_view(&path, &mut guard);
     }
-    if let (Some(undo), Some(file)) = (undo, file) {
-        let warn = undo.write_and_record_locked(
-            &path,
-            prepared.content.as_bytes(),
-            Some(&prepared.base),
-            "edit",
-            &file,
-        )?;
-        {
-            let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
-            prepared.record_view(&path, &mut guard);
-        }
-        if let Some(w) = warn {
-            prepared.diff.push_str(&format!("\n[note: {w}]"));
-        }
+    if let Some(w) = warn {
+        prepared.diff.push_str(&format!("\n[note: {w}]"));
     }
     Ok(prepared.diff)
 }
@@ -1050,7 +1021,6 @@ fn require_new_file(path: &Path) -> anyhow::Result<()> {
 
 fn exec_edit_batch(
     args: &Value,
-    dry_run: bool,
     cwd: &Path,
     views: &Arc<Mutex<FileViewTracker>>,
     undo: &Arc<Mutex<FileUndoStack>>,
@@ -1093,7 +1063,6 @@ fn exec_edit_batch(
         (1..=20).contains(&entries.len()),
         "edit 'files' must contain 1..=20 entries. Split larger patches or select a subset via files."
     );
-    let mut review = generated::Review::default();
     enum BatchItem {
         Unchanged {
             raw_path: String,
@@ -1134,7 +1103,7 @@ fn exec_edit_batch(
             fields
                 .keys()
                 .all(|k| matches!(k.as_str(), "path" | "edits")),
-            "Only path and edits belong in edit.files. Use write for content. Put verify or dryRun on edit, outside files"
+            "Only path and edits belong in edit.files. Use write for content. Put verify on edit, outside files"
         );
         bases.push_str(&format!("{}:{raw_path}:", raw_path.len()));
 
@@ -1147,18 +1116,13 @@ fn exec_edit_batch(
             let change = changes
                 .get(&raw_path)
                 .with_context(|| format!("Missing patchFile entry for {raw_path}"))?;
-            let plan = generated::plan(&path, change, view, dry_run)?;
-            if dry_run {
-                review.add(change, &plan);
-            }
-            plan
+            generated::plan(&path, change, view)?
         } else {
             let edits =
                 parse_edit_ops(&entry["edits"], file_index + 1).map_err(|e| e.at(&raw_path))?;
             plan_edits(
                 &path,
                 &edits,
-                dry_run,
                 view,
                 super::edit::format::edition(args, cwd, &path),
             )
@@ -1220,43 +1184,32 @@ fn exec_edit_batch(
             key.display()
         );
     }
-    let base = super::edit::sha256_hex(bases.as_bytes());
-    check_preview(args, &base)?;
-    let undo_handle = (!dry_run).then(|| undo.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let undo_handle = undo.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut out_parts = Vec::with_capacity(items.len());
-    let locks = if dry_run {
-        out_parts.push(format!("Preview base: {base}"));
-        if changes.is_some() {
-            out_parts.push(review.summary());
-        }
-        Vec::new()
-    } else {
-        // Use the original paths for filesystem operations, not comparison keys.
-        let locks = super::edit::lock_files(items.iter().map(|item| match item {
-            BatchItem::Edit { path, .. } | BatchItem::Unchanged { path, .. } => path.as_path(),
-        }))?;
-        // Validate all targets under the same ordered locks. Per-file
-        // publication still checks for changes made by external writers.
-        for item in &items {
-            match item {
-                BatchItem::Edit {
-                    path,
-                    prepared: super::edit::PreparedEdit { base, .. },
-                    ..
-                }
-                | BatchItem::Unchanged { path, base, .. } => {
-                    anyhow::ensure!(
-                        fs::symlink_metadata(path)?.is_file()
-                            && fs::metadata(path)?.len() <= super::edit::MAX_EDIT_BYTES
-                            && super::edit::sha256_hex(&fs::read(path)?) == *base,
-                        "File changed while preparing batch: {}",
-                        path.display()
-                    );
-                }
+    // Use the original paths for filesystem operations, not comparison keys.
+    let locks = super::edit::lock_files(items.iter().map(|item| match item {
+        BatchItem::Edit { path, .. } | BatchItem::Unchanged { path, .. } => path.as_path(),
+    }))?;
+    // Validate all targets under the same ordered locks. Per-file
+    // publication still checks for changes made by external writers.
+    for item in &items {
+        match item {
+            BatchItem::Edit {
+                path,
+                prepared: super::edit::PreparedEdit { base, .. },
+                ..
+            }
+            | BatchItem::Unchanged { path, base, .. } => {
+                anyhow::ensure!(
+                    fs::symlink_metadata(path)?.is_file()
+                        && fs::metadata(path)?.len() <= super::edit::MAX_EDIT_BYTES
+                        && super::edit::sha256_hex(&fs::read(path)?) == *base,
+                    "File changed while preparing batch: {}",
+                    path.display()
+                );
             }
         }
-        locks
-    };
+    }
     let mut applied = Vec::new();
     for item in items {
         match item {
@@ -1268,25 +1221,23 @@ fn exec_edit_batch(
                 path,
                 mut prepared,
             } => {
-                if let Some(ref undo_h) = undo_handle {
-                    let file = super::edit::WriteGuard::for_path(&locks, &path)?;
-                    let warn = undo_h.write_and_record_locked(
-                        &path,
-                        prepared.content.as_bytes(),
-                        Some(&prepared.base),
-                        "edit",
-                        file,
-                    )?;
-                    {
-                        let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
-                        prepared.retain_known_ranges();
-                        prepared.record_view(&path, &mut guard);
-                    }
-                    if let Some(w) = warn {
-                        prepared.diff.push_str(&format!("\n[note: {w}]"));
-                    }
+                let file = super::edit::WriteGuard::for_path(&locks, &path)?;
+                let warn = undo_handle.write_and_record_locked(
+                    &path,
+                    prepared.content.as_bytes(),
+                    Some(&prepared.base),
+                    "edit",
+                    file,
+                )?;
+                {
+                    let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
+                    prepared.retain_known_ranges();
+                    prepared.record_view(&path, &mut guard);
                 }
-                if auto && !dry_run {
+                if let Some(w) = warn {
+                    prepared.diff.push_str(&format!("\n[note: {w}]"));
+                }
+                if auto {
                     applied.push(serde_json::json!({"path":raw_path}));
                 }
                 out_parts.push(format!("=== {raw_path} ===\n{}", prepared.diff));
@@ -1295,15 +1246,14 @@ fn exec_edit_batch(
     }
     let mut report = out_parts.join("\n\n");
     // Stamp only complete successes before archival can hide a warning in the middle.
-    if !dry_run
-        && report.len() > super::shell::EDIT_PREVIEW_BYTES
+    if report.len() > super::shell::EDIT_PREVIEW_BYTES
         && !report.contains("no-op skipped")
         && !report.lines().any(|l| l.starts_with('['))
         && (changes.is_some() || entries.len() >= 3)
     {
         report.insert_str(0, &format!("Applied batch of {} files.\n", entries.len()));
     }
-    if auto && !dry_run {
+    if auto {
         report.insert_str(
             0,
             &format!("{}{}\n", generated::TARGETS, Value::Array(applied)),
@@ -2400,14 +2350,15 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&target).unwrap(), "foo\n");
 
-        let dry_res = exec_edit(
-            &json!({"path": "dry.txt", "dryRun": null, "dry_run": true, "edits": [{"oldText": "foo", "newText": "bar"}]}),
-            dir.path(),
-            &views,
-            &undo,
-        )
-        .unwrap();
-        assert!(dry_res.contains("[dryRun]"), "{dry_res}");
+        assert!(
+            exec_edit(
+                &json!({"path": "dry.txt", "dry_run": true, "edits": [{"oldText": "foo", "newText": "bar"}]}),
+                dir.path(),
+                &views,
+                &undo,
+            )
+            .is_err()
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "foo\n");
 
         assert!(
@@ -2488,8 +2439,10 @@ mod tests {
         fs::write(&p, "human").unwrap();
         assert!(apply(&args).is_err());
         read(&json!({"path":"a"}));
-        assert!(apply(&json!({"path":"a","content":"overwrite","verify":"true"})).is_err());
+        assert!(apply(&json!({"path":"a","content":"overwrite","verify":""})).is_err());
         assert_eq!(fs::read_to_string(&p).unwrap(), "human");
+        apply(&json!({"path":"a","content":"overwrite","verify":"true"})).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "overwrite");
         for large in [
             "x\n".repeat(121),
             "x".repeat(4000),
@@ -2510,20 +2463,7 @@ mod tests {
         let undo = Default::default();
         fs::write(cwd.join("a"), "ab\n").unwrap();
         exec_read(&json!({"path":"a"}), cwd, &views, None, &mut vec![]).unwrap();
-        let preview = exec_edit(
-            &json!({"path":"a","edits":[{"oldText":"ab","newText":"X"}],"dryRun":true}),
-            cwd,
-            &views,
-            &undo,
-        )
-        .unwrap();
-        let base = preview
-            .lines()
-            .next()
-            .unwrap()
-            .strip_prefix("Preview base: ")
-            .unwrap();
-        exec_edit(&json!({"path":"a","_preview_base":base,"edits":[{"oldText":"a","newText":"X\n"},{"oldText":"b\n","newText":""},{"afterLine":1,"newText":"Y"}]}),cwd,&views,&undo).unwrap();
+        exec_edit(&json!({"path":"a","edits":[{"oldText":"a","newText":"X\n"},{"oldText":"b\n","newText":""},{"afterLine":1,"newText":"Y"}]}),cwd,&views,&undo).unwrap();
         assert_eq!(fs::read_to_string(cwd.join("a")).unwrap(), "X\nY\n");
     }
 
@@ -2672,15 +2612,13 @@ mod tests {
     fn batch_rejects_case_aliases_before_writing() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("same.txt"), "old").unwrap();
-        for preview in [true, false] {
-            let files = ["Same.txt", "same.TXT"]
-                .map(|path| json!({"path":path,"edits":[{"oldText":"old","newText":"new"}]}));
-            let args = json!({"dryRun":preview,"files":files});
-            let err =
-                exec_edit(&args, dir.path(), &Default::default(), &Default::default()).unwrap_err();
-            assert!(err.to_string().contains("duplicate path"), "{err}");
-            assert_eq!(fs::read(dir.path().join("same.txt")).unwrap(), b"old");
-        }
+        let files = ["Same.txt", "same.TXT"]
+            .map(|path| json!({"path":path,"edits":[{"oldText":"old","newText":"new"}]}));
+        let args = json!({"files":files});
+        let err =
+            exec_edit(&args, dir.path(), &Default::default(), &Default::default()).unwrap_err();
+        assert!(err.to_string().contains("duplicate path"), "{err}");
+        assert_eq!(fs::read(dir.path().join("same.txt")).unwrap(), b"old");
     }
 
     #[test]
@@ -2692,7 +2630,7 @@ mod tests {
         for file in ["a", "b", "c"] {
             fs::write(cwd.join(file), "one\ntwo\n").unwrap();
         }
-        let mut args = json!({"files":[
+        let args = json!({"files":[
             {"path":"a","edits":[{"afterLine":1,"newText":""}]},
             {"path":"b","edits":[{"startLine":1,"endLine":2,"newText":"one\ntwo"}]},
             {"path":"c","edits":[{"oldText":"two","newText":"three"}]}
@@ -2709,35 +2647,10 @@ mod tests {
                 .to_string()
                 .contains("no-ops")
         );
-        args["dryRun"] = json!(true);
-        let preview = exec_edit(&args, cwd, &views, &undo).unwrap();
-        assert_eq!(preview.matches("no-op skipped").count(), 2);
-        assert!(undo.lock().unwrap().is_empty());
-        assert!(!cwd.join("new").exists());
-        args["dryRun"] = json!(false);
-        args["_preview_base"] = json!(
-            preview
-                .lines()
-                .next()
-                .unwrap()
-                .strip_prefix("Preview base: ")
-                .unwrap()
-        );
-        // The insert is still a no-op, but its source changed since preview.
-        fs::write(cwd.join("a"), "other\n").unwrap();
-        exec_read(&json!({"path":"a"}), cwd, &views, None, &mut vec![]).unwrap();
-        assert!(
-            exec_edit(&args, cwd, &views, &undo)
-                .unwrap_err()
-                .to_string()
-                .contains("changed since preview")
-        );
-        assert!(!cwd.join("new").exists());
-        args["_preview_base"] = Value::Null;
         let out = exec_edit(&args, cwd, &views, &undo).unwrap();
         assert_eq!(out.matches("no-op skipped").count(), 2);
         assert_eq!(undo.lock().unwrap().len(), 1);
-        assert_eq!(fs::read_to_string(cwd.join("a")).unwrap(), "other\n");
+        assert_eq!(fs::read_to_string(cwd.join("a")).unwrap(), "one\ntwo\n");
         assert_eq!(fs::read_to_string(cwd.join("b")).unwrap(), "one\ntwo\n");
         assert_eq!(fs::read_to_string(cwd.join("c")).unwrap(), "one\nthree\n");
     }

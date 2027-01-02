@@ -634,8 +634,8 @@ mod tests {
         assert!(face.is_on_wire("repo_map"));
         assert!(face.is_on_wire("tool_search"));
         assert!(!face.is_on_wire("web_fetch"));
-        assert!(!face.is_on_wire("glob"));
-        assert!(!face.is_on_wire("history_ref"));
+        assert!(face.is_on_wire("glob"));
+        assert!(face.is_on_wire("history_ref"));
         assert!(face.is_on_wire("bg_task"));
 
         let specs = builtin_tool_specs();
@@ -647,7 +647,7 @@ mod tests {
         assert!(!face.is_on_wire("undo"));
 
         assert!(face.is_on_wire("bg_task"));
-        assert!(!face.is_on_wire("history_ref"));
+        assert!(face.is_on_wire("history_ref"));
     }
 
     #[test]
@@ -657,8 +657,8 @@ mod tests {
         assert_eq!(r1, r2);
         assert!(r1.contains("`web_fetch`"));
         assert!(r1.contains("`web_search`"));
-        assert!(r1.contains("`glob`"));
-        assert!(r1.contains("`history_ref`"));
+        assert!(!r1.contains("`glob`"));
+        assert!(!r1.contains("`history_ref`"));
         assert!(!r1.contains("`bg_task`"));
         assert!(!r1.contains("`repo_map`"));
         assert!(!r1.contains("`read`"));
@@ -722,8 +722,8 @@ mod tests {
         let text = lines.join("\n");
         assert!(text.contains("tool face"), "{text}");
         assert!(text.contains("21 tools"), "{text}");
-        assert!(text.contains("10 live"), "{text}");
-        assert!(text.contains("11 dormant"), "{text}");
+        assert!(text.contains("12 live"), "{text}");
+        assert!(text.contains("9 dormant"), "{text}");
         assert!(text.contains("│ bash"), "{text}");
         assert!(text.contains("│ skill"), "{text}");
         assert!(text.contains("12s ago"), "{text}");

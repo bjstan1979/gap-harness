@@ -628,44 +628,31 @@ else:
     .await;
     assert!(!log_file.exists());
 
-    assert!(host.is_plugin_tool("submit_speech_summary"));
-    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    assert!(!host.is_plugin_tool("submit_speech_summary"));
     let cancelled = uuid::Uuid::new_v4();
     let completed = uuid::Uuid::new_v4();
-    for (id, text) in [
-        (completed, "初稿"),
-        (cancelled, "取消"),
-        (completed, "完成。"),
-    ] {
-        let result = host
-            .execute_tool(
-                id,
-                "call",
-                "submit_speech_summary",
-                &json!({"text": text}),
-                cancel_rx.clone(),
-                |_| {},
-            )
-            .await
-            .unwrap();
-        assert!(!result.output.is_error);
-    }
+    let mut cancelled_out = Outputs::new();
+    cancelled_out.insert("speech".into(), "取消".into());
+    host.dispatch_settled(SettledEvent {
+        turn_id: cancelled,
+        session_id: ctx.session_id.clone(),
+        status: RunStatus::Cancelled,
+        final_text: "ok".into(),
+        outputs: cancelled_out,
+    })
+    .await;
     assert!(!log_file.exists());
-    for (id, status) in [
-        (cancelled, RunStatus::Cancelled),
-        (cancelled, RunStatus::Completed),
-        (completed, RunStatus::Completed),
-        (completed, RunStatus::Completed),
-    ] {
-        host.dispatch_settled(SettledEvent {
-            turn_id: id,
-            session_id: ctx.session_id.clone(),
-            status,
-            final_text: "ok".into(),
-            outputs: Outputs::new(),
-        })
-        .await;
-    }
+
+    let mut completed_out = Outputs::new();
+    completed_out.insert("speech".into(), "完成。".into());
+    host.dispatch_settled(SettledEvent {
+        turn_id: completed,
+        session_id: ctx.session_id.clone(),
+        status: RunStatus::Completed,
+        final_text: "ok".into(),
+        outputs: completed_out,
+    })
+    .await;
 
     // /speech mute -> sets HUD badge and suppresses subsequent speech.
     let mute_out = host
@@ -679,24 +666,14 @@ else:
         Some(&Some("speech:muted".into()))
     );
     let muted = uuid::Uuid::new_v4();
-    let result = host
-        .execute_tool(
-            muted,
-            "muted-call",
-            "submit_speech_summary",
-            &json!({"text": "静音时不应朗读"}),
-            cancel_rx,
-            |_| {},
-        )
-        .await
-        .unwrap();
-    assert!(result.output.content.contains("muted"));
+    let mut muted_out = Outputs::new();
+    muted_out.insert("speech".into(), "静音时不应朗读".into());
     host.dispatch_settled(SettledEvent {
         turn_id: muted,
         session_id: ctx.session_id.clone(),
         status: RunStatus::Completed,
         final_text: "ok".into(),
-        outputs: Outputs::new(),
+        outputs: muted_out,
     })
     .await;
 

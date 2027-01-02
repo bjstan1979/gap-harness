@@ -175,19 +175,15 @@ python3 evals/cache_report.py events.jsonl
 
 ## 减少工具往返
 
-大型前台 Bash 输出包含大量重复行时，模型会收到带省略提示的样例。同一轮中再次出现完全相同的大段输出时，模型会收到历史引用。命令照常执行，终端和会话日志保留原有输出。被省略行的数值可能不同，需核对全部数据时用 `history_ref` 按模式检索，或调用 Bash 时传 `fullOutput:true` 跳过采样。原有截断和归档上限仍适用。执行失败、识别为验证的命令、带标准错误的输出和统一差异补丁沿用原有展示方式。
+`write` 每次新建或重写一个 UTF-8 文件。Codex 默认使用 Raw Write（首行 `*** File: path`，可选第二行 `*** Verify: cmd`，其余为正文），设 `GAP_RAW_WRITE=0` 可切换到其他 Provider 使用的 JSON 格式（`path`、`content` 及可选 `verify`、`verify_timeout_sec`）。确需整份重写小文件（原文件不超过 120 行且不超过 16 KiB，或本会话新建且不超过 400 行 / 16 KiB）时，先用 `read` 一次完整读取当前版本（子代理通过 `ContextBroker` 预加载的完整小文件首轮即满足条件），再提供非空白正文。传入 `verify` 可在写入后同轮运行一次前台检查（Bash 默认启用 `pipefail`，失败保留文件）。`write` 和 `edit` 分开执行，不提供跨工具的原子性。
 
-`write` 每次新建或重写一个 UTF-8 文件。Codex 默认使用 Raw Write，设 `GAP_RAW_WRITE=0` 可切换到其他 Provider 使用的 JSON 格式（`path`、`content`）。确需整份重写小文件（原文件不超过 120 行且不超过 16 KiB，或本会话新建且不超过 400 行 / 16 KiB）时，先用 `read` 一次完整读取当前版本（子代理通过 `ContextBroker` 预加载的完整小文件首轮即满足条件），再提供非空白正文。写入后需要验证时另用 `bash`。`write` 和 `edit` 分开执行，不提供跨工具的原子性。
+脚本批量生成修改时，可在本地保存 UTF-8 JSON 数组，例如 `[{"path":"a","before":"旧全文","after":"新全文"}]`，再调用 `edit({"patchFile":"changes.json"})` 直接处理清单中的 1 至 20 个工作区文件。可加 `"files":[{"path":"a"}]` 选取子集。同一轮中互不重叠且不带 `verify` 的多个 `patchFile` 批次可并发执行。整批核对原文后保留原有 BOM 和统一的 LF 或 CRLF。混合换行请用普通编辑。大批量编辑成功后，模型收到摘要。即使验证状态为 `unknown`，仍保留该状态及验证输出。
 
-脚本批量生成修改时，可在本地保存 UTF-8 JSON 数组，例如 `[{"path":"a","before":"旧全文","after":"新全文"}]`，再调用 `edit({"patchFile":"changes.json"})` 直接处理清单中的 1 至 20 个工作区文件。可加 `"files":[{"path":"a"}]` 选取子集。整批核对原文后保留原有 BOM 和统一的 LF 或 CRLF。混合换行请用普通编辑。
+生成的报告可用 `write({"path":"report.json","sourceFile":"out.json"})` 直接导入新文件（可附 `verify`）。Codex Raw Write 首行写 `*** Import: report.json`，第二行写源路径，可选第三行写 `*** Verify: cmd`。导入不会授予行号编辑所需的阅读记录。
 
-加 `dryRun:true` 可预览分组样例和只出现一次的改动。分组时忽略连续数字的具体取值，核对费率等精确值时请用 `history_ref` 查看详情。用预览 ID 和 `dryRun:false` 重试即可应用，清单或目标文件变化后需重新预览。大批量编辑成功后，模型收到摘要。即使验证状态为 `unknown`，仍保留该状态及验证输出。
+`edit` 可用 `edits` 局部修改已有文件，顶层和批量条目均不接受 `content`。一次可用 `files` 处理最多 20 个不同文件，整批先校验再逐个落盘。顶层 `verify` 可在全部写入成功后执行一次前台命令，超时秒数用 `verify_timeout_sec` 指定；验证失败保留改动。使用 Bash 时，内联验证默认启用 `pipefail`（为避免 `head` 提前关闭管道导致上游收到 SIGPIPE，可用 `sed -n '1,22p'` 限制显示行数）。设置 `GAP_DISABLE_SUBAGENTS=1` 可禁用子代理。
 
-生成的报告可用 `write({"path":"report.json","sourceFile":"out.json"})` 直接导入新文件。Codex Raw Write 首行写 `*** Import: report.json`，第二行写源路径。导入不会授予行号编辑所需的阅读记录。
-
-`edit` 可用 `edits` 局部修改已有文件，顶层和批量条目均不接受 `content`。一次可用 `files` 处理最多 20 个不同文件，整批先校验再逐个落盘。顶层 `verify` 可在全部写入成功后执行一次前台命令，超时秒数用 `verify_timeout_sec` 指定；验证失败保留改动。使用 Bash 时，内联验证默认启用 `pipefail`（为避免 `head` 提前关闭管道导致上游收到 SIGPIPE，可用 `sed -n '1,22p'` 限制显示行数）。`dryRun` 不能和验证同时使用。设置 `GAP_DISABLE_SUBAGENTS=1` 可禁用子代理。
-
-预览或操作校验失败时，`edit` 可返回草稿 ID。同一次用户请求内，若提示已定位单个失败操作，直接调用 `edit`，例如 `{"retry":"<id>","oldText":"正确原文"}`，其余字段自动复用。也可重新提交完整编辑。多处修正仍可使用 `{"retry":"<id>","fixes":[{"file":2,"op":3,"endLine":42}]}`，不要与直接修正字段混用。文件和操作编号从 1 开始，下一个操作编号可追加新操作，其余参数从会话记录复用。若草稿中多了拼错的字段，可用 `{"file":2,"op":3,"removeField":".newText"}` 只删除该字段并保留原 `newText`。正式应用预览要显式传 `dryRun:false`，整批重新校验后落盘；预览后若文件发生变化需重新提交编辑。普通编辑重试需要单独提交，后续编辑或 shell 调用会使普通草稿失效。多个独立的 `patchFile` 预览可以在写入报告后一起提交，每个重试分别传原预览 ID 和 `dryRun:false`。各份清单依次执行并独立核对原文，后续清单失败时保留已完成的修改。
+操作校验失败时，`edit` 可返回草稿 ID。同一次用户请求内，若提示已定位单个失败操作，直接调用 `edit`，例如 `{"retry":"<id>","oldText":"正确原文"}`，其余字段自动复用。也可重新提交完整编辑。多处修正仍可使用 `{"retry":"<id>","fixes":[{"file":2,"op":3,"endLine":42}]}`，不要与直接修正字段混用。文件和操作编号从 1 开始，下一个操作编号可追加新操作，其余参数从会话记录复用。若草稿中多了拼错的字段，可用 `{"file":2,"op":3,"removeField":".newText"}` 只删除该字段并保留原 `newText`。编辑重试需要单独提交，后续编辑或 shell 调用会使草稿失效。
 
 `edits` 每项必须传入字符串 `newText`（空字符串表示删除）。`oldText`（可配 `nearLine`）和行号定位二选一，同一批操作均针对原始文件定位。默认优先精确整行；指定 `nearLine` 时按起始行距离选取唯一最近字面匹配；容错仅限行尾空白与统一缩进前缀并会标明调整；`replaceAll` 从左到右无重叠字面替换。
 
@@ -195,9 +191,7 @@ python3 evals/cache_report.py events.jsonl
 
 查看模块布局时直接调用 `repo_map`，传入文件或目录的 `path` 可查看声明与行号。内置词法扫描器支持 Rust、Python、TS、JS、Go、Java、C、C++、Ruby、PHP 和 Markdown 标题。查引用时用 `grep` 做文本搜索。
 
-模型收到的工具定义中，`read` 只列出 `path`、`offset` 和 `limit`，可读取文本、图片或目录摘要。`grep` 的 `mode` 只列出 `matches`（默认）、`files` 和 `count`。
-
-为兼容旧调用，运行时仍接受以下两种用法，模型收到的工具定义中已省略它们。
+模型收到的工具定义中，`read` 支持 `path`、`offset`、`limit` 和 `mode`（`lines`/`outline`），可读取文本、图片、目录摘要或结构大纲；`grep` 的 `mode` 支持 `matches`（默认）、`files`、`count` 和 `symbols`：
 
 - `read(mode="outline")` 提取文件或目录中的声明与行号。单文件超过 512 KiB 或语言不受支持时，回退到逐行提取。
 - `grep(mode="symbols", pattern="^run$")` 按声明名称查找并跳过调用点。单文件上限为 512 KiB，累计上限为 32 MiB。
@@ -219,7 +213,7 @@ python3 evals/cache_report.py events.jsonl
 
 原生 `subagent` 支持 1–12 个并发或带依赖关系（`depends_on`）的进程内子代理，提供只读探索（`explore`）和可写工作（`worker`）两种模式，以及同步（`run`）和异步后台（`start`/`status`/`wait`/`cancel`）调用。传 `auto_context: false` 可关闭自动选取文件，仍可用 `context_files` 显式提供；预加载的完整小文件会同步写入子代理视图，首轮可直接整文件编辑。独立写入可使用 Git worktree 隔离并在 `auto_merge` 后执行 `verify`。子代理不启用父级 `GapGate` 门控并拥有独立的文件撤销栈。
 
-默认开启的 `auto_context` 还会按子任务关键词，从本轮主代理近期成功的 Bash 输出中选取数字统计（最多 16 条，共 1,600 字节）。每条附来源 ID，使用前应核实。独立 worktree 或不同工作目录不会继承这些统计。传 `auto_context: false` 可同时关闭统计继承和自动文件选择，显式 `context_files` 仍有效。
+共享 `contract`、顶层 `context_files` 以及（在 `auto_context` 开启时）`contract` 点名的文件会固定排在子任务文件和独立 worktree 路径之前，让兄弟子代理共享稳定前缀。默认开启的 `auto_context` 优先选取子任务中点名且主代理已读的文件，不自动注入主代理的 Bash 统计。传 `auto_context: false` 可关闭自动选取，显式 `context_files` 仍有效。
 
 以下示例说明如何通过 CLI 从外部编排多个独立进程（多个子 Agent 需要写文件时，让它们各用一个 `git worktree`）：
 

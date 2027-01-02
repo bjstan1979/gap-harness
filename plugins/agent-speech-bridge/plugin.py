@@ -1,7 +1,7 @@
 """Gap Harness Plugin v2 (stdio JSON-RPC 2.0) for the listen-hotkey speech tray.
 
 Self-contained zero-dependency Python 3 runtime (compatible with `python -I`).
-Stage summaries by turn and consume each once on settlement.
+One completed turn with a valid `<gap-speech>` trailer -> one queued report.
 No automatic retry or tray startup.
 """
 
@@ -18,20 +18,6 @@ VERSION = "2.0.0"
 MAX_SPEECH_CHARS = 400
 DEFAULT_TITLE = "gap-harness"
 DEFAULT_CLIENT = "gap-harness"
-SUMMARY_TOOL = "submit_speech_summary"
-TOOL_SPEC = {
-    "name": SUMMARY_TOOL,
-    "tier": "resident",
-    "concurrency": "sequential",
-    "description": "Stage a short spoken summary for this turn. Later submissions replace it. "
-                   "Playback uses online TTS after successful completion.",
-    "parameters": {
-        "type": "object",
-        "properties": {"text": {"type": "string", "minLength": 1, "maxLength": MAX_SPEECH_CHARS}},
-        "required": ["text"],
-        "additionalProperties": False,
-    },
-}
 
 
 def send(obj: dict[str, Any]) -> None:
@@ -55,7 +41,6 @@ def set_status(key: str, text: str | None) -> None:
 
 class SpeechBridge:
     def __init__(self) -> None:
-        self.pending: dict[str, str] = {}
         self.muted = False
         self.title = DEFAULT_TITLE
         self.client = DEFAULT_CLIENT
@@ -147,41 +132,18 @@ class SpeechBridge:
     def sync_status_badge(self) -> None:
         set_status("mode", "speech:muted" if self.muted else None)
 
-    def before_turn(self) -> dict[str, Any]:
-        if self.muted:
-            return {"prompt_sections": [{"tag": "speech", "content": "Speech is muted. Skip submit_speech_summary."}]}
-        return {"prompt_sections": [{
-            "tag": "speech",
-            "content": "Once the work is complete, call submit_speech_summary alone, without accompanying prose, "
-                       "once with the outcome and any next step in the user's language. Write your final answer after the call. "
-                       "Skip progress, requests for clarification, silence requests and sensitive reports. "
-                       "Online TTS: omit secrets, private data, commands and paths.",
-        }]}
-
-    def submit(self, params: dict[str, Any]) -> dict[str, Any]:
-        turn = params.get("turn_id")
-        args = params.get("arguments")
-        if params.get("name") != SUMMARY_TOOL or not isinstance(turn, str) or not turn:
-            return {"is_error": True, "content": "Expected a turn-scoped summary tool call."}
-        if self.muted:
-            return {"content": "Speech muted. Continue with the final answer."}
-        if not isinstance(args, dict) or set(args) != {"text"}:
-            return {"is_error": True, "content": "Expected only the text argument."}
-        text = args["text"]
-        if not isinstance(text, str) or not text.strip() or len(text) > MAX_SPEECH_CHARS:
-            return {"is_error": True, "content": f"Provide 1 to {MAX_SPEECH_CHARS} characters."}
-        self.pending[turn] = text.strip()
-        return {"content": "Summary staged. Give the final answer now."}
-
     def handle_settled(self, params: dict[str, Any]) -> dict[str, Any]:
-        text = self.pending.pop(params.get("turn_id"), None)
         if self.muted:
             return {"ok": True, "skipped": "muted"}
         if params.get("status") != "completed" or params.get("aborted"):
             return {"ok": True, "skipped": "not_completed"}
-        if not text:
-            log("Skipped speech: no summary submitted for this turn")
+        outputs = params.get("outputs") or {}
+        raw = outputs.get("speech")
+        if not isinstance(raw, str):
             return {"ok": True, "skipped": "no_speech"}
+        text = raw.strip()
+        if not text or len(text) > MAX_SPEECH_CHARS:
+            return {"ok": True, "skipped": "invalid_length"}
         ok, err = self.speak(text)
         if not ok:
             log(f"speak failed: {err}")
@@ -202,7 +164,6 @@ class SpeechBridge:
             return {"notice": f"Speech bridge: {state} (tray unreachable: {err})"}
 
         if sub in ("mute", "off"):
-            self.pending.clear()
             self.muted = True
             self.sync_status_badge()
             return {"notice": "Speech bridge muted for this session."}
@@ -274,7 +235,6 @@ def main() -> None:
                     "ok": True,
                     "name": "agent-speech-bridge",
                     "version": VERSION,
-                    "tools": [TOOL_SPEC],
                     "commands": [
                         {
                             "name": "speech",
@@ -303,10 +263,6 @@ def main() -> None:
                 bridge.sync_status_badge()
                 if req_id is not None:
                     send({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
-            elif method == "event/before_turn":
-                send({"jsonrpc": "2.0", "id": req_id, "result": bridge.before_turn()})
-            elif method == "tool/execute":
-                send({"jsonrpc": "2.0", "id": req_id, "result": bridge.submit(params)})
             elif method == "event/agent_settled":
                 out = bridge.handle_settled(params)
                 if req_id is not None:

@@ -142,7 +142,7 @@ def in_process_explore_subagent_routes_to_fast_model_and_blocks_writes(lab):
         tools = sorted(t["name"] for t in body.get("tools", []))
         if model == "gpt-fast-lite":
             assert tools == [
-                "glob", "grep", "history_ref", "mcp_search",
+                "glob", "grep", "history_ref",
                 "read", "repo_map", "web_fetch", "web_search",
             ], tools
             assert "parallel" not in body["input"][0]["content"][0]["text"]

@@ -627,8 +627,8 @@ def subagent_sees_remaining_call_budget_and_inherits_top_level_max_calls(lab):
 
     lab.run([reply] * 6, sid="subagent-budget")
     assert len(child_inputs) == 3, len(child_inputs)
-    # Request 1 announces full budget; request 2 warns low (3/5 <= 4); request 3 updates low (2/5).
-    assert "Tool call budget: 5/5 remaining (each call in a batch counts)." in str(child_inputs[0])
+    # Request 1 stays quiet (no lax-budget banner); request 2 warns low (3/5 <= 4); request 3 updates low (2/5).
+    assert "Tool call budget" not in str(child_inputs[0])
     assert "Tool call budget low: 3/5 remaining" in str(child_inputs[1])
     assert "Tool call budget low: 2/5 remaining" in str(child_inputs[2])
     # System/developer prefix stays identical across all child turns (cache safe).
@@ -639,33 +639,72 @@ def subagent_sees_remaining_call_budget_and_inherits_top_level_max_calls(lab):
 
 
 @case
-def subagent_numeric_observations(lab):
-    stats = bash("""echo '{"carriers":{"fixed":87,"unresolved":10,"api_key":999},"irrelevant":88}'""")
-    audit = call("subagent", prompt="Audit carriers")
-    lab.run([[stats, DONE], [audit, DONE], OK, OK])
-    child = json.dumps(lab.bodies[2]["input"])
-    assert "carriers.fixed = 87" in child and "carriers.unresolved = 10" in child
-    assert "api_key" not in child and "irrelevant" not in child
+def subagent_task_priority_without_parent_stats(lab):
+    (lab.wd / "HANDBOOK.md").write_text("parent-handbook-marker")
+    (lab.wd / "carriers.py").write_text("child-target-marker")
+    stats = bash("""echo '{"carriers":{"fixed":87,"unresolved":10}}'""")
+    lab.run([[call("read", path="carriers.py"), call("read", path="HANDBOOK.md"), DONE],
+             [stats, DONE], [call("subagent", prompt="Audit carriers in carriers.py"), DONE],
+             OK, OK], prompt="Use HANDBOOK.md for the audit")
+    child = json.dumps(lab.bodies[3]["input"])
+    assert "Use HANDBOOK.md for the audit" in child
+    assert "Audit carriers in carriers.py" in child
+    assert child.index("child-target-marker") < child.index("parent-handbook-marker")
+    assert "<parent_observations>" not in child and "carriers.fixed" not in child
 
-    lab.run([[audit, DONE], OK, OK])
-    assert "<parent_observations>" not in str(lab.bodies[1]["input"])
-    for index, task in enumerate([
-        call("subagent", prompt="Audit carriers", auto_context=False),
-        call("subagent", prompt="Audit invoices"),
-    ]):
-        lab.run([[stats, DONE], [task, DONE], OK, OK], sid=f"skip{index}")
-        assert "<parent_observations>" not in str(lab.bodies[2]["input"])
 
-    lab.run([[stats, DONE], [call("write", path="flag", content="a"), DONE],
-             [audit, DONE], OK, OK], sid="changed", GAP_RAW_WRITE="0")
-    assert (lab.wd / "flag").exists()
-    assert "<parent_observations>" not in str(lab.bodies[3]["input"])
+@case
+def sibling_worktree_workers_share_system_and_contract_context_prefix(lab):
+    lab.env = {k: v for k, v in lab.env.items() if not k.startswith("GIT_")}
+    tmp = lab.home / "tmp"
+    tmp.mkdir()
+    lab.env.update(TMPDIR=str(tmp), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
-    subprocess.run(["git", "init", "-q"], cwd=lab.wd, check=True)
-    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=t@example.com",
-                    "commit", "--allow-empty", "-qm", "init"], cwd=lab.wd, check=True)
-    worker = call("subagent", mode="worker", worktree=True, branch="audit",
-                  prompt="Audit carriers")
-    lab.run([[stats, DONE], [worker, DONE], OK, OK], sid="isolated")
-    child = str(lab.bodies[2]["input"])
-    assert "Audit carriers" in child and "<parent_observations>" not in child
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=lab.wd, env=lab.env, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    (lab.wd / "AGENTS.md").write_text("REPO_AGENTS_POLICY\n")
+    (lab.wd / "HANDBOOK.md").write_text("SHARED_HANDBOOK_BODY\n")
+    (lab.wd / "core.py").write_text("CONTRACT_CORE_BODY\n")
+    (lab.wd / "a.py").write_text("TASK_A_BODY\n")
+    (lab.wd / "b.py").write_text("TASK_B_BODY\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+
+    children = []
+
+    def reply():
+        body = lab.request.body
+        if parent_request(lab):
+            outputs = [m for m in body["input"] if m.get("type") == "function_call_output"]
+            if not outputs:
+                return [call("subagent", mode="worker", worktree=True,
+                             context_files=["HANDBOOK.md"],
+                             contract="Follow HANDBOOK.md and core.py.",
+                             tasks=[
+                                 dict(name="unit-a", prompt="Update a.py", context_files=["a.py"]),
+                                 dict(name="unit-b", prompt="Update b.py", context_files=["b.py"]),
+                             ]), DONE]
+            return OK
+        children.append(body)
+        return OK
+
+    lab.run([reply] * 5, prompt="Repair modules in parallel")
+    assert len(children) == 2, len(children)
+    # System prompts (including AGENTS.md guidance) and prompt_cache_key must match across isolated worktrees.
+    sys0 = children[0]["input"][0]["content"][0]["text"]
+    assert "Scope: .\nREPO_AGENTS_POLICY" in sys0, sys0
+    assert children[0]["input"][0] == children[1]["input"][0]
+    assert children[0].get("prompt_cache_key") == children[1].get("prompt_cache_key")
+    u0 = children[0]["input"][1]["content"][0]["text"]
+    u1 = children[1]["input"][1]["content"][0]["text"]
+    for u in (u0, u1):
+        assert u.index("<shared_contract>") < u.index("SHARED_HANDBOOK_BODY")
+        assert u.index("SHARED_HANDBOOK_BODY") < u.index("CONTRACT_CORE_BODY")
+        assert u.index("CONTRACT_CORE_BODY") < u.index("<workspace>")
+    end0 = u0.index("CONTRACT_CORE_BODY") + len("CONTRACT_CORE_BODY")
+    end1 = u1.index("CONTRACT_CORE_BODY") + len("CONTRACT_CORE_BODY")
+    assert end0 == end1 and u0[:end0] == u1[:end1]

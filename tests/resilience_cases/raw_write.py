@@ -1,7 +1,7 @@
 """Write wire formats, safe rewrites, history, and edit separation."""
 import json
 
-from .harness import DONE, OK, call, case
+from .harness import DONE, OK, bash, call, case
 
 RAW = {'GAP_RAW_WRITE': '1'}
 
@@ -104,33 +104,33 @@ def generated_batch_and_report(lab):
     (lab.wd / "artifact").write_bytes(b'{"ok":true}\n')
     files = [dict(path=name) for name in paths[:3]]
     source = "*** Import: reports/result.json\nartifact"
-    lab.run([[call("edit", patchFile="patch.json", files=files, dryRun=True), DONE],
-             [call("edit", retry="c_1_0", dryRun=False, verify="echo verified"), DONE],
+    lab.run([[call("edit", patchFile="patch.json", files=files, verify="echo verified"), DONE],
              [write(source), DONE], [call("undo", action="undo", path="carrier0"), DONE], OK], **RAW)
-    assert "Preview only" in lab.output(body=1)
-    assert "verified" in lab.output(body=2)
+    assert "verified" in lab.output(body=1)
     for name in paths[1:3]:
         assert (lab.wd / name).read_bytes() == b'\xef\xbb\xbfprice=2\r\n' + b'a'*3500
     assert (lab.wd / paths[3]).read_bytes() == b'\xef\xbb\xbfprice=1\r\n'
     assert (lab.wd / "reports/result.json").read_bytes() == b'{"ok":true}\n'
-    assert calls(lab.bodies[3])[-2]["input"] == source
+    assert calls(lab.bodies[2])[-2]["input"] == source
     assert (lab.wd / paths[0]).read_bytes() == b'\xef\xbb\xbfprice=1\r\n'
 
 
 @case
-def generated_patch_rejects_drift(lab):
-    target = lab.wd / "a"
-    target.write_bytes(b"original")
-    patch = lab.wd / "patch"
-    patch.write_text('[{"path":"a","before":"original","after":"candidate"}]')
-    def drift():
-        patch.write_text('[{"path":"a","before":"original","after":"different"}]')
-        return [call("edit", retry="c_1_0", dryRun=False), DONE]
-    lab.run([[call("edit", patchFile="patch", files=[dict(path="a")], dryRun=True), DONE],
-             drift, [write("*** Import: a\npatch"), DONE], OK], **RAW)
-    assert "changed since preview" in lab.output(body=2)
+def raw_write_supports_inline_verify_and_concurrent_patch_batches(lab):
+    for i in range(3):
+        (lab.wd / f"m{i}").write_bytes(b"old")
+        (lab.wd / f"p{i}.json").write_text(json.dumps([
+            dict(path=f"m{i}", before="old", after=f"new{i}")
+        ]))
+    script = "*** File: check.py\n*** Verify: python3 check.py\nprint('RAW_VERIFY_OK')\n"
+    lab.run([[write(script), DONE],
+             [call("edit", patchFile=f"p{i}.json") for i in range(3)] + [DONE],
+             [write("*** Import: m0\np0.json"), DONE], OK], **RAW)
+    assert "RAW_VERIFY_OK" in calls(lab.bodies[1])[-1]["output"]
+    assert calls(lab.bodies[1])[-2]["input"] == script
+    for i in range(3):
+        assert (lab.wd / f"m{i}").read_bytes() == f"new{i}".encode()
     assert "new target" in calls(lab.bodies[-1])[-1]["output"]
-    assert target.read_bytes() == b"original"
 
 
 @case
@@ -185,30 +185,6 @@ def compact_batch_keeps_line_shifts_and_failures(lab):
 
 
 @case
-def patch_manifest_review_apply_undo(lab):
-    changes = []
-    for i in range(4):
-        before = f"minimum = {2495+i}\n"
-        after = f"minimum = {2869+i}\n" if i != 3 else "maximum = 1\n"
-        name = f"carrier{i}"
-        (lab.wd / name).write_bytes(before.encode())
-        changes.append(dict(path=name, before=before, after=after))
-    (lab.wd / "manifest").write_text(json.dumps(changes))
-    def after_review():
-        assert (lab.wd / "carrier0").read_bytes() == b"minimum = 2495\n"
-        return [call("edit", retry="c_1_0", dryRun=False, verify="echo checked"), DONE]
-    lab.run([[call("edit", patchFile="manifest", dryRun=True), DONE], after_review,
-             [call("undo", action="undo", path="carrier0"), DONE], OK])
-    review = lab.output(body=1)
-    assert all(s in review for s in ("3x", "unique carrier3", "2495", "2869", "history_ref")), review
-    assert "===" not in review and "checked" in lab.output(body=2)
-    assert "Applied patchFile targets" in lab.log().read_text()
-    for i, entry in enumerate(changes):
-        expected = entry["before"] if i == 0 else entry["after"]
-        assert (lab.wd / entry["path"]).read_bytes() == expected.encode()
-
-
-@case
 def patch_manifest_scope_and_limit(lab):
     (lab.wd / "a").write_bytes(b"old")
     (lab.home / "outside").write_bytes(b"old")
@@ -230,67 +206,8 @@ def patch_manifest_scope_and_limit(lab):
 
 
 @case
-def patch_manifest_preview_recall_and_drift(lab):
-    target = lab.wd / "data"
-    target.write_bytes(b"old")
-    patch = lab.wd / "patch.json"
-    patch.write_text(json.dumps([dict(path="data", before="old",
-                                      after="x" * 12000 + "MIDDLE-ONLY" + "y" * 12000)]))
-    def recall():
-        preview = lab.output()
-        assert "MIDDLE-ONLY" not in preview and "Patch review" in preview
-        args, _ = json.JSONDecoder().raw_decode(preview.rsplit("history_ref(", 1)[1])
-        assert args["entryId"].startswith("edit-output:")
-        return [call("history_ref", entryId=args["entryId"], pattern="MIDDLE-ONLY"), DONE]
-    def drift():
-        patch.write_text(json.dumps([dict(path="data", before="old", after="changed later")]))
-        return [call("edit", retry="c_1_0", dryRun=False), DONE]
-    lab.run([[call("edit", patchFile="patch.json", dryRun=True), DONE], recall, drift, OK])
-    assert "MIDDLE-ONLY" in lab.output(body=2)
-    assert "changed since preview" in lab.output()
-    assert target.read_bytes() == b"old"
-
-
-@case
-def independent_patch_retries_after_report(lab):
-    previews, commits = [], []
-    for i in range(5):
-        path = f"module{i}"
-        (lab.wd / path).write_bytes(b"old")
-        (lab.wd / f"patch{i}").write_text(json.dumps([dict(path=path, before="old", after=f"new{i}")]))
-        previews.append(call("edit", patchFile=f"patch{i}", dryRun=True))
-        commits.append(call("edit", retry=f"c_1_{i}", dryRun=False))
-    proc = lab.run([previews + [DONE], [write("*** File: report\nsummary"), DONE],
-                    commits[:4] + [DONE], [commits[4], DONE], OK])
-    assert json.loads(proc.stdout.splitlines()[-1])["telemetry"]["edit_errors"] == 0
-    for i in range(5):
-        assert (lab.wd / f"module{i}").read_bytes() == f"new{i}".encode(), lab.output()
-
-
-@case
 def invalid_retry_telemetry(lab):
-    proc = lab.run([[call("edit", retry="missing", dryRun=False),
-                     call("edit", retry="missing", dryRun=False), DONE],
-                    [call("edit", retry="missing", dryRun=False), DONE], OK])
+    proc = lab.run([[call("edit", retry="missing"),
+                     call("edit", retry="missing"), DONE],
+                    [call("edit", retry="missing"), DONE], OK])
     assert json.loads(proc.stdout.splitlines()[-1])["telemetry"]["edit_errors"] == 3
-
-
-@case
-def patch_retry_batch_rechecks_each_original(lab):
-    for name in ("a", "b"):
-        (lab.wd / name).write_bytes(b"old")
-        (lab.wd / f"{name}.json").write_text(json.dumps([
-            dict(path=name, before="old", after="updated")]))
-    def drift():
-        (lab.wd / "b").write_bytes(b"outside change")
-        return [call("edit", retry="c_1_0", dryRun=False),
-                call("edit", retry="c_1_1", dryRun=False, verify="echo unsafe > ran"), DONE]
-    proc = lab.run([[call("edit", patchFile="a.json", dryRun=True),
-                     call("edit", patchFile="b.json", dryRun=True), DONE],
-                    drift, [call("edit", retry="c_1_0", dryRun=False), DONE], OK])
-    assert (lab.wd / "a").read_bytes() == b"updated"
-    assert (lab.wd / "b").read_bytes() == b"outside change"
-    assert not (lab.wd / "ran").exists()
-    assert "base mismatch" in lab.output(body=2)
-    assert "already used" in lab.output()
-    assert json.loads(proc.stdout.splitlines()[-1])["telemetry"]["edit_errors"] == 2

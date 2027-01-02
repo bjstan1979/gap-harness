@@ -82,7 +82,7 @@ def truncated_shell_output_can_be_recalled_without_rerunning(lab):
     def recall():
         preview = lab.output()
         assert "MIDDLE-ONLY" not in preview
-        assert "history_ref" not in {tool["name"] for tool in lab.bodies[-1]["tools"]}
+        assert "history_ref" in {tool["name"] for tool in lab.bodies[-1]["tools"]}
         args, _ = json.JSONDecoder().raw_decode(preview.split("history_ref(", 1)[1])
         return [call("history_ref", entryId=args["entryId"], offset=40000), DONE]
 
@@ -121,7 +121,7 @@ def edit_large_diff_recall_does_not_mark_a_hidden_line_as_read(lab):
     def recall():
         preview = lab.output()
         assert len(preview) < 10000 and "MIDDLE-ONLY" not in preview
-        assert "history_ref" not in {tool["name"] for tool in lab.bodies[-1]["tools"]}
+        assert "history_ref" in {tool["name"] for tool in lab.bodies[-1]["tools"]}
         args, _ = json.JSONDecoder().raw_decode(preview.split("history_ref(", 1)[1])
         assert args["entryId"].startswith("edit-output:")
         return [call("history_ref", entryId=args["entryId"], offset=19000), DONE]
@@ -312,18 +312,6 @@ def full_history_keeps_old_outputs_images_and_edit_views(lab):
         assert lab.output(i, i+1) == lab.output(i, -2), i
     assert 'middle-0' in lab.output(5, -2)
     assert 'temporarily reduced' not in str(lab.bodies[-2]['input'])
-
-@case
-def edit_preview_retry_accepts_alias_but_refuses_ambiguous_flags(lab):
-    for index, flags in enumerate([{"dry_run": False}, {"dryRun": False, "dry_run": True}]):
-        name = f"preview-{index}"
-        (lab.wd / name).write_text("old")
-        lab.run([[call("edit", path=name, edits=[dict(oldText="old", newText="ok")], dry_run=True), DONE],
-                 [call("edit", retry="c_1_0", **flags), DONE], OK], sid=name)
-        if index:
-            assert "Specify only one" in lab.output() and (lab.wd / name).read_text() == "old"
-        else:
-            assert (lab.wd / name).read_text() == "ok"
 
 
 @case
@@ -551,14 +539,13 @@ def script_parameters_follow_actual_placeholders(lab):
 
 
 @case
-def edit_mixed_draft_preview_commit_and_undo(lab):
+def edit_mixed_draft_retry_commit_and_undo(lab):
     module = lab.wd / "module"
     module.write_text("old\n")
-    lab.run([[call("edit", path="module", edits=[dict(oldText="missing", newText="new")], dryRun=True), DONE],
-             [call("edit", retry="c_1_0", fixes=[dict(file=1, op=1, oldText="old")]), DONE],
-             [call("edit", retry="c_2_0", dryRun=False, verify="printf x >> checks"), DONE],
+    lab.run([[call("edit", path="module", edits=[dict(oldText="missing", newText="new")]), DONE],
+             [call("edit", retry="c_1_0", fixes=[dict(file=1, op=1, oldText="old")], verify="printf x >> checks"), DONE],
              [call("undo", action="undo", path="module"), DONE],
-             [call("write", path="nested/README", content="中文🧪"), DONE], OK], GAP_RAW_WRITE="0")
+             [call("write", path="nested/README", content="中文🧪", verify="test -s nested/README"), DONE], OK], GAP_RAW_WRITE="0")
     assert module.read_text() == "old\n"
     assert (lab.wd / "checks").read_text() == "x"
     assert (lab.wd / "nested/README").read_text() == "中文🧪"
@@ -583,27 +570,6 @@ def edit_conflicts_never_publish_earlier_files_or_verify(lab):
         assert "Nothing written" in lab.output(-i), lab.output(-i)
     assert path.read_text() == original
     assert (lab.wd / "first").read_text() == "safe" and not (lab.wd / "verified").exists()
-
-
-@case
-def edit_preview_recheck_after_external_change(lab):
-    path = lab.wd / "config"
-    path.write_text("title\noriginal\n")
-    (lab.wd / "new").write_text("safe")
-
-    def change_and_reread():
-        path.write_text("external\ntitle\noriginal\n")
-        return [call("read", path=path.name), DONE]
-
-    lab.run([[call("read", path=path.name), DONE],
-             [call("edit", files=[dict(path="new", edits=[dict(oldText="safe", newText="leak")]),
-                                  dict(path=path.name, edits=[dict(startLine=2, newText="bad")])],
-                   dryRun=True), DONE],
-             change_and_reread,
-             [call("edit", retry="c_2_0", dryRun=False, verify="touch verified"), DONE], OK])
-    assert "changed since preview" in lab.output(), lab.output()
-    assert path.read_text() == "external\ntitle\noriginal\n"
-    assert (lab.wd / "new").read_text() == "safe" and not (lab.wd / "verified").exists()
 
 
 @case
@@ -657,33 +623,3 @@ def compacted_checks_are_reused_and_invalidated(lab):
     assert "Current" in last(5) and "Recent checks" not in last(6), last(6)
     assert "Stale" in last(7) and "explicit input changed" in last(7), last(7)
     assert "Unknown" in last(7) and "Recent checks" not in last(7), last(7)
-
-
-@case
-def exploration_recall_and_exact_repeat(lab):
-    rows = [f"batch {i} repeated long measurement counter = {i*7}" for i in range(250)]
-    rows[140] = "warning 140: different result"
-    (lab.wd / "rows").write_text("\n".join(rows) + "\n")
-    def recall():
-        result = lab.output()
-        assert "Sampled repetitive" in result and "warning 140" in result
-        assert rows[110] not in result and rows[-1] in result
-        ref, _ = json.JSONDecoder().raw_decode(result.split("history_ref(")[1])
-        return [call("history_ref", entryId=ref["entryId"], pattern="batch 110 "), DONE]
-    lab.run([[bash("cat rows"), DONE], recall, [bash("cat rows"), DONE],
-             [bash("cat rows", fullOutput=True), DONE], OK])
-    assert rows[110] in lab.output(body=2)
-    assert "Same " in lab.output(body=3) and "history_ref" in lab.output(body=3)
-    assert rows[110] in lab.output()
-    assert rows[110] in lab.log().read_text()
-    assert lab.output(index=0) == lab.output(body=1)
-
-
-@case
-def exploration_protects_signals(lab):
-    rows = [f"batch {i} repeated long measurement counter = {i*7}" for i in range(250)]
-    (lab.wd / "rows").write_text("\n".join(rows) + "\n")
-    lab.run([[bash("cat rows; exit 1"), DONE], [bash("cat rows; echo warning >&2"), DONE],
-             [bash("echo 'diff --git a/a b/a'; cat rows"), DONE], OK])
-    for i in range(3):
-        assert rows[110] in lab.output(index=i)

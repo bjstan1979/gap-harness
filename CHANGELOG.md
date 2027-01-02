@@ -3,26 +3,42 @@
 User-visible changes are grouped by release. Add new entries under **Unreleased**
 using `### Added`, `### Changed`, `### Fixed` or `### Security` as needed.
 
-- Subagents can reuse task-relevant numeric summaries from recent parent Bash output without inheriting the full conversation. Set `auto_context: false` to opt out.
 See [release instructions](README.md#releases) · [中文发布流程](README.zh-CN.md#发布).
 
 ## [Unreleased]
 
 ### Added
 
-- Apply locally generated changes with `edit.patchFile` and import generated
-  reports into new files with `write.sourceFile`. Both support per-file undo.
-- Apply up to 20 workspace files directly from a patch manifest. Preview
-  grouped examples and unique changes with `dryRun`, then recall details
-  from history as needed.
-- Apply distinct generated patch previews in one request, including after
-  writing a report. Each patch rechecks its original files before writing.
+- Apply locally generated changes with `edit.patchFile` (1..20 workspace targets,
+  with concurrent waves for disjoint patch batches) and import generated reports
+  into new files with `write.sourceFile`. Both support per-file undo.
+- Support optional inline `verify` (and `verify_timeout_sec`) on `write`,
+  including `*** Verify: cmd` in Codex raw write mode, so newly created scripts
+  can be written and verified in a single model turn.
 
 ### Changed
 
-- Long, repetitive foreground shell results now show representative rows
-  to the model. Use `history_ref` to retrieve omitted rows or `fullOutput`
-  to skip sampling. Repeated identical results link to the earlier entry.
+- Restored subagent default call budgets to 24 (`explore`) and 60 (`worker`),
+  keeping top-level `max_calls` overrides up to 300, and report call budgets
+  only when entering the low-remaining zone instead of announcing full headroom
+  on turn 1.
+- Clarified leaf subagent prompts and `<parent_request>` framing so subagents
+  ignore parent orchestration directives (such as spawning nested subagents)
+  and avoid redundant turn-1 `repo_map` calls, omitted `mcp_search`/`mcp_call`
+  from subagent schemas when no MCP servers are configured, clarified
+  `subagent` wait guidance against short polling timeouts, and prevented
+  concurrent `worktree: false` workers from attributing sibling or parent
+  workspace edits to their own `modified_files` and `outlines`.
+- Restored `glob` and `history_ref` as resident tools, and restored
+  `read.mode="outline"` and `grep.mode="symbols"` in advertised tool schemas
+  and capability descriptions.
+- Reverted `agent-speech-bridge` to emit summaries via its `<gap-speech>`
+  output tag on completed turns instead of requiring an extra
+  `submit_speech_summary` tool turn.
+- Removed `edit.dryRun` preview mode, automatic repetitive Bash row sampling
+  (`bash.fullOutput`), parent-request ContextBroker priority overrides, and
+  automatic Bash numeric summary inheritance.
+- Restored the earlier system instructions for exploration and editing.
 - Large successful edit batches send compact receipts to the model. Detailed
   changes remain available through history. An unknown verification result
   keeps its status and output while the successful edit summary stays compact.
@@ -32,9 +48,10 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
   flag earlier nonzero steps observed in Bash, and report edit and verification
   errors separately in turn statistics.
 - Repository maps and subagent prompts show top-level entries including docs.
-  Automatic context prioritizes files the parent read and named in the request.
-- Speech Bridge now stages a spoken summary through a tool and plays it only
-  after the turn succeeds. Update the host and plugin together.
+- Sibling subagents now keep shared contracts, top-level `context_files`, and
+  contract-referenced files ahead of task-specific files and per-worktree
+  workspace paths, and use relative `AGENTS.md` scopes in subagent system
+  prompts so sibling worktree turns share a consistent prompt prefix.
 
 ### Fixed
 

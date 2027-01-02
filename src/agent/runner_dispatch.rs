@@ -275,26 +275,45 @@ enum Access {
     Unknown,
     Independent,
     File(PathBuf),
+    Files {
+        targets: Vec<PathBuf>,
+        manifest: Option<PathBuf>,
+    },
     Tree(PathBuf),
 }
 
 impl Access {
+    fn write_targets(&self) -> Option<&[PathBuf]> {
+        match self {
+            Self::File(path) => Some(std::slice::from_ref(path)),
+            Self::Files { targets, .. } => Some(targets.as_slice()),
+            _ => None,
+        }
+    }
+
     fn conflicts_with_write(
         &self,
         write: &Self,
         cwd: &Path,
         ignore_paths: &OnceCell<Vec<PathBuf>>,
     ) -> bool {
-        let Self::File(target) = write else {
+        let Some(targets) = write.write_targets() else {
             return true;
         };
         match self {
             Self::Unknown => true,
             Self::Independent => false,
-            Self::File(path) => paths_overlap(path, target),
-            Self::Tree(root) => {
+            Self::File(path) => targets.iter().any(|t| paths_overlap(path, t)),
+            Self::Files {
+                targets: mine,
+                manifest,
+            } => mine
+                .iter()
+                .chain(manifest.iter())
+                .any(|p| targets.iter().any(|t| paths_overlap(p, t))),
+            Self::Tree(root) => targets.iter().any(|target| {
                 paths_overlap(root, target) || affects_ignore_rules(target, cwd, ignore_paths)
-            }
+            }),
         }
     }
 }
@@ -534,10 +553,10 @@ fn classify_call(name: &str, args: &Value) -> WaveKind {
             WaveKind::Read
         }
         Tool::Undo if args["action"].as_str() == Some("list") => WaveKind::Read,
-        Tool::Write if !args["sourceFile"].is_null() => WaveKind::Exclusive,
-        Tool::Edit if !args["verify"].is_null() || !args["patchFile"].is_null() => {
+        Tool::Write if !args["sourceFile"].is_null() || !args["verify"].is_null() => {
             WaveKind::Exclusive
         }
+        Tool::Edit if !args["verify"].is_null() => WaveKind::Exclusive,
         Tool::Edit | Tool::Write => WaveKind::Write,
         Tool::Subagent if subagent_needs_exclusive(args) => WaveKind::Exclusive,
         Tool::Bash | Tool::BgTask | Tool::Subagent | Tool::McpCall | Tool::ScriptCall => {
@@ -560,16 +579,75 @@ impl PreparedCall {
             return Access::Unknown;
         };
         match tool {
-            Tool::Read | Tool::Edit | Tool::Write => self
-                .target(cwd)
-                .and_then(|p| scoped_path(&p))
-                .map_or(Access::Unknown, |path| {
-                    if tool == Tool::Read && path.is_dir() {
-                        Access::Tree(path)
-                    } else {
-                        Access::File(path)
+            Tool::Edit => {
+                if let Some(path) = self.target(cwd).and_then(|p| scoped_path(&p)) {
+                    return Access::File(path);
+                }
+                let Ok(args) = &self.parsed else {
+                    return Access::Unknown;
+                };
+                let manifest = args["patchFile"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|raw| resolve_path(cwd, raw));
+                let scoped_manifest = match manifest.as_deref() {
+                    Some(p) => match scoped_path(p) {
+                        Some(real) => Some(real),
+                        None => return Access::Unknown,
+                    },
+                    None => None,
+                };
+                let raw_targets: Vec<String> = if let Some(arr) = args["files"].as_array() {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let Some(raw) = entry["path"].as_str().filter(|s| !s.trim().is_empty())
+                        else {
+                            return Access::Unknown;
+                        };
+                        out.push(raw.to_owned());
                     }
-                }),
+                    out
+                } else if let Some(raw_manifest) =
+                    args["patchFile"].as_str().filter(|s| !s.trim().is_empty())
+                {
+                    let Ok(text) = crate::agent::edit::generated::load(cwd, raw_manifest) else {
+                        return Access::Unknown;
+                    };
+                    let Ok(entries) =
+                        serde_json::from_str::<Vec<crate::agent::edit::generated::Entry>>(&text)
+                    else {
+                        return Access::Unknown;
+                    };
+                    entries.into_iter().map(|e| e.path).collect()
+                } else {
+                    return Access::Unknown;
+                };
+                if raw_targets.is_empty() {
+                    return Access::Unknown;
+                }
+                let mut targets = Vec::with_capacity(raw_targets.len());
+                for raw in raw_targets {
+                    let Some(real) = scoped_path(&resolve_path(cwd, &raw)) else {
+                        return Access::Unknown;
+                    };
+                    targets.push(real);
+                }
+                Access::Files {
+                    targets,
+                    manifest: scoped_manifest,
+                }
+            }
+            Tool::Read | Tool::Write => {
+                self.target(cwd)
+                    .and_then(|p| scoped_path(&p))
+                    .map_or(Access::Unknown, |path| {
+                        if tool == Tool::Read && path.is_dir() {
+                            Access::Tree(path)
+                        } else {
+                            Access::File(path)
+                        }
+                    })
+            }
             Tool::Glob | Tool::Grep | Tool::RepoMap => {
                 let path = self.target(cwd).unwrap_or_else(|| cwd.to_path_buf());
                 scoped_path(&path).map_or(Access::Unknown, Access::Tree)
@@ -639,29 +717,6 @@ fn plan_batch(
 ) -> (Vec<PreparedCall>, VecDeque<PreparedCall>) {
     let total = tool_calls.len();
     let (control_calls, mut data) = prepare_calls(tool_calls);
-    // Only generated preview commits can share a retry batch. Resolve all
-    // drafts first. Exclusive waves still recheck each base before writing.
-    if total > 1 && control_calls.is_empty() && data.iter().all(|item| item.tc.name == "edit") {
-        let mut ids = std::collections::HashSet::new();
-        let drafts: Option<Vec<_>> = data
-            .iter()
-            .map(|item| {
-                let args = item.parsed.as_ref().ok()?;
-                let id = args["retry"].as_str()?;
-                if !ids.insert(id) {
-                    return None;
-                }
-                crate::agent::edit_retry::patch_preview(entries, args)?.ok()
-            })
-            .collect();
-        if let Some(drafts) = drafts {
-            for (item, draft) in data.iter_mut().zip(drafts) {
-                item.kind = WaveKind::Exclusive;
-                item.parsed = Ok(draft);
-            }
-            return (control_calls, data);
-        }
-    }
     for item in &mut data {
         let Ok(request) = &item.parsed else { continue };
         if item.tc.name != Tool::Edit.name() || request["retry"].is_null() {
@@ -671,9 +726,7 @@ fn plan_batch(
         item.parsed = if total == 1 {
             resolve(entries, request).map_err(|e| format!("{INVALID}{e}"))
         } else {
-            Err(format!(
-                "{INVALID}Send one retry alone or batch only distinct patchFile previews with dryRun:false."
-            ))
+            Err(format!("{INVALID}Send one retry alone."))
         };
         item.kind = item.parsed.as_ref().map_or(WaveKind::Exclusive, |args| {
             classify_call(Tool::Edit.name(), args)
@@ -781,9 +834,7 @@ impl AgentRuntime {
             mcp_servers: std::sync::Arc::clone(&self.mcp_servers),
             depth: self.subagent_depth,
             channels: self.channels.clone(),
-            context_broker: self
-                .context_broker
-                .for_delegation(&self.session.entries, &self.cwd),
+            context_broker: self.context_broker.clone(),
             parent_cancel: cancel.clone(),
             events: events.cloned(),
         }
@@ -1407,11 +1458,21 @@ impl AgentRuntime {
                             if item.tc.name == Tool::Edit.name()
                                 && decision.as_ref() == Some(&ToolAdmission::Allow)
                             {
+                                let mut targets = String::new();
+                                if !out.is_error
+                                    && out
+                                        .content
+                                        .starts_with(crate::agent::edit::generated::TARGETS)
+                                    && let Some(end) = out.content.find('\n')
+                                {
+                                    targets = out.content.drain(..=end).collect();
+                                }
                                 crate::agent::shell::bound_edit_output(
                                     &env_ref.session.path,
                                     &mut out.content,
                                 )
                                 .await;
+                                out.content.insert_str(0, &targets);
                             }
                             redact_tool_output(&item.tc.name, item.parsed.as_ref().ok(), &mut out);
                             if is_root
@@ -1459,11 +1520,14 @@ impl AgentRuntime {
             for (item, out) in wave.into_iter().zip(outputs) {
                 let (mut out, terminated) = out.expect("all wave futures completed");
                 all_terminated &= terminated;
-                if let Ok(ref args) = item.parsed {
+                if let Ok(mut args) = item.parsed {
+                    if item.tc.name == Tool::Edit.name() && !out.is_error {
+                        crate::agent::edit::generated::recover_targets(&mut args, &out.content);
+                    }
                     time_finalization(event_tx, &item.tc.id, &mut self.session, |persist| {
                         finalize_tool_result(
                             &item.tc.name,
-                            args,
+                            &args,
                             &mut out,
                             &[],
                             &self.cwd,
@@ -1801,8 +1865,9 @@ impl AgentRuntime {
         };
 
         redact_tool_output(&item.tc.name, Some(&args), &mut out);
-        let verify =
-            item.tc.name == Tool::Edit.name() && !out.is_error && args["verify"].is_string();
+        let verify = matches!(item.tc.name.as_str(), "edit" | "write")
+            && !out.is_error
+            && args["verify"].is_string();
         if item.tc.name == Tool::Edit.name() {
             // Keep resolved paths out of the bounded diff so truncation cannot
             // lose evidence, even for long workspace paths.
@@ -2530,7 +2595,7 @@ mod tests {
             (
                 "bad",
                 json!({"files":[{"path":"test_calc.py","edits":[{"oldText":"placeholder","newText":test}]},{"path":"calc.py","edits":[
-                {"startLine":1,"newText":"a = 10"},{"startLine":2,"endLine":1,".newText":"","newText":"b = 20"}]}],"dryRun":true}),
+                {"startLine":1,"newText":"a = 10"},{"startLine":2,"endLine":1,".newText":"","newText":"b = 20"}]}],"verify":"python3 -m unittest test_calc.py"}),
                 true,
             ),
             (
@@ -2544,18 +2609,13 @@ mod tests {
                 true,
             ),
             (
-                "preview",
+                "apply",
                 json!({"retry":"correct-key","fixes":[{"file":2,"op":2,"endLine":2},{"file":2,"op":3,"startLine":3,"newText":"c = 30"}]}),
                 false,
             ),
             (
-                "apply",
-                json!({"retry":"preview","dryRun":false,"verify":"python3 -m unittest test_calc.py"}),
-                false,
-            ),
-            (
                 "again",
-                json!({"retry":"preview","dryRun":false,"verify":"touch leaked"}),
+                json!({"retry":"apply","verify":"touch leaked"}),
                 true,
             ),
         ];
@@ -2846,7 +2906,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn large_edit_diffs_and_errors_are_previewed_and_archived_with_deferred_recall() {
+    async fn large_edit_diffs_and_errors_are_previewed_and_archived_with_resident_recall() {
         use crate::agent::shell::output::{EDIT_PREFIX, read_page};
 
         let long_line = format!("{}MIDDLE_SENTINEL{}", "界".repeat(3200), "文".repeat(3200));
@@ -2864,7 +2924,7 @@ mod tests {
             let session_path = dir.path().join("session.jsonl");
             let session = SessionStore::open_at(session_path.clone()).unwrap();
             let mut rt = AgentRuntime::assemble_isolated(ws, "test-model".into(), session).unwrap();
-            assert!(!rt.tool_face.is_on_wire("history_ref"));
+            assert!(rt.tool_face.is_on_wire("history_ref"));
             let turn = Turn::new("test edit recall".into());
             let mut budget = TurnBudget::load(&rt.session, None).unwrap();
             let (event_tx, mut events) = mpsc::unbounded_channel();
@@ -2891,8 +2951,6 @@ mod tests {
                 .unwrap()
                 .is_aborted()
             );
-            assert!(!rt.tool_face.is_on_wire("history_ref"));
-            assert!(rt.tool_face.mount("history_ref"));
             assert!(rt.tool_face.is_on_wire("history_ref"));
             let reopened = SessionStore::open_at(session_path.clone()).unwrap();
             let preview = reopened
@@ -3398,5 +3456,105 @@ mod tests {
             "second tool message should record skip reason, got: {}",
             tool_msgs[1].1
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_with_verify_and_concurrent_disjoint_patch_files_work() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "old-a\n").unwrap();
+        std::fs::write(ws.join("b.txt"), "old-b\n").unwrap();
+        std::fs::write(
+            ws.join("p1.json"),
+            json!([{"path":"a.txt","before":"old-a\n","after":"new-a\n"}]).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("p2.json"),
+            json!([{"path":"b.txt","before":"old-b\n","after":"new-b\n"}]).to_string(),
+        )
+        .unwrap();
+
+        let (_, mut disjoint) = prepare_calls(vec![
+            tc("p1", "edit", r#"{"patchFile":"p1.json"}"#),
+            tc("p2", "edit", r#"{"patchFile":"p2.json"}"#),
+        ]);
+        let (kind, wave) = next_wave(&mut disjoint, &ws).unwrap();
+        assert_eq!(kind, WaveKind::Write);
+        assert_eq!(wave.len(), 2);
+
+        let (_, mut overlap) = prepare_calls(vec![
+            tc("p1", "edit", r#"{"patchFile":"p1.json"}"#),
+            tc("p1b", "edit", r#"{"patchFile":"p1.json"}"#),
+        ]);
+        let (_, first_wave) = next_wave(&mut overlap, &ws).unwrap();
+        assert_eq!(first_wave.len(), 1);
+
+        let session = SessionStore::open_at(dir.path().join("session.jsonl")).unwrap();
+        let mut rt = AgentRuntime::assemble_isolated(ws.clone(), "test".into(), session).unwrap();
+        rt.gate.begin_request();
+        let turn = Turn::new("verify-write".into());
+        let mut budget = TurnBudget::load(&rt.session, None).unwrap();
+        let (tx, _events) = mpsc::unbounded_channel();
+        let (_cancel, mut rx) = watch::channel(false);
+
+        rt.run_tool_batch(
+            None,
+            vec![
+                tc("p1", "edit", r#"{"patchFile":"p1.json"}"#),
+                tc("p2", "edit", r#"{"patchFile":"p2.json"}"#),
+            ],
+            (&turn, &mut budget),
+            &tx,
+            &mut rx,
+            HashMap::new(),
+            || false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("a.txt")).unwrap(),
+            "new-a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join("b.txt")).unwrap(),
+            "new-b\n"
+        );
+
+        rt.run_tool_batch(
+            None,
+            vec![tc(
+                "w1",
+                "write",
+                &json!({"path":"check.py","content":"print('OK_WRITE_VERIFY')\n","verify":"python3 check.py"}).to_string(),
+            )],
+            (&turn, &mut budget),
+            &tx,
+            &mut rx,
+            HashMap::new(),
+            || false,
+        )
+        .await
+        .unwrap();
+        let last = rt
+            .session
+            .entries
+            .iter()
+            .rev()
+            .find_map(|e| match &e.payload {
+                SessionPayload::Message {
+                    message:
+                        ChatMessage::Tool {
+                            content, is_error, ..
+                        },
+                } => Some((content.as_str(), *is_error)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!last.1, "{}", last.0);
+        assert!(last.0.contains("OK_WRITE_VERIFY"), "{}", last.0);
     }
 }

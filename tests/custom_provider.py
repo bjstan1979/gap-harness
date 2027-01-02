@@ -292,38 +292,6 @@ def cache_reports(lab):
     print("PASS absent cache metrics are distinct from explicit zero")
 
 
-def stale_preview(lab):
-    untouched = lab.wd / 'untouched.txt'
-    untouched.write_text('before')
-    for batch in (False, True):
-        path = lab.wd / "watched.txt"
-        path.write_text("old\n")
-        patch = dict(path=path.name, edits=[dict(startLine=1, newText="new")])
-        other = dict(path=untouched.name, edits=[dict(oldText='before', newText='never')])
-        args = dict(files=[other, patch]) if batch else patch
-
-        def refresh(body):
-            assert path.read_text() == "old\n"
-            assert untouched.read_text() == 'before'
-            path.write_text("external\nold\n")
-            return [tool("read", call_id="refresh", path=path.name), delta("tool_calls")]
-
-        lab.beta.steps = [
-            [tool("read", call_id="view", path=path.name), delta("tool_calls")],
-            [tool("edit", call_id="preview", dryRun=True, **args), delta("tool_calls")],
-            refresh,
-            [tool("edit", call_id="apply", retry="preview", dryRun=False), delta("tool_calls")],
-            OK,
-        ]
-        events = lab.ask("beta/small", sid="stale-" + str(batch))
-        edits = [e for e in events if e["type"] == "tool_end" and e["name"] == "edit"]
-        assert [e["isError"] for e in edits] == [False, True], edits
-        assert "changed since preview" in edits[1]["output"]
-        assert path.read_text() == "external\nold\n"
-        assert untouched.read_text() == 'before'
-    print("PASS preview retry cannot overwrite intervening changes even after a fresh read")
-
-
 def padded_edit(lab):
     path = lab.wd / "padded.txt"
     path.write_text("before\n")
@@ -792,7 +760,7 @@ def tui(lab):
 def main():
     with tempfile.TemporaryDirectory() as root:
         lab = Lab(root)
-        for part in (headless, failures, resume, overflow, compaction, effort_overrides, acp, deadline_prefix, resident_history, cache_reports, stale_preview, padded_edit, edit_drafts, tui):
+        for part in (headless, failures, resume, overflow, compaction, effort_overrides, acp, deadline_prefix, resident_history, cache_reports, padded_edit, edit_drafts, tui):
             part(lab)
     print("ALL PASS")
 

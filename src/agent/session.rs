@@ -797,7 +797,6 @@ impl SessionStore {
 
     pub(super) fn model_messages_with_ids(&self) -> Vec<(String, ChatMessage)> {
         let mut items = self.active_messages_with_ids();
-        super::exploration::project(&mut items);
         super::edit::receipt::project(&mut items);
         items
     }

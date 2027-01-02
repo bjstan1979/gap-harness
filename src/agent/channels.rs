@@ -109,40 +109,17 @@ impl CallBudget {
     }
 
     fn should_report(prev: Option<Self>, next: Self) -> bool {
-        let Some(old) = prev else {
-            return true;
-        };
-        if next == old {
+        if !next.is_low() {
             return false;
         }
-        if next.limit != old.limit {
-            return true;
-        }
-        let low = next.low_threshold();
-        let half = next.limit / 2;
-        let quarter = next.limit / 4;
-        next.remaining <= low
-            || (old.remaining > half && next.remaining <= half)
-            || (old.remaining > quarter && next.remaining <= quarter)
+        prev.is_none_or(|old| next != old)
     }
 
-    fn format_line(prev: Option<Self>, next: Self) -> String {
-        if next.is_low() {
-            format!(
-                "Tool call budget low: {}/{} remaining (each call in a batch counts). Prioritize critical work and wrap up before the limit.",
-                next.remaining, next.limit
-            )
-        } else if prev.is_none() {
-            format!(
-                "Tool call budget: {}/{} remaining (each call in a batch counts).",
-                next.remaining, next.limit
-            )
-        } else {
-            format!(
-                "Tool call budget: {}/{} remaining.",
-                next.remaining, next.limit
-            )
-        }
+    fn format_line(next: Self) -> String {
+        format!(
+            "Tool call budget low: {}/{} remaining (each call in a batch counts). Prioritize critical work and wrap up before the limit.",
+            next.remaining, next.limit
+        )
     }
 }
 
@@ -630,7 +607,7 @@ impl ChannelHub {
         });
         let call_budget_line = call_budget
             .filter(|&next| CallBudget::should_report(g.committed.call_budget, next))
-            .map(|next| CallBudget::format_line(g.committed.call_budget, next));
+            .map(CallBudget::format_line);
         let evidence_text = evidence_line.unwrap_or_default().trim();
         let evidence = (!evidence_text.is_empty()
             && (delivery.is_some() || evidence_text != g.committed.evidence))
@@ -1088,66 +1065,41 @@ mod tests {
             )
         };
 
-        // Initial announcement includes batch-counting rule.
-        let initial = frame(80, 80).expect("initial budget");
-        assert!(
-            initial.contains(
-                "[budget] Tool call budget: 80/80 remaining (each call in a batch counts)."
-            ),
-            "{initial}"
-        );
-        // Retry before commit returns the exact frozen frame.
-        assert_eq!(frame(80, 80).as_deref(), Some(initial.as_str()));
-        hub.commit_ingress_frame();
+        // Initial and above-low budgets stay quiet to avoid signaling lax headroom.
+        assert!(frame(24, 24).is_none());
+        assert!(frame(18, 24).is_none());
+        assert!(frame(7, 24).is_none());
 
-        // Unchanged or above halfway stays quiet.
-        assert!(frame(80, 80).is_none());
-        assert!(frame(64, 80).is_none());
-        assert!(frame(44, 80).is_none());
-
-        // Crossing 50% reports milestone without low-budget warning.
-        let half = frame(38, 80).expect("halfway update");
+        // Entering low zone (<= 6 for limit 24) warns on every decrease, never repeating unchanged counts.
+        let low1 = frame(6, 24).expect("low budget warning");
         assert!(
-            half.contains("[budget] Tool call budget: 38/80 remaining."),
-            "{half}"
-        );
-        assert!(!half.contains("budget low"), "{half}");
-        hub.commit_ingress_frame();
-        assert!(frame(28, 80).is_none());
-
-        // Entering low zone (<= 20 for limit 80) warns on every decrease, never repeating unchanged counts.
-        let low1 = frame(18, 80).expect("low budget warning");
-        assert!(
-            low1.contains("[budget] Tool call budget low: 18/80 remaining")
+            low1.contains("[budget] Tool call budget low: 6/24 remaining")
                 && low1.contains("Prioritize critical work and wrap up"),
             "{low1}"
         );
+        // Retry before commit returns the exact frozen frame.
+        assert_eq!(frame(6, 24).as_deref(), Some(low1.as_str()));
         hub.commit_ingress_frame();
-        assert!(frame(18, 80).is_none());
+        assert!(frame(6, 24).is_none());
 
-        let low2 = frame(6, 80).expect("updated low budget warning");
-        assert!(low2.contains("6/80 remaining"), "{low2}");
+        let low2 = frame(4, 24).expect("updated low budget warning");
+        assert!(low2.contains("4/24 remaining"), "{low2}");
         hub.commit_ingress_frame();
 
-        // Compaction restates current budget even if remaining did not change.
+        // Compaction restates current low budget even if remaining did not change.
         hub.restate_call_budget();
-        let restated = frame(6, 80).expect("restated after compaction");
+        let restated = frame(4, 24).expect("restated after compaction");
         assert!(
-            restated.contains("Tool call budget low: 6/80 remaining"),
+            restated.contains("Tool call budget low: 4/24 remaining"),
             "{restated}"
         );
         hub.commit_ingress_frame();
 
-        // Large budget (300) reports 50%, 25%, and low zone (<= 30).
+        // Large budget (300) stays quiet until low zone (<= 30).
         hub.clear_idle_workers();
-        assert!(frame(300, 300).unwrap().contains("300/300 remaining"));
-        hub.commit_ingress_frame();
-        assert!(frame(200, 300).is_none());
-        assert!(frame(145, 300).unwrap().contains("145/300 remaining."));
-        hub.commit_ingress_frame();
-        assert!(frame(100, 300).is_none());
-        assert!(frame(70, 300).unwrap().contains("70/300 remaining."));
-        hub.commit_ingress_frame();
+        assert!(frame(300, 300).is_none());
+        assert!(frame(145, 300).is_none());
+        assert!(frame(70, 300).is_none());
         assert!(frame(40, 300).is_none());
         assert!(
             frame(25, 300)
@@ -1156,10 +1108,8 @@ mod tests {
         );
         hub.commit_ingress_frame();
 
-        // Tight budget (1/1) announces cleanly without false low label on turn 1.
+        // Tight budget (1/1) stays quiet on turn 1 before any call is spent.
         hub.clear_idle_workers();
-        let tiny = frame(1, 1).expect("tiny initial");
-        assert!(tiny.contains("Tool call budget: 1/1 remaining"), "{tiny}");
-        assert!(!tiny.contains("budget low"), "{tiny}");
+        assert!(frame(1, 1).is_none());
     }
 }

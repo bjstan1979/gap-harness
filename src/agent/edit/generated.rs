@@ -37,12 +37,7 @@ pub(crate) struct Entry {
     pub after: String,
 }
 
-pub(crate) fn plan(
-    path: &Path,
-    change: &Entry,
-    view: Option<FileView>,
-    dry: bool,
-) -> Result<EditPlan> {
+pub(crate) fn plan(path: &Path, change: &Entry, view: Option<FileView>) -> Result<EditPlan> {
     let old = read_text(path)?;
     let base = sha256_hex(old.as_bytes());
     ensure!(
@@ -87,12 +82,7 @@ pub(crate) fn plan(
         content.len() as u64 <= MAX_EDIT_BYTES,
         "Generated result exceeds edit size limit"
     );
-    let mode = if dry {
-        "[dryRun] Would apply"
-    } else {
-        "Applied"
-    };
-    let mut diff = format!("{mode} 1 edit(s) to {}:\n", path.display());
+    let mut diff = format!("Applied 1 edit(s) to {}:\n", path.display());
     let prefix = normalized
         .split_inclusive('\n')
         .zip(new.split_inclusive('\n'))
@@ -168,113 +158,4 @@ pub(crate) fn check_target(cwd: &Path, raw: &str, path: &Path) -> Result<()> {
         "Automatic patchFile target must stay inside the workspace: {raw}"
     );
     Ok(())
-}
-
-#[derive(Default)]
-pub(crate) struct Review {
-    groups: std::collections::BTreeMap<String, (usize, String)>,
-    unchanged: usize,
-}
-
-// Match the entire changed span, ignoring digit runs only. The example keeps
-// actual values. Never use this grouping for validation or applying changes.
-impl Review {
-    pub(crate) fn add(&mut self, entry: &Entry, plan: &EditPlan) {
-        let EditPlan::Changed(edit) = plan else {
-            self.unchanged += 1;
-            return;
-        };
-        let mut shape = String::new();
-        let mut pos = "";
-        for line in edit.diff.lines().skip(1) {
-            if line.starts_with("@@") {
-                pos = line
-                    .split_once('-')
-                    .and_then(|(_, s)| s.split_once(','))
-                    .map_or("", |(n, _)| n);
-                continue;
-            }
-            let mut digit = false;
-            for ch in line.chars() {
-                if ch.is_ascii_digit() {
-                    if !digit {
-                        shape.push('\0');
-                    }
-                } else {
-                    shape.push(ch);
-                }
-                digit = ch.is_ascii_digit();
-            }
-            shape.push('\n');
-        }
-        let before = entry.before.replace("\r\n", "\n");
-        let after = entry.after.replace("\r\n", "\n");
-        let start = before
-            .chars()
-            .zip(after.chars())
-            .take_while(|(a, b)| a == b)
-            .map(|(ch, _)| ch.len_utf8())
-            .sum::<usize>();
-        // Keep whole numeric literals in examples, even when only one digit changed.
-        let start = before[..start]
-            .trim_end_matches(|c: char| c.is_ascii_digit())
-            .len();
-        let (old, new) = (&before[start..], &after[start..]);
-        let suffix = old
-            .chars()
-            .rev()
-            .zip(new.chars().rev())
-            .take_while(|(a, b)| a == b)
-            .map(|(ch, _)| ch.len_utf8())
-            .sum::<usize>();
-        let suffix = old[old.len() - suffix..]
-            .trim_start_matches(|c: char| c.is_ascii_digit())
-            .len();
-        let example = |s: &str| {
-            let diff = &s[..s.len() - suffix];
-            if diff.len() > 32 {
-                format!("{:?}...", &diff[..diff.floor_char_boundary(32)])
-            } else {
-                format!("{diff:?}")
-            }
-        };
-        let context = before[..start]
-            .rsplit('\n')
-            .next()
-            .unwrap_or("")
-            .trim_start();
-        let context = &context[context.ceil_char_boundary(context.len().saturating_sub(22))..];
-        let sample = format!(
-            "{}:{pos} {context}{} -> {}",
-            entry.path,
-            example(old),
-            example(new)
-        );
-        self.groups.entry(shape).or_insert((0, sample)).0 += 1;
-    }
-
-    pub(crate) fn summary(self) -> String {
-        let mut groups = self.groups.into_values().collect::<Vec<_>>();
-        groups.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let count = groups.len();
-        let unique = groups.iter().filter(|g| g.0 == 1).count();
-        let mut text = format!(
-            "Patch review: {} changed, {} unchanged, {count} patterns (digits grouped), {unique} unique. Samples only.",
-            groups.iter().map(|g| g.0).sum::<usize>(),
-            self.unchanged
-        );
-        for (i, (n, sample)) in groups.iter().enumerate() {
-            let label = if *n == 1 {
-                "unique".into()
-            } else {
-                format!("{n}x")
-            };
-            if text.len() + sample.len() > 3800 {
-                text.push_str(&format!("\n{} more patterns in history.", count - i));
-                break;
-            }
-            text.push_str(&format!("\n{label} {sample}"));
-        }
-        text
-    }
 }

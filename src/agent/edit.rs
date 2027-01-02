@@ -931,13 +931,8 @@ pub(super) fn prepare_rewrite(
 }
 
 #[cfg(test)]
-fn prepare_edits(
-    path: &Path,
-    edits: &[EditOp],
-    dry_run: bool,
-    view: Option<FileView>,
-) -> Result<PreparedEdit> {
-    match plan_edits(path, edits, dry_run, view, None)? {
+fn prepare_edits(path: &Path, edits: &[EditOp], view: Option<FileView>) -> Result<PreparedEdit> {
+    match plan_edits(path, edits, view, None)? {
         EditPlan::Changed(edit) => Ok(edit),
         EditPlan::Unchanged { .. } => bail!("All edits are no-ops; nothing written."),
     }
@@ -951,7 +946,6 @@ pub(super) enum EditPlan {
 pub(super) fn plan_edits(
     path: &Path,
     edits: &[EditOp],
-    dry_run: bool,
     view: Option<FileView>,
     edition: Option<String>,
 ) -> Result<EditPlan> {
@@ -1002,14 +996,12 @@ pub(super) fn plan_edits(
         &raw_bytes,
         &base,
         edits,
-        dry_run,
         view.as_ref(),
         edition.as_deref(),
     ) {
         Ok(plan) => Ok(plan),
         Err(err) if fresh_view && is_pure_old_text_batch(edits) && plan::may_chain(&err) => {
-            if let Some(plan) =
-                plan_edits_sequential(path, &raw_bytes, &base, edits, dry_run, view.as_ref())
+            if let Some(plan) = plan_edits_sequential(path, &raw_bytes, &base, edits, view.as_ref())
             {
                 plan
             } else {
@@ -1037,7 +1029,6 @@ fn plan_edits_sequential(
     raw_bytes: &[u8],
     base: &str,
     edits: &[EditOp],
-    dry_run: bool,
     view: Option<&FileView>,
 ) -> Option<Result<EditPlan>> {
     let mut cur_bytes = raw_bytes.to_vec();
@@ -1056,7 +1047,6 @@ fn plan_edits_sequential(
             &cur_bytes,
             &step_base,
             std::slice::from_ref(op),
-            dry_run,
             step_view.as_ref(),
             None,
         ) {
@@ -1100,12 +1090,7 @@ fn plan_edits_sequential(
         None => Vec::new(),
     };
     let known_ranges = covered.len();
-    let header = if dry_run {
-        format!(
-            "[dryRun] Would apply {applied} edit(s) to {}:",
-            path.display()
-        )
-    } else if skipped > 0 {
+    let header = if skipped > 0 {
         format!(
             "Applied {applied} edit(s) to {} ({skipped} no-op skipped):",
             path.display()
@@ -1230,7 +1215,6 @@ fn resolve_targets(
     edits: &[EditOp],
     view: Option<&FileView>,
     fresh: Option<&FileView>,
-    dry_run: bool,
 ) -> Result<ResolvedEdits> {
     let EditDocument {
         without_bom,
@@ -1446,9 +1430,7 @@ fn resolve_targets(
             }
             if !fresh.is_some_and(|v| v.covers(start_1, end_1)) {
                 if let Some(view) = fresh {
-                    if !dry_run
-                        && let Some(gap) = gap::ReadGap::new(view, orig_lines, start_1, end_1)
-                    {
+                    if let Some(gap) = gap::ReadGap::new(view, orig_lines, start_1, end_1) {
                         return Err(gap.into());
                     }
                     bail!(
@@ -1658,7 +1640,6 @@ fn plan_edits_from_bytes(
     raw_bytes: &[u8],
     base: &str,
     edits: &[EditOp],
-    dry_run: bool,
     view: Option<&FileView>,
     edition: Option<&str>,
 ) -> Result<EditPlan> {
@@ -1671,7 +1652,7 @@ fn plan_edits_from_bytes(
         real_edits,
         total_spans,
         trailing_newline,
-    } = resolve_targets(&doc, path, edits, view, fresh, dry_run)?;
+    } = resolve_targets(&doc, path, edits, view, fresh)?;
     let EditDocument {
         orig_lines,
         endings,
@@ -1688,7 +1669,6 @@ fn plan_edits_from_bytes(
     plan::reconcile(&mut spans, &orig_lines, &mut notices)?;
 
     let formatted = if let Some(edition) = edition
-        && !dry_run
         && !has_bom
         && (crlf == 0 || crlf == eol_count)
         && raw_bytes.len() as u64 <= format::LIMIT
@@ -1859,12 +1839,7 @@ fn plan_edits_from_bytes(
         return Ok(EditPlan::Unchanged { base });
     }
     let skipped = total_spans - real_edits;
-    let header = if dry_run {
-        format!(
-            "[dryRun] Would apply {real_edits} edit(s) to {}:",
-            path.display()
-        )
-    } else if skipped > 0 {
+    let header = if skipped > 0 {
         format!(
             "Applied {real_edits} edit(s) to {} ({skipped} no-op skipped):",
             path.display()
@@ -1873,7 +1848,7 @@ fn plan_edits_from_bytes(
         format!("Applied {real_edits} edit(s) to {}:", path.display())
     };
     let mut diff = format!("{header}\n{}{}", notices.concat(), diff_hunks.concat());
-    if !dry_run && !shifts.is_empty() {
+    if !shifts.is_empty() {
         diff.push_str(&format!("[line shift: {}]\n", shifts.join(", ")));
     }
     // Only a complete preview can grant additional coverage for unseen fragments.
@@ -2833,14 +2808,12 @@ mod tests {
     fn apply_edits(
         path: &Path,
         edits: &[EditOp],
-        dry_run: bool,
+        _legacy_unused: bool,
         views: &mut FileViewTracker,
     ) -> Result<String> {
-        let prepared = prepare_edits(path, edits, dry_run, views.snapshot(path))?;
-        if !dry_run {
-            atomic_write_checked(path, prepared.content.as_bytes(), || Ok(()))?;
-            prepared.record_view(path, views);
-        }
+        let prepared = prepare_edits(path, edits, views.snapshot(path))?;
+        atomic_write_checked(path, prepared.content.as_bytes(), || Ok(()))?;
+        prepared.record_view(path, views);
         Ok(prepared.diff)
     }
 
@@ -3126,10 +3099,8 @@ mod tests {
             text_edit("x  = 'a—b'", "other"),
             text_edit("work()", "n\0ul"),
         ] {
-            for dry in [false, true] {
-                assert!(apply_edits(&file, std::slice::from_ref(&op), dry, &mut views).is_err());
-                assert_eq!(fs::read_to_string(&file).unwrap(), source);
-            }
+            assert!(apply_edits(&file, std::slice::from_ref(&op), false, &mut views).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), source);
         }
         for bad in [
             serde_json::json!({"oldText":"work()"}),
@@ -3169,7 +3140,7 @@ mod tests {
                         }
                         let mut op = text_edit(old, new);
                         op.replace_all = true;
-                        let prepared = prepare_edits(&file, &[op], false, None).unwrap();
+                        let prepared = prepare_edits(&file, &[op], None).unwrap();
                         assert_eq!(prepared.content, expected, "{input:?} {old:?} -> {new:?}");
                     }
                 }
@@ -3182,21 +3153,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         fs::write(&path, "a\r\nb\nc\r\n").unwrap();
-        let prepared = prepare_edits(
-            &path,
-            &[text_edit("a\n", ""), text_edit("b", "B")],
-            false,
-            None,
-        )
-        .unwrap();
+        let prepared =
+            prepare_edits(&path, &[text_edit("a\n", ""), text_edit("b", "B")], None).unwrap();
         assert_eq!(prepared.content, "B\nc\r\n");
-        let joined = prepare_edits(&path, &[text_edit("a\n", "X")], false, None).unwrap();
+        let joined = prepare_edits(&path, &[text_edit("a\n", "X")], None).unwrap();
         assert_eq!(joined.content, "Xb\nc\r\n");
         fs::write(&path, "a".repeat(8193)).unwrap();
         let mut op = text_edit("a", &"b".repeat(8192));
         op.replace_all = true;
         assert!(
-            prepare_edits(&path, &[op], false, None)
+            prepare_edits(&path, &[op], None)
                 .err()
                 .unwrap()
                 .to_string()
@@ -3237,15 +3203,13 @@ mod tests {
         let link = dir.path().join("l");
         fs::write(&file, "a").unwrap();
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        for dry in [true, false] {
-            assert!(
-                prepare_edits(&link, &[text_edit("a", "b")], dry, None)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("symlink")
-            );
-        }
+        assert!(
+            prepare_edits(&link, &[text_edit("a", "b")], None)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("symlink")
+        );
     }
 
     #[test]
@@ -3863,7 +3827,7 @@ mod tests {
                             op.replace_all = true
                         }
                         let desc = format!("{input:?} a=>{a:?} LF=>{nl:?}");
-                        let result = plan_edits(&file, &ops, false, None, None)
+                        let result = plan_edits(&file, &ops, None, None)
                             .unwrap_or_else(|e| panic!("{desc}: {e}"));
                         let actual = match result {
                             EditPlan::Changed(edit) => edit.content,
@@ -3895,7 +3859,7 @@ mod tests {
             fs::write(&file, source).unwrap();
             views.record(&file, source.as_bytes());
             for _ in 0..2 {
-                let edit = prepare_edits(&file, &ops, false, views.snapshot(&file)).unwrap();
+                let edit = prepare_edits(&file, &ops, views.snapshot(&file)).unwrap();
                 assert_eq!(edit.content, expected);
                 ops.reverse();
             }
@@ -3910,7 +3874,7 @@ mod tests {
         fs::write(&file, format!("{line}\r\n猫猫\nend猫")).unwrap();
         let mut all = text_edit("猫", "z");
         all.replace_all = true;
-        let result = prepare_edits(&file, &[all], false, None).unwrap();
+        let result = prepare_edits(&file, &[all], None).unwrap();
         assert_eq!(
             result.content,
             format!("{}\r\nzz\nendz", "z".repeat(100_000))
@@ -3919,7 +3883,7 @@ mod tests {
         let mut near = text_edit("猫", "🐈");
         near.near_line = Some(3);
         assert_eq!(
-            prepare_edits(&file, &[near], false, None).unwrap().content,
+            prepare_edits(&file, &[near], None).unwrap().content,
             format!("{line}\r\n猫猫\nend🐈")
         );
         assert!(select_literal(&line, &"猫".repeat(40_000), None).is_err());
@@ -3932,7 +3896,7 @@ mod tests {
         fs::write(&file, "abc").unwrap();
         let ops = [text_edit("a", "ab"), text_edit("bc", "c")];
         assert!(matches!(
-            plan_edits(&file, &ops, false, None, None).unwrap(),
+            plan_edits(&file, &ops, None, None).unwrap(),
             EditPlan::Unchanged { .. }
         ));
     }
@@ -3951,11 +3915,9 @@ mod tests {
         ] {
             let before = format!("title\r\n{old}");
             fs::write(&file, &before).unwrap();
-            for dry in [true, false] {
-                let edit = prepare_edits(&file, &[text_edit(old, new)], dry, None).unwrap();
-                assert_eq!(edit.content, format!("title\r\n{new}"));
-                assert_eq!(fs::read_to_string(&file).unwrap(), before);
-            }
+            let edit = prepare_edits(&file, &[text_edit(old, new)], None).unwrap();
+            assert_eq!(edit.content, format!("title\r\n{new}"));
+            assert_eq!(fs::read_to_string(&file).unwrap(), before);
         }
         let original = "title\r\nsplit-name\r\nendX\n";
         fs::write(&file, original).unwrap();
@@ -3970,7 +3932,7 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                prepare_edits(&file, &[op], false, views.snapshot(&file))
+                prepare_edits(&file, &[op], views.snapshot(&file))
                     .unwrap()
                     .content,
                 replacement
@@ -3978,7 +3940,7 @@ mod tests {
         }
         // A normalized match in a uniform CRLF file still preserves its format.
         fs::write(&file, "a\r\nb\r\n").unwrap();
-        let edit = prepare_edits(&file, &[text_edit("a\nb\n", "A\nB\n")], false, None).unwrap();
+        let edit = prepare_edits(&file, &[text_edit("a\nb\n", "A\nB\n")], None).unwrap();
         assert_eq!(edit.content, "A\r\nB\r\n");
     }
     #[test]
@@ -4072,7 +4034,7 @@ mod tests {
             ("  a\n b\n", ""),
         ] {
             fs::write(&path, src).unwrap();
-            let result = prepare_edits(&path, std::slice::from_ref(&op), false, None);
+            let result = prepare_edits(&path, std::slice::from_ref(&op), None);
             if expected.is_empty() {
                 assert!(result.is_err());
             } else {
@@ -4086,7 +4048,7 @@ mod tests {
             ("  a\r\n  b\n", text_edit("a\r\nb\n", "x\ny\n")),
         ] {
             fs::write(&path, src).unwrap();
-            assert!(prepare_edits(&path, &[edit], false, None).is_err());
+            assert!(prepare_edits(&path, &[edit], None).is_err());
         }
     }
 
@@ -4214,7 +4176,6 @@ mod tests {
         let prepared = prepare_edits(
             &path,
             &[text_edit("    let a = 1;", "    let a = 2;")],
-            false,
             snap,
         )
         .unwrap();
@@ -4224,7 +4185,7 @@ mod tests {
         let line_op: EditOp =
             serde_json::from_value(serde_json::json!({"startLine": 2, "newText": "x"})).unwrap();
         let snap = views.lock().unwrap().snapshot(&path);
-        let line_err = prepare_edits(&path, &[line_op], false, snap)
+        let line_err = prepare_edits(&path, &[line_op], snap)
             .err()
             .unwrap()
             .to_string();
@@ -4238,7 +4199,6 @@ mod tests {
         let stale_err = prepare_edits(
             &path,
             &[text_edit("    let a = 1;", "    let a = 3;")],
-            false,
             snap,
         )
         .err()
@@ -4431,7 +4391,6 @@ mod tests {
         let err = plan_edits(
             &path,
             &[text_edit("def target_fn():", "def renamed_fn():")],
-            false,
             views.snapshot(&path),
             None,
         )

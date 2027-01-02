@@ -48,13 +48,6 @@ def exercise(lab):
         assert not result["isError"] and b"let x=1;" in path.read_bytes(), result
 
     path.write_bytes(original)
-    # Applying a preview must not silently change the previewed bytes.
-    preview, applied = run(lab, "preview", read, ("edit", dict(patch, dryRun=True)),
-                           ("edit", {"retry": "op1", "dryRun": False, "verify": check}))[-2:]
-    assert not preview["isError"] and applied["isError"], (preview, applied)
-    assert b"let x=1;" in path.read_bytes(), applied
-
-    path.write_bytes(original)
     exact = {"path": "src/lib.rs", "edits": [{"oldText": "fn two() {}", "newText": "fn two(){}"}]}
     result = run(lab, "literal", ("edit", dict(exact, verify=check)))[-1]
     assert result["isError"] and path.read_bytes() == original.replace(b"two() {}", b"two(){}"), result

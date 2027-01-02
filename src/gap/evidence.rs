@@ -560,11 +560,11 @@ impl EvidenceTracker {
                         if tool_name == "edit" {
                             crate::agent::edit::recover_targets(&mut args, content);
                         }
-                        if tool_name == "edit"
+                        if matches!(tool_name.as_str(), "edit" | "write")
                             && let Some(cmd) = args["verify"].as_str()
                             && let Some((output, _)) = split_verification(content)
                         {
-                            self.record_tool_result("edit", &args, false, "", cwd);
+                            self.record_tool_result(tool_name, &args, false, "", cwd);
                             self.record_process(
                                 "bash",
                                 &serde_json::json!({"command":cmd}),
