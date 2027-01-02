@@ -72,16 +72,20 @@ def subagents_get_only_the_tools_of_their_mode(lab):
     assert allowed["worker"] == allowed["explore"] | {
         "edit", "write", "bash", "bg_task", "skill", "script_call", "undo"}, allowed["worker"]
 
-    # When an MCP server is configured, subagents receive their mode's MCP tools.
+    # When an MCP server is configured, worker subagents receive mcp_search/mcp_call,
+    # while read-only explore subagents omit mcp_search (they cannot call mcp_call)
+    # and retain web_search/web_fetch.
     conn = lab.wd / "connections.json"
     conn.write_text(json.dumps({"mcpServers": {"demo": {"command": "true", "args": []}}}))
-    for mode, expected in (("explore", {"mcp_search"}), ("worker", {"mcp_search", "mcp_call"})):
+    for mode in ("explore", "worker"):
         lab.run([[call("subagent", prompt="look", mode=mode), DONE], OK, OK],
                 sid=f"{mode}-mcp", GAP_CONNECTIONS_PATH=str(conn))
         names = {tool["name"] for tool in lab.bodies[1]["tools"]}
-        assert expected <= names, (mode, names)
+        assert {"web_search", "web_fetch"} <= names, (mode, names)
         if mode == "explore":
-            assert "mcp_call" not in names, names
+            assert "mcp_search" not in names and "mcp_call" not in names, names
+        else:
+            assert {"mcp_search", "mcp_call"} <= names, names
 
 
 @case

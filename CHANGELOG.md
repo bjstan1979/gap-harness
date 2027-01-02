@@ -56,6 +56,12 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 
 ### Fixed
 
+- Removed `mcp_search` from read-only `explore` subagents (which do not have
+  `mcp_call`) while keeping `web_search`/`web_fetch` available to explore
+  subagents and `mcp_search`/`mcp_call` available to `worker` subagents when
+  MCP servers are configured.
+- Reduced low-call-budget `<channels>` notices to two tiers (entering low zone
+  and entering critical <=5 zone) instead of repeating every turn.
 - Bounded `pipelines` in `[process ...]` shell headers to 16 entries (with
   `pipelines_omitted` and failure preservation) so shell loops containing
   hundreds of pipes do not flood tool output with repeated exit arrays.

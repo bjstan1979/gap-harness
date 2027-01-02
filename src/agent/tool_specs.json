@@ -230,7 +230,7 @@
       "type": "object",
       "properties": {
         "path": {"type": "string"},
-        "patchFile": {"type":"string","description":"Path to local JSON [{path,before,after}] with full UTF-8 texts. Applies 1..20 workspace targets directly after checking originals. Optional files:[{path}] selects a subset. Omit edits. Preserves LF/CRLF and BOM."},
+        "patchFile": {"type":"string","description":"Path to local JSON [{path,before,after}] with full UTF-8 texts. Applies 1..20 workspace targets directly after checking originals. Disjoint patchFile calls without verify run concurrently in one turn. Optional files:[{path}] selects a subset. Omit edits. Preserves LF/CRLF and BOM."},
         "verify": {"type": "string", "description": "Post-edit shell (Bash pipefail). Failure keeps edits. Use &&. Leading cargo fmt/rustfmt checks may autoformat numbered Rust edits only."},
         "retry": {"type":"string","description":"Draft ID. For one failed operation send only retry and changed fields at top level, e.g. {\"retry\":\"id\",\"nearLine\":42}. Omit path/edits/files. Send a retry alone."},
         "oldText":{"type":"string"},"newText":{"type":"string"},"nearLine":{"type":"integer"},"replaceAll":{"type":"boolean"},

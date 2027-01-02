@@ -254,7 +254,7 @@ tools! {
         effect: Fetch,
         on_cancel: StopWaiting,
         speculative: false,
-        explore: true,
+        explore: false,
         worker: true,
         icon: "⚙",
         acp_kind: "search",

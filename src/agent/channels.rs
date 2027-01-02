@@ -104,15 +104,33 @@ impl CallBudget {
         }
     }
 
+    pub fn critical_threshold(self) -> u64 {
+        (self.low_threshold() / 2).clamp(1, 5)
+    }
+
     pub fn is_low(self) -> bool {
         self.remaining < self.limit && self.remaining <= self.low_threshold()
     }
 
+    fn tier(self) -> u8 {
+        if !self.is_low() {
+            0
+        } else if self.remaining <= self.critical_threshold() {
+            2
+        } else {
+            1
+        }
+    }
+
     fn should_report(prev: Option<Self>, next: Self) -> bool {
-        if !next.is_low() {
+        let next_tier = next.tier();
+        if next_tier == 0 {
             return false;
         }
-        prev.is_none_or(|old| next != old)
+        match prev {
+            None => true,
+            Some(old) => next_tier > old.tier(),
+        }
     }
 
     fn format_line(next: Self) -> String {
@@ -1070,7 +1088,8 @@ mod tests {
         assert!(frame(18, 24).is_none());
         assert!(frame(7, 24).is_none());
 
-        // Entering low zone (<= 6 for limit 24) warns on every decrease, never repeating unchanged counts.
+        // Entering low zone (<= 6 for limit 24) warns once, stays quiet within tier 1,
+        // and warns once more on entering the critical tier (<= 3).
         let low1 = frame(6, 24).expect("low budget warning");
         assert!(
             low1.contains("[budget] Tool call budget low: 6/24 remaining")
@@ -1081,16 +1100,19 @@ mod tests {
         assert_eq!(frame(6, 24).as_deref(), Some(low1.as_str()));
         hub.commit_ingress_frame();
         assert!(frame(6, 24).is_none());
+        assert!(frame(5, 24).is_none());
+        assert!(frame(4, 24).is_none());
 
-        let low2 = frame(4, 24).expect("updated low budget warning");
-        assert!(low2.contains("4/24 remaining"), "{low2}");
+        let low2 = frame(3, 24).expect("critical low budget warning");
+        assert!(low2.contains("3/24 remaining"), "{low2}");
         hub.commit_ingress_frame();
+        assert!(frame(2, 24).is_none());
 
         // Compaction restates current low budget even if remaining did not change.
         hub.restate_call_budget();
-        let restated = frame(4, 24).expect("restated after compaction");
+        let restated = frame(2, 24).expect("restated after compaction");
         assert!(
-            restated.contains("Tool call budget low: 4/24 remaining"),
+            restated.contains("Tool call budget low: 2/24 remaining"),
             "{restated}"
         );
         hub.commit_ingress_frame();
