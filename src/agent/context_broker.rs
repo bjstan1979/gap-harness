@@ -332,7 +332,7 @@ impl ContextBroker {
 
         if !sections.is_empty() {
             blocks.push(format!(
-                "<context_files>\nPre-loaded context files and any explicit requests that could not be loaded:\n\n{}\n</context_files>",
+                "<context_files>\nPre-loaded context files already included verbatim below (do not re-read or cat these files; any explicit requests that could not be loaded are noted):\n\n{}\n</context_files>",
                 sections.join("\n\n")
             ));
         }
@@ -408,6 +408,29 @@ impl ContextBroker {
         let mut items: Vec<CachedFile> = g.files.values().cloned().collect();
         drop(g);
         let prompt_lower = prompt.to_ascii_lowercase();
+        let prompt_words = extract_prompt_words(&prompt_lower);
+        items.retain(|f| {
+            let rel_l = f.rel_path.to_ascii_lowercase();
+            let base_l = Path::new(&rel_l)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&rel_l);
+            let stem_l = Path::new(base_l)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(base_l);
+            if is_prompt_excluded(&prompt_lower, &rel_l, base_l, stem_l) {
+                return false;
+            }
+            let mentioned = prompt_lower.contains(&rel_l) || prompt_lower.contains(base_l);
+            let is_spec_like = is_spec_file(base_l);
+            if mentioned || is_spec_like {
+                return true;
+            }
+            // Only auto-inherit non-spec source/test files when the prompt shows
+            // lexical overlap with the file's stem or directory components.
+            path_overlaps_prompt(&rel_l, &prompt_words)
+        });
         items.sort_by(|a, b| {
             let score = |f: &CachedFile| -> (u8, u64) {
                 let rel_l = f.rel_path.to_ascii_lowercase();
@@ -416,20 +439,9 @@ impl ContextBroker {
                     .and_then(|s| s.to_str())
                     .unwrap_or(&rel_l);
                 let mentioned = prompt_lower.contains(&rel_l) || prompt_lower.contains(base_l);
-                let is_spec_like = matches!(
-                    base_l,
-                    "spec.md"
-                        | "readme.md"
-                        | "architecture.md"
-                        | "design.md"
-                        | "package.json"
-                        | "cargo.toml"
-                        | "pyproject.toml"
-                        | "tsconfig.json"
-                ) || base_l.ends_with(".md");
                 let tier = if mentioned {
                     3
-                } else if is_spec_like {
+                } else if is_spec_file(base_l) {
                     2
                 } else {
                     1
@@ -440,6 +452,107 @@ impl ContextBroker {
         });
         items
     }
+}
+
+fn is_spec_file(base_l: &str) -> bool {
+    matches!(
+        base_l,
+        "spec.md"
+            | "readme.md"
+            | "handbook.md"
+            | "architecture.md"
+            | "design.md"
+            | "package.json"
+            | "cargo.toml"
+            | "pyproject.toml"
+            | "tsconfig.json"
+    ) || base_l.ends_with(".md")
+}
+
+fn extract_prompt_words(prompt_lower: &str) -> BTreeSet<String> {
+    prompt_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn path_overlaps_prompt(rel_l: &str, prompt_words: &BTreeSet<String>) -> bool {
+    for part in rel_l.split(['/', '_', '-', '.']) {
+        if part.len() < 3
+            || matches!(
+                part,
+                "src"
+                    | "lib"
+                    | "mod"
+                    | "main"
+                    | "init"
+                    | "docs"
+                    | "doc"
+                    | "txt"
+                    | "json"
+                    | "yaml"
+                    | "yml"
+                    | "toml"
+            )
+        {
+            continue;
+        }
+        if prompt_words.contains(part) {
+            return true;
+        }
+        if let Some(singular) = part.strip_suffix('s')
+            && singular.len() >= 3
+            && prompt_words.contains(singular)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect explicit negative scope instructions such as "do not inspect logs",
+/// "ignore logs", "skip tests", or "don't touch foo.md" so `auto_context` does
+/// not inject excluded parent reads.
+fn is_prompt_excluded(prompt_lower: &str, rel_l: &str, base_l: &str, stem_l: &str) -> bool {
+    const NEGATORS: &[&str] = &[
+        "do not ",
+        "don't ",
+        "never ",
+        "skip ",
+        "ignore ",
+        "exclude ",
+        "without ",
+        "no need to ",
+    ];
+    let mut keys = Vec::with_capacity(4);
+    keys.push(rel_l);
+    keys.push(base_l);
+    if stem_l.len() >= 3 {
+        keys.push(stem_l);
+    }
+    if let Some(singular) = stem_l.strip_suffix('s')
+        && singular.len() >= 3
+    {
+        keys.push(singular);
+    }
+    for sentence in prompt_lower.split(['.', ';', '\n']) {
+        let s = sentence.trim();
+        for neg in NEGATORS {
+            if let Some(pos) = s.find(neg) {
+                let tail = &s[pos + neg.len()..];
+                let window: String = tail.chars().take(64).collect();
+                if keys.iter().any(|k| {
+                    window
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '/')
+                        .any(|tok| tok == *k || tok == format!("{k}s"))
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,6 +944,53 @@ mod tests {
         assert!(
             opt_out.prompt.find("HANDBOOK_RULES").unwrap()
                 < opt_out.prompt.find("ALPHA_ONLY").unwrap()
+        );
+    }
+
+    #[test]
+    fn auto_context_skips_excluded_and_unrelated_files_and_warns_not_to_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("docs")).unwrap();
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::write(ws.join("docs/HANDBOOK.md"), "handbook body\n").unwrap();
+        std::fs::write(ws.join("docs/LOGS.md"), "logs body\n").unwrap();
+        std::fs::write(ws.join("tests/test_smoke.py"), "smoke test body\n").unwrap();
+
+        let broker = ContextBroker::new();
+        for rel in ["docs/HANDBOOK.md", "docs/LOGS.md", "tests/test_smoke.py"] {
+            let bytes = std::fs::read(ws.join(rel)).unwrap();
+            broker.record_read(ws, &ws.join(rel), &bytes);
+        }
+
+        let capsule = broker.compose_subagent_prompt(
+            "Read handbook and decision docs. Do not inspect logs as not necessary.",
+            &[],
+            &[],
+            true,
+            None,
+            &[],
+            ws,
+            ws,
+            false,
+        );
+        assert!(capsule.prompt.contains("do not re-read or cat"));
+        assert!(
+            capsule
+                .inherited_files
+                .contains(&"docs/HANDBOOK.md".to_owned())
+        );
+        assert!(
+            !capsule.inherited_files.contains(&"docs/LOGS.md".to_owned()),
+            "explicitly excluded logs doc must not be auto-inherited: {:?}",
+            capsule.inherited_files
+        );
+        assert!(
+            !capsule
+                .inherited_files
+                .contains(&"tests/test_smoke.py".to_owned()),
+            "unrelated test file must not be auto-inherited: {:?}",
+            capsule.inherited_files
         );
     }
 }

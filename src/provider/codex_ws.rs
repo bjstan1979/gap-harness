@@ -87,6 +87,7 @@ struct CachedWsEntry {
     created_at: Instant,
     last_used_at: Instant,
     continuation: Option<WsContinuation>,
+    cache_route_id: Option<String>,
 }
 
 impl CachedWsEntry {
@@ -100,6 +101,10 @@ impl CachedWsEntry {
 struct WsPoolInner {
     /// Checked-in idle sockets keyed by `(session_id, account_id)`.
     idle: HashMap<(String, String), CachedWsEntry>,
+    /// Stateless warm sockets recycled from finished subagents or pre-dialed
+    /// during sibling warmup, keyed by `(account_id, cache_route_id)` so L7
+    /// `session-id` KV-cache shard affinity is preserved.
+    warm_idle: HashMap<(String, String), Vec<CachedWsEntry>>,
     /// Sessions currently checked out (concurrent streams open an ephemeral socket).
     busy: HashSet<(String, String)>,
     /// Sessions that failed WebSocket before first event and should use SSE.
@@ -178,14 +183,33 @@ impl CodexWsPool {
         }
     }
 
-    fn checkout(&self, key: &(String, String)) -> (Option<CachedWsEntry>, Option<WsSlotGuard>) {
+    fn checkout(
+        &self,
+        key: &(String, String),
+        cache_route_id: Option<&str>,
+    ) -> (Option<CachedWsEntry>, Option<WsSlotGuard>) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.busy.contains(key) {
             // Concurrent stream on the same session: use an ephemeral socket.
             return (None, None);
         }
         g.busy.insert(key.clone());
-        let entry = g.idle.remove(key).filter(|e| !e.is_expired());
+        let entry = g.idle.remove(key).filter(|e| !e.is_expired()).or_else(|| {
+            let route = cache_route_id?;
+            let warm_key = (key.1.clone(), route.to_owned());
+            let bucket = g.warm_idle.get_mut(&warm_key)?;
+            let mut chosen = None;
+            while let Some(candidate) = bucket.pop() {
+                if !candidate.is_expired() {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            if bucket.is_empty() {
+                g.warm_idle.remove(&warm_key);
+            }
+            chosen
+        });
         (
             entry,
             Some(WsSlotGuard {
@@ -193,6 +217,81 @@ impl CodexWsPool {
                 key: Some(key.clone()),
             }),
         )
+    }
+
+    /// Recycle a completed subagent's warm WebSocket (dropping its turn
+    /// continuation) so future sibling/next-wave subagents on the same
+    /// `(account_id, cache_route_id)` reuse the TLS+WS connection with 0ms dial.
+    pub(super) fn release_session(&self, session_key: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(String, String)> = g
+            .idle
+            .keys()
+            .filter(|(sid, _)| sid == session_key)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(mut entry) = g.idle.remove(&key)
+                && !entry.is_expired()
+                && let Some(route) = entry.cache_route_id.clone()
+            {
+                entry.continuation = None;
+                entry.last_used_at = Instant::now();
+                Self::insert_warm(&mut g, (key.1, route), entry);
+            }
+        }
+    }
+
+    fn insert_warm(g: &mut WsPoolInner, warm_key: (String, String), entry: CachedWsEntry) {
+        const MAX_PER_ROUTE: usize = 8;
+        const MAX_TOTAL_WARM: usize = 32;
+        g.warm_idle.retain(|_, v| {
+            v.retain(|e| !e.is_expired());
+            !v.is_empty()
+        });
+        let total: usize = g.warm_idle.values().map(Vec::len).sum();
+        if total >= MAX_TOTAL_WARM {
+            return;
+        }
+        let bucket = g.warm_idle.entry(warm_key).or_default();
+        if bucket.len() < MAX_PER_ROUTE {
+            bucket.push(entry);
+        }
+    }
+
+    /// Best-effort background TCP+TLS+WS pre-dial for an upcoming sibling wave.
+    pub(super) async fn prewarm(
+        &self,
+        ws_url: &str,
+        headers: &HeaderMap,
+        account_id: &str,
+        cache_route_id: &str,
+    ) {
+        if !self.should_try_ws(None) {
+            return;
+        }
+        let warm_key = (account_id.to_owned(), cache_route_id.to_owned());
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(bucket) = g.warm_idle.get_mut(&warm_key) {
+                bucket.retain(|e| !e.is_expired());
+                if bucket.len() >= 4 {
+                    return;
+                }
+            }
+        }
+        if let Ok(stream) = connect_ws(ws_url, headers).await {
+            let now = Instant::now();
+            let entry = CachedWsEntry {
+                stream,
+                created_at: now,
+                last_used_at: now,
+                continuation: None,
+                cache_route_id: Some(cache_route_id.to_owned()),
+            };
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::insert_warm(&mut g, warm_key, entry);
+        }
     }
 }
 
@@ -458,6 +557,7 @@ pub(super) struct WsStreamRequest<'a> {
     pub model: &'a str,
     pub full_body: &'a Value,
     pub session_key: Option<&'a str>,
+    pub cache_route_id: Option<&'a str>,
     pub account_id: &'a str,
 }
 
@@ -475,7 +575,7 @@ impl CodexWsPool {
 
         loop {
             let (cached_entry, mut slot_guard) = match &cache_key {
-                Some(k) => self.checkout(k),
+                Some(k) => self.checkout(k, req.cache_route_id),
                 None => (None, None),
             };
             let reused = cached_entry.is_some();
@@ -488,6 +588,7 @@ impl CodexWsPool {
                         created_at: Instant::now(),
                         last_used_at: Instant::now(),
                         continuation: None,
+                        cache_route_id: req.cache_route_id.map(str::to_owned),
                     },
                     Err(err) => {
                         drop(slot_guard.take());
@@ -772,6 +873,7 @@ mod tests {
                 model: "gpt-6.2-sol",
                 full_body: &body1,
                 session_key: Some("sess-ws-test"),
+                cache_route_id: None,
                 account_id: "acct-1",
             },
             &tx1,
@@ -835,6 +937,7 @@ mod tests {
                 model: "gpt-6.2-sol",
                 full_body: &body2,
                 session_key: Some("sess-ws-test"),
+                cache_route_id: None,
                 account_id: "acct-1",
             },
             &tx2,
@@ -866,17 +969,17 @@ mod tests {
         let pool = CodexWsPool::new();
         let key = ("sess-cancel".to_owned(), "acct-1".to_owned());
 
-        let (entry1, guard1) = pool.checkout(&key);
+        let (entry1, guard1) = pool.checkout(&key, None);
         assert!(entry1.is_none());
         assert!(guard1.is_some());
 
         // While guard1 is alive, concurrent checkout cannot own the slot.
-        let (_, guard2) = pool.checkout(&key);
+        let (_, guard2) = pool.checkout(&key, None);
         assert!(guard2.is_none());
 
         // Dropping guard1 (e.g. cancelled stream future) immediately frees busy.
         drop(guard1);
-        let (_, guard3) = pool.checkout(&key);
+        let (_, guard3) = pool.checkout(&key, None);
         assert!(guard3.is_some());
     }
 
@@ -914,6 +1017,7 @@ mod tests {
                     model: "gpt-6.2-sol",
                     full_body: &body,
                     session_key: Some("sess-drop"),
+                    cache_route_id: None,
                     account_id: "acct-1",
                 },
                 &tx,
@@ -928,10 +1032,95 @@ mod tests {
         }
 
         let key = ("sess-drop".to_owned(), "acct-1".to_owned());
-        let (_, guard) = pool.checkout(&key);
+        let (_, guard) = pool.checkout(&key, None);
         assert!(
             guard.is_some(),
             "busy slot must be released when stream future is dropped"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn released_subagent_ws_is_reused_by_next_sibling_on_same_route() {
+        use tokio_tungstenite::accept_async;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Only ONE TCP connection should ever be accepted for two distinct subagent sessions.
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            for (idx, resp_id) in ["resp_sub_1", "resp_sub_2"].into_iter().enumerate() {
+                let raw = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let frame: Value = serde_json::from_str(&raw).unwrap();
+                assert!(
+                    frame.get("previous_response_id").is_none(),
+                    "recycled socket must clear continuation on turn {idx}"
+                );
+                let completed = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": resp_id,
+                        "status": "completed",
+                        "output": [{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+                        "usage": {"input_tokens": 10, "output_tokens": 2}
+                    }
+                });
+                ws.send(WsMessage::Text(completed.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let pool = CodexWsPool::new();
+        let ws_url = format!("ws://{addr}/codex/responses");
+        let headers = HeaderMap::new();
+        let body = json!({
+            "model": "gpt-6.1-terra",
+            "store": false,
+            "stream": true,
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+        });
+
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (res1, conns1) = crate::provider::timing::measure(pool.stream(
+            WsStreamRequest {
+                ws_url: &ws_url,
+                headers: &headers,
+                model: "gpt-6.1-terra",
+                full_body: &body,
+                session_key: Some("sub-1"),
+                cache_route_id: Some("parent-worker"),
+                account_id: "acct-1",
+            },
+            &tx1,
+        ))
+        .await;
+        assert!(matches!(res1.unwrap(), WsStreamOutcome::Completed));
+        assert_eq!(conns1.len(), 1);
+
+        // Release sub-1's finished socket back to the warm pool for the same route.
+        pool.release_session("sub-1");
+
+        // Subagent 2 checks out the recycled warm socket with 0 new TCP/TLS dials.
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (res2, conns2) = crate::provider::timing::measure(pool.stream(
+            WsStreamRequest {
+                ws_url: &ws_url,
+                headers: &headers,
+                model: "gpt-6.1-terra",
+                full_body: &body,
+                session_key: Some("sub-2"),
+                cache_route_id: Some("parent-worker"),
+                account_id: "acct-1",
+            },
+            &tx2,
+        ))
+        .await;
+        assert!(matches!(res2.unwrap(), WsStreamOutcome::Completed));
+        assert!(
+            conns2.is_empty(),
+            "expected zero new connections when reusing warm subagent WS"
         );
         server.await.unwrap();
     }

@@ -603,6 +603,9 @@ impl PreparedCall {
                     None => None,
                 };
                 let raw_targets: Vec<String> = if let Some(patch_text) = args["patch"].as_str() {
+                    if crate::agent::edit::patch::has_apply_file(patch_text) {
+                        return Access::Unknown;
+                    }
                     crate::agent::edit::patch::extract_paths(patch_text)
                         .into_iter()
                         .map(str::to_owned)
@@ -1825,6 +1828,7 @@ impl AgentRuntime {
                                 }
                                 results.push(outcome.result.clone());
                             }
+                            subagent::trim_batch_outlines(&mut results);
                             let has_error =
                                 verify_failed || results.iter().any(subagent::result_is_error);
                             let content = serde_json::to_string_pretty(&serde_json::json!({
@@ -1859,8 +1863,9 @@ impl AgentRuntime {
                                 verification = Some(v_json);
                                 verify_failed |= v_err;
                             }
-                            let results: Vec<Value> =
+                            let mut results: Vec<Value> =
                                 outcomes.into_iter().map(|o| o.result).collect();
+                            subagent::trim_batch_outlines(&mut results);
                             let has_error =
                                 verify_failed || results.iter().any(subagent::result_is_error);
                             let content = if results.len() == 1 && verification.is_none() {

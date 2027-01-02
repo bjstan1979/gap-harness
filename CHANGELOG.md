@@ -9,6 +9,10 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 
 ### Added
 
+- Support `*** Apply Patch File: <path>` in Codex Lark `edit` patches to apply
+  locally generated `.patch` files or JSON `{path, before, after}` manifests
+  atomically inside the workspace without retranscribing bulk or generated
+  outputs through model tokens.
 - Apply locally generated changes with `edit.patchFile` (1..20 workspace targets,
   with concurrent waves for disjoint patch batches) and import generated reports
   into new files with `write.sourceFile`. Both support per-file undo.
@@ -56,6 +60,18 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 
 ### Fixed
 
+- Compact successful multi-file and large single-file Lark `edit` patch receipts
+  just like JSON batch edits, keeping full diffs recoverable via `history_ref`
+  and preserving verification output and warnings verbatim.
+- Enforce configured subagent concurrency caps and event-driven sibling warmup
+  on `subagent(action="start")` batches (matching `action="run"`), pre-dial and
+  recycle route-affined Codex WebSocket connections across subagents, suppress
+  unchanged declaration outlines, cap batch-wide subagent outline payload size,
+  and guide 0-token turn completion when awaiting background workers.
+- Tighten `auto_context` subagent inheritance to skip explicitly excluded or
+  unrelated files and remind subagents not to re-read preloaded files; align
+  root system prompt edit guidance with the active wire edit format (Lark patch
+  vs JSON edit) and encourage same-turn `*** Verify:` checks.
 - Removed `mcp_search` from read-only `explore` subagents (which do not have
   `mcp_call`) while keeping `web_search`/`web_fetch` available to explore
   subagents and `mcp_search`/`mcp_call` available to `worker` subagents when

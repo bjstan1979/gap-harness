@@ -1,8 +1,9 @@
 //! Native in-process concurrent, async, and Critical-Path DAG subagent execution (`subagent` tool).
 //!
 //! Spawns lightweight child `AgentRuntime` instances directly inside the parent's
-//! Tokio runtime, sharing the parent's `ProviderClient` HTTP/2 connection pool
-//! (0ms startup, zero TLS re-handshake, zero auth reload):
+//! Tokio runtime, sharing the parent's `ProviderClient` HTTP/2 connection pool and
+//! Codex WebSocket warm pool (0ms process startup, zero auth reload, route-affined
+//! WS socket reuse and background pre-dial during sibling warmup):
 //! - `action = "run"` (default): synchronous concurrent fan-out or multi-stage DAG (1..12 units,
 //!   bounded concurrency tuned to upstream scaling curve).
 //! - `action = "start"`: non-blocking async spawn registered in `ChannelHub`; returns
@@ -47,7 +48,9 @@ pub(crate) const DEFAULT_EXPLORE_MAX_CALLS: u64 = 90;
 pub(crate) const DEFAULT_WORKER_MAX_CALLS: u64 = 150;
 pub(crate) const MAX_SUBAGENT_CALLS: u64 = 300;
 const MAX_OUTLINE_FILES: usize = 8;
-const MAX_OUTLINE_TOTAL_CHARS: usize = 3_200;
+const MAX_OUTLINE_TOTAL_CHARS: usize = 2_400;
+const MAX_BATCH_OUTLINE_FILES: usize = 8;
+const MAX_BATCH_OUTLINE_CHARS: usize = 2_400;
 
 /// Serializes `git merge` + `git worktree remove` on the parent repository so
 /// parallel workers never collide on `.git/index.lock`.
@@ -631,8 +634,10 @@ fn select_reasoning_effort(
     }
 }
 
-/// Short bounded stagger before releasing sibling subagents 2..N in an initial
-/// wave so sibling #1 lands first and warms the shared prompt-cache prefix.
+/// Short bounded warmup cap before releasing sibling subagents 2..N in an
+/// initial wave so sibling #1 lands first and warms the shared prompt-cache
+/// prefix. Siblings are released immediately once sibling #1 receives its first
+/// server event, or when this cap elapses.
 fn sibling_warmup_stagger(initial_ready: usize, env_ms: Option<&str>) -> std::time::Duration {
     if initial_ready <= 1 {
         return std::time::Duration::ZERO;
@@ -641,11 +646,81 @@ fn sibling_warmup_stagger(initial_ready: usize, env_ms: Option<&str>) -> std::ti
         Some(raw) => match raw.parse::<u64>() {
             Ok(0) => 0,
             Ok(v) => v.min(5_000),
-            Err(_) => 1_500,
+            Err(_) => 2_500,
         },
-        None => 1_500,
+        None => 2_500,
     };
     std::time::Duration::from_millis(ms)
+}
+
+/// Event-driven sibling warmup latch. Sibling #0 calls `signal()` on its first
+/// model response event (or on drop via `WarmupSignalGuard` so waiters never hang).
+#[derive(Clone)]
+struct SiblingWarmupGate {
+    tx: watch::Sender<bool>,
+    rx: watch::Receiver<bool>,
+}
+
+impl SiblingWarmupGate {
+    fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self { tx, rx }
+    }
+
+    fn signal(&self) {
+        let _ = self.tx.send_if_modified(|ready| {
+            if *ready {
+                false
+            } else {
+                *ready = true;
+                true
+            }
+        });
+    }
+
+    async fn wait(&self, cap: std::time::Duration, cancel: &mut watch::Receiver<bool>) {
+        if cap.is_zero() || *self.rx.borrow() || *cancel.borrow() {
+            return;
+        }
+        let mut rx = self.rx.clone();
+        let wait_ready = async {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            _ = wait_ready => {}
+            _ = tokio::time::sleep(cap) => {}
+            _ = cancel.changed() => {}
+        }
+    }
+}
+
+struct WarmupSignalGuard(Option<SiblingWarmupGate>);
+
+impl WarmupSignalGuard {
+    fn signal(&mut self) {
+        if let Some(gate) = self.0.take() {
+            gate.signal();
+        }
+    }
+}
+
+impl Drop for WarmupSignalGuard {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+fn subagent_cache_route_id(parent_session_id: &str, mode: SubagentMode) -> String {
+    let mode_tag = match mode {
+        SubagentMode::Explore => "explore",
+        SubagentMode::Worker => "worker",
+        SubagentMode::Root => "root",
+    };
+    format!("{parent_session_id}-{mode_tag}")
 }
 
 fn sanitize_branch_part(raw: &str) -> String {
@@ -792,9 +867,47 @@ fn create_worktree(
     })
 }
 
-fn collect_changed_outlines(worktree_path: &Path, changed_files: &[String]) -> Option<Value> {
+fn normalized_outline_signatures(outline: &str) -> Vec<&str> {
+    outline
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(
+                trimmed
+                    .split_once(" | ")
+                    .map(|(_, decl)| decl.trim())
+                    .unwrap_or(trimmed),
+            )
+        })
+        .collect()
+}
+
+fn outline_unchanged_from_git(root: &Path, base_ref: &str, rel: &str, current: &str) -> bool {
+    let spec = format!("{base_ref}:{rel}");
+    let Ok(out) = git_command(root).args(["show", &spec]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let Ok(old_text) = std::str::from_utf8(&out.stdout) else {
+        return false;
+    };
+    let old_outline = crate::agent::fs_tools::extract_outline(old_text, Path::new(rel));
+    normalized_outline_signatures(&old_outline) == normalized_outline_signatures(current)
+}
+
+fn collect_changed_outlines(
+    worktree_path: &Path,
+    changed_files: &[String],
+    base_ref: Option<&str>,
+) -> Option<Value> {
     let mut map = serde_json::Map::new();
     let mut total_chars = 0usize;
+    let git_ref = base_ref.or_else(|| worktree_path.join(".git").exists().then_some("HEAD"));
     for rel in changed_files.iter().take(MAX_OUTLINE_FILES) {
         if total_chars >= MAX_OUTLINE_TOTAL_CHARS {
             break;
@@ -802,6 +915,11 @@ fn collect_changed_outlines(worktree_path: &Path, changed_files: &[String]) -> O
         let Some(outline) = changed_file_outline(&worktree_path.join(rel)) else {
             continue;
         };
+        if let Some(base) = git_ref
+            && outline_unchanged_from_git(worktree_path, base, rel, &outline)
+        {
+            continue;
+        }
         let clipped = crate::agent::shell::truncate_middle(
             outline.trim(),
             (MAX_OUTLINE_TOTAL_CHARS - total_chars).min(800),
@@ -813,6 +931,54 @@ fn collect_changed_outlines(worktree_path: &Path, changed_files: &[String]) -> O
         None
     } else {
         Some(Value::Object(map))
+    }
+}
+
+/// Enforces a batch-wide outline budget across collected worker results so
+/// multi-worker `wait`/`run` payloads never flood the parent context with
+/// redundant symbol tables.
+pub(crate) fn trim_batch_outlines(results: &mut [Value]) {
+    let mut total_files = 0usize;
+    let mut total_chars = 0usize;
+    for res in results.iter_mut() {
+        let Some(Value::Object(map)) = res.get_mut("outlines") else {
+            continue;
+        };
+        let mut kept = serde_json::Map::new();
+        for (path, val) in map.iter() {
+            if total_files >= MAX_BATCH_OUTLINE_FILES || total_chars >= MAX_BATCH_OUTLINE_CHARS {
+                break;
+            }
+            let Some(text) = val.as_str() else {
+                continue;
+            };
+            let rem = MAX_BATCH_OUTLINE_CHARS - total_chars;
+            if rem < 80 {
+                break;
+            }
+            let target = rem.min(600);
+            let clipped = if text.chars().count() <= target {
+                text.to_owned()
+            } else {
+                // Account for the middle truncation marker so total stays strictly within budget.
+                let mut s =
+                    crate::agent::shell::truncate_middle(text, target.saturating_sub(48).max(40));
+                if s.chars().count() > rem {
+                    s = s.chars().take(rem).collect();
+                }
+                s
+            };
+            total_chars += clipped.chars().count();
+            total_files += 1;
+            kept.insert(path.clone(), Value::String(clipped));
+        }
+        if kept.is_empty() {
+            if let Some(obj) = res.as_object_mut() {
+                obj.remove("outlines");
+            }
+        } else {
+            *map = kept;
+        }
     }
 }
 
@@ -1030,7 +1196,7 @@ fn finalize_worktree(
         if !changed_files.is_empty() {
             info["changed_files"] = json!(changed_files);
         }
-        let outlines = collect_changed_outlines(&wt.path, &changed_files);
+        let outlines = collect_changed_outlines(&wt.path, &changed_files, Some(&wt.base_commit));
         ensure!(eligible(), "cancelled before merge handoff");
         let pending = (auto_merge && committed && changes.is_empty()).then(|| PendingMerge {
             worker_name: worker_name.into(),
@@ -1118,7 +1284,9 @@ async fn run_one_subagent(
     contract: Option<Value>,
     upstream: Vec<UpstreamArtifact>,
     shared_workspace_concurrent: bool,
+    warmup_signal: Option<SiblingWarmupGate>,
 ) -> AsyncWorkerOutcome {
+    let mut warmup_guard = WarmupSignalGuard(warmup_signal);
     let started = Instant::now();
     let mode_label = match spec.mode {
         SubagentMode::Explore => "explore",
@@ -1276,12 +1444,10 @@ async fn run_one_subagent(
             };
         }
     };
-    let mode_tag = match spec.mode {
-        SubagentMode::Explore => "explore",
-        SubagentMode::Worker => "worker",
-        SubagentMode::Root => "root",
-    };
-    child.prompt_cache_key = Some(format!("{}-{mode_tag}", parent.parent_session_id));
+    child.prompt_cache_key = Some(subagent_cache_route_id(
+        &parent.parent_session_id,
+        spec.mode,
+    ));
     child.constraints = parent.constraints.clone();
     child.mcp_servers = std::sync::Arc::clone(&parent.mcp_servers);
     child.context_window = if model == parent.parent_model {
@@ -1350,6 +1516,7 @@ async fn run_one_subagent(
     let label_for_child = spec.label.clone();
     let mode_for_child = mode_label.clone();
     let model_for_child = model.clone();
+    let mut collector_warmup = WarmupSignalGuard(warmup_guard.0.take());
     let usage_collector = tokio::spawn(async move {
         #[derive(PartialEq, Eq)]
         enum Phase {
@@ -1382,23 +1549,33 @@ async fn run_one_subagent(
         };
         while let Some(ev) = ev_rx.recv().await {
             match ev {
+                AgentEvent::ExecutionTiming {
+                    phase: "model_ttft",
+                    ..
+                } => {
+                    collector_warmup.signal();
+                }
                 AgentEvent::Usage { usage, .. } => {
+                    collector_warmup.signal();
                     total.add(&usage);
                     requests += 1;
                 }
                 AgentEvent::ThinkingDelta(_) => {
+                    collector_warmup.signal();
                     if phase != Phase::Thinking {
                         phase = Phase::Thinking;
                         emit_child("thinking…".into(), tool_calls, None);
                     }
                 }
                 AgentEvent::TextDelta(_) => {
+                    collector_warmup.signal();
                     if phase != Phase::Writing {
                         phase = Phase::Writing;
                         emit_child("writing response…".into(), tool_calls, None);
                     }
                 }
                 AgentEvent::ToolCallStart { name, args, .. } => {
+                    collector_warmup.signal();
                     phase = Phase::Tool;
                     let action = format_subagent_tool_action(&name, &args);
                     if let Some(ref wid) = worker_id {
@@ -1465,6 +1642,9 @@ async fn run_one_subagent(
 
     let run_res =
         Box::pin(child.run_turn(&parent.provider, final_prompt, ev_tx, cancel_rx.clone())).await;
+    parent
+        .provider
+        .release_session_ws(&child.session.session_id);
     let (usage, requests, tool_calls, last_error) = usage_collector
         .await
         .unwrap_or_else(|_| (Usage::default(), 0, 0, None));
@@ -1553,7 +1733,7 @@ async fn run_one_subagent(
         }
         None => {
             let outs = if !direct_modified.is_empty() {
-                collect_changed_outlines(&base_cwd, &direct_modified)
+                collect_changed_outlines(&base_cwd, &direct_modified, None)
             } else {
                 None
             };
@@ -1561,7 +1741,7 @@ async fn run_one_subagent(
         }
     };
     if outlines.is_none() && !spec.produces.is_empty() {
-        outlines = collect_changed_outlines(&run_cwd, &spec.produces);
+        outlines = collect_changed_outlines(&run_cwd, &spec.produces, None);
     }
     let elapsed_s = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
 
@@ -1846,6 +2026,7 @@ fn run_one_subagent_boxed(
     contract: Option<Value>,
     upstream: Vec<UpstreamArtifact>,
     shared_workspace_concurrent: bool,
+    warmup_signal: Option<SiblingWarmupGate>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AsyncWorkerOutcome> + Send>> {
     Box::pin(run_one_subagent(
         spec,
@@ -1857,6 +2038,7 @@ fn run_one_subagent_boxed(
         contract,
         upstream,
         shared_workspace_concurrent,
+        warmup_signal,
     ))
 }
 
@@ -1998,6 +2180,7 @@ async fn execute_batch_graph(
         ready.len().min(max_conc),
         std::env::var("GAP_SUBAGENT_STAGGER_MS").ok().as_deref(),
     );
+    let warmup_gate = (!initial_stagger.is_zero()).then(SiblingWarmupGate::new);
     let mut initial_spawned = 0usize;
     let spawn_ready = |ready: &mut Vec<usize>,
                        join_set: &mut JoinSet<(usize, AsyncWorkerOutcome)>,
@@ -2018,20 +2201,22 @@ async fn execute_batch_graph(
             let mut cancel = cancel_rx.clone();
             let contract = batch.contract.clone();
             let ui_id = ui_ids[idx].clone();
-            let warmup_delay = if initial_wave && *initial_spawned > 0 {
-                initial_stagger
-            } else {
-                std::time::Duration::ZERO
-            };
+            let is_warmup_leader = initial_wave && *initial_spawned == 0;
+            let wait_for_warmup = initial_wave && *initial_spawned > 0;
+            let gate = warmup_gate.clone();
             if initial_wave {
                 *initial_spawned += 1;
             }
             join_set.spawn(async move {
-                if !warmup_delay.is_zero() && !*cancel.borrow() {
-                    tokio::select! {
-                        _ = tokio::time::sleep(warmup_delay) => {}
-                        _ = cancel.changed() => {}
-                    }
+                let signal_gate = if is_warmup_leader { gate.clone() } else { None };
+                if wait_for_warmup
+                    && let Some(ref g) = gate
+                    && !*cancel.borrow()
+                {
+                    let route = subagent_cache_route_id(&parent_clone.parent_session_id, spec.mode);
+                    let prewarm = parent_clone.provider.prewarm_ws(&route);
+                    let wait = g.wait(initial_stagger, &mut cancel);
+                    tokio::join!(prewarm, wait);
                 }
                 let outcome = run_one_subagent_boxed(
                     spec,
@@ -2043,6 +2228,7 @@ async fn execute_batch_graph(
                     contract,
                     upstream,
                     shared_workspace_concurrent,
+                    signal_gate,
                 )
                 .await;
                 (idx, outcome)
@@ -2538,24 +2724,65 @@ pub async fn execute(
             if let Some(gid) = group_id.clone() {
                 parent.channels.register_worker_group(gid, member_ids);
             }
-            for (id, spec, worker_cancel) in planned {
+            let max_conc = crate::config::ExecutionConfig::from_env().concurrency;
+            let conc_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(max_conc));
+            let initial_stagger = sibling_warmup_stagger(
+                planned.len().min(max_conc),
+                std::env::var("GAP_SUBAGENT_STAGGER_MS").ok().as_deref(),
+            );
+            let warmup_gate = (!initial_stagger.is_zero()).then(SiblingWarmupGate::new);
+            for (spawn_idx, (id, spec, mut worker_cancel)) in planned.into_iter().enumerate() {
                 let cwd_buf = cwd.to_path_buf();
                 let parent_clone = parent.clone();
                 let id_for_task = id.clone();
                 let contract_clone = contract.clone();
+                let sem = std::sync::Arc::clone(&conc_sem);
+                let gate = warmup_gate.clone();
+                let is_warmup_leader = spawn_idx == 0;
+                let wait_for_warmup = spawn_idx > 0 && spawn_idx < max_conc;
                 tokio::spawn(async move {
-                    let outcome = run_one_subagent_boxed(
-                        spec,
-                        cwd_buf,
-                        parent_clone.clone(),
-                        worker_cancel,
-                        Some(id_for_task.clone()),
-                        id_for_task.clone(),
-                        contract_clone,
-                        Vec::new(),
-                        true,
-                    )
-                    .await;
+                    let signal_gate = if is_warmup_leader { gate.clone() } else { None };
+                    if wait_for_warmup
+                        && let Some(ref g) = gate
+                        && !*worker_cancel.borrow()
+                    {
+                        let route =
+                            subagent_cache_route_id(&parent_clone.parent_session_id, spec.mode);
+                        let prewarm = parent_clone.provider.prewarm_ws(&route);
+                        let wait = g.wait(initial_stagger, &mut worker_cancel);
+                        tokio::join!(prewarm, wait);
+                    }
+                    let permit = tokio::select! {
+                        p = sem.acquire_owned() => p.ok(),
+                        _ = worker_cancel.changed() => None,
+                    };
+                    let outcome = if permit.is_none() || *worker_cancel.borrow() {
+                        AsyncWorkerOutcome {
+                            result: json!({
+                                "name": spec.label,
+                                "status": "cancelled",
+                                "error": "cancelled",
+                            }),
+                            pending_merge: None,
+                            pending_verify: None,
+                            elapsed_s: 0.0,
+                        }
+                    } else {
+                        run_one_subagent_boxed(
+                            spec,
+                            cwd_buf,
+                            parent_clone.clone(),
+                            worker_cancel,
+                            Some(id_for_task.clone()),
+                            id_for_task.clone(),
+                            contract_clone,
+                            Vec::new(),
+                            true,
+                            signal_gate,
+                        )
+                        .await
+                    };
+                    drop(permit);
                     parent_clone.channels.complete_worker(&id_for_task, outcome);
                 });
             }
@@ -2573,7 +2800,7 @@ pub async fn execute(
             let mut payload = json!({
                 "status": "started",
                 "workers": started,
-                "hint": "Continue non-overlapping work now; completions coalesce in <channels>, then collect once with subagent(action='wait').",
+                "hint": "Continue non-overlapping work now; if no independent work remains, end your turn with no tool calls to wait at 0 tokens (completions auto-merge and wake you automatically), or call subagent(action='wait') only if you must block mid-turn.",
             });
             if let Some(gid) = group_id {
                 payload["group_id"] = json!(gid);
@@ -2586,7 +2813,8 @@ pub async fn execute(
                     outcomes,
                     still_running,
                 } => {
-                    let results: Vec<_> = outcomes.into_iter().map(|o| o.result).collect();
+                    let mut results: Vec<_> = outcomes.into_iter().map(|o| o.result).collect();
+                    trim_batch_outlines(&mut results);
                     json!({"collected": results.len(), "still_running": still_running, "results": results})
                 }
                 ParentSubagentActionResult::Run {
@@ -2595,6 +2823,7 @@ pub async fn execute(
                     ..
                 } => {
                     let mut results: Vec<_> = outcomes.into_iter().map(|o| o.result).collect();
+                    trim_batch_outlines(&mut results);
                     if results.len() == 1 && verification.is_none() {
                         results.pop().expect("one outcome")
                     } else {
@@ -2794,7 +3023,7 @@ mod tests {
         assert_eq!(sibling_warmup_stagger(1, None), std::time::Duration::ZERO);
         assert_eq!(
             sibling_warmup_stagger(3, None),
-            std::time::Duration::from_millis(1_500)
+            std::time::Duration::from_millis(2_500)
         );
         assert_eq!(
             sibling_warmup_stagger(3, Some("0")),
@@ -2808,6 +3037,79 @@ mod tests {
             sibling_warmup_stagger(3, Some("99999")),
             std::time::Duration::from_millis(5_000)
         );
+    }
+
+    #[tokio::test]
+    async fn sibling_warmup_gate_releases_immediately_on_signal_or_drop() {
+        let gate = SiblingWarmupGate::new();
+        let (_tx, mut cancel) = watch::channel(false);
+        let waiter = gate.clone();
+        let started = Instant::now();
+        let h = tokio::spawn(async move {
+            waiter
+                .wait(std::time::Duration::from_secs(5), &mut cancel)
+                .await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        gate.signal();
+        h.await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "signaled gate must release immediately without sleeping for the cap"
+        );
+
+        let gate2 = SiblingWarmupGate::new();
+        let (_tx2, mut cancel2) = watch::channel(false);
+        let waiter2 = gate2.clone();
+        let guard = WarmupSignalGuard(Some(gate2));
+        let started2 = Instant::now();
+        let h2 = tokio::spawn(async move {
+            waiter2
+                .wait(std::time::Duration::from_secs(5), &mut cancel2)
+                .await;
+        });
+        drop(guard);
+        h2.await.unwrap();
+        assert!(started2.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn trim_batch_outlines_caps_files_and_total_chars_across_workers() {
+        let mut results: Vec<Value> = (0..5)
+            .map(|w| {
+                let mut map = serde_json::Map::new();
+                for f in 0..4 {
+                    map.insert(
+                        format!("w{w}_f{f}.py"),
+                        json!(format!("1 | def fn_{w}_{f}():\n{}", "x".repeat(300))),
+                    );
+                }
+                json!({ "name": format!("worker-{w}"), "outlines": Value::Object(map) })
+            })
+            .collect();
+        trim_batch_outlines(&mut results);
+        let total_files: usize = results
+            .iter()
+            .filter_map(|r| r.get("outlines").and_then(Value::as_object))
+            .map(|m| m.len())
+            .sum();
+        let total_chars: usize = results
+            .iter()
+            .filter_map(|r| r.get("outlines").and_then(Value::as_object))
+            .flat_map(|m| m.values())
+            .filter_map(Value::as_str)
+            .map(|s| s.chars().count())
+            .sum();
+        assert!(
+            total_files <= MAX_BATCH_OUTLINE_FILES,
+            "files={total_files}"
+        );
+        assert!(
+            total_chars <= MAX_BATCH_OUTLINE_CHARS,
+            "chars={total_chars}"
+        );
+        // Later workers whose budget was exhausted have `outlines` removed cleanly.
+        assert!(results[4].get("outlines").is_none());
     }
 
     #[test]

@@ -11,11 +11,13 @@ use std::sync::{Arc, Mutex};
 const BEGIN_PATCH: &str = "*** Begin Patch";
 const END_PATCH: &str = "*** End Patch";
 const VERIFY_PREFIX: &str = "*** Verify: ";
+const APPLY_FILE_PREFIX: &str = "*** Apply Patch File: ";
 const ADD_PREFIX: &str = "*** Add File: ";
 const DELETE_PREFIX: &str = "*** Delete File: ";
 const UPDATE_PREFIX: &str = "*** Update File: ";
 const MOVE_PREFIX: &str = "*** Move to: ";
 const EOF_MARKER: &str = "*** End of File";
+const MAX_PATCH_FILE_TARGETS: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedPatch {
@@ -25,6 +27,9 @@ pub(crate) struct ParsedPatch {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PatchHunk {
+    ApplyFile {
+        path: String,
+    },
     Add {
         path: String,
         content: String,
@@ -62,6 +67,15 @@ pub(crate) fn extract_paths(input: &str) -> Vec<&str> {
         }
     }
     out
+}
+
+pub(crate) fn has_apply_file(input: &str) -> bool {
+    input.lines().any(|raw| {
+        raw.strip_suffix('\r')
+            .unwrap_or(raw)
+            .trim()
+            .starts_with(APPLY_FILE_PREFIX)
+    })
 }
 
 fn validate_raw_path(path: &str) -> Result<()> {
@@ -106,7 +120,26 @@ pub(crate) fn parse_patch(input: &str) -> Result<ParsedPatch> {
             idx += 1;
             continue;
         }
-        if let Some(path) = header.strip_prefix(ADD_PREFIX) {
+        if let Some(path) = header.strip_prefix(APPLY_FILE_PREFIX) {
+            validate_raw_path(path)?;
+            ensure!(
+                hunks.is_empty(),
+                "'*** Apply Patch File:' cannot be combined with inline file hunks"
+            );
+            idx += 1;
+            while idx < end && lines[idx].trim().is_empty() {
+                idx += 1;
+            }
+            ensure!(
+                idx == end,
+                "'*** Apply Patch File:' cannot be combined with additional hunks (line {})",
+                idx + 1
+            );
+            hunks.push(PatchHunk::ApplyFile {
+                path: path.to_owned(),
+            });
+            break;
+        } else if let Some(path) = header.strip_prefix(ADD_PREFIX) {
             validate_raw_path(path)?;
             idx += 1;
             let mut body_lines = Vec::new();
@@ -237,7 +270,7 @@ pub(crate) fn parse_patch(input: &str) -> Result<ParsedPatch> {
             });
         } else {
             bail!(
-                "Invalid hunk header at line {}: {:?}. Expected '*** Add File:', '*** Update File:', or '*** Delete File:'",
+                "Invalid hunk header at line {}: {:?}. Expected '*** Apply Patch File:', '*** Add File:', '*** Update File:', or '*** Delete File:'",
                 idx + 1,
                 header
             );
@@ -249,7 +282,8 @@ pub(crate) fn parse_patch(input: &str) -> Result<ParsedPatch> {
 }
 
 fn is_hunk_header(trimmed: &str) -> bool {
-    trimmed.starts_with(ADD_PREFIX)
+    trimmed.starts_with(APPLY_FILE_PREFIX)
+        || trimmed.starts_with(ADD_PREFIX)
         || trimmed.starts_with(DELETE_PREFIX)
         || trimmed.starts_with(UPDATE_PREFIX)
         || trimmed == END_PATCH
@@ -479,26 +513,183 @@ pub(crate) fn apply_patch(
     undo: &Arc<Mutex<FileUndoStack>>,
 ) -> Result<String> {
     let parsed = parse_patch(patch_text)?;
+    if let [PatchHunk::ApplyFile { path }] = parsed.hunks.as_slice() {
+        return apply_patch_file(path, cwd, views, undo);
+    }
+    apply_parsed_hunks(&parsed.hunks, cwd, views, undo, false)
+}
 
+fn apply_patch_file(
+    raw_manifest: &str,
+    cwd: &Path,
+    views: &Arc<Mutex<FileViewTracker>>,
+    undo: &Arc<Mutex<FileUndoStack>>,
+) -> Result<String> {
+    let text = super::generated::load(cwd, raw_manifest)?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.starts_with(BEGIN_PATCH) {
+        let inner =
+            parse_patch(trimmed).with_context(|| format!("Parsing patch file '{raw_manifest}'"))?;
+        ensure!(
+            inner.verify.is_none(),
+            "Put '*** Verify:' on the outer edit call, not inside patch file '{raw_manifest}'"
+        );
+        ensure!(
+            !inner
+                .hunks
+                .iter()
+                .any(|h| matches!(h, PatchHunk::ApplyFile { .. })),
+            "Nested '*** Apply Patch File:' is not allowed in '{raw_manifest}'"
+        );
+        ensure!(
+            inner.hunks.len() <= MAX_PATCH_FILE_TARGETS,
+            "Patch file '{raw_manifest}' has {} file hunks (max {MAX_PATCH_FILE_TARGETS}); split into smaller patch files",
+            inner.hunks.len()
+        );
+        return apply_parsed_hunks(&inner.hunks, cwd, views, undo, true);
+    }
+    if trimmed.starts_with('[') {
+        return apply_json_manifest(raw_manifest, trimmed, cwd, views, undo);
+    }
+    bail!(
+        "Patch file '{raw_manifest}' must contain a '*** Begin Patch ... *** End Patch' patch or a JSON array of {{path, before, after}} entries"
+    );
+}
+
+fn apply_json_manifest(
+    raw_manifest: &str,
+    trimmed: &str,
+    cwd: &Path,
+    views: &Arc<Mutex<FileViewTracker>>,
+    undo: &Arc<Mutex<FileUndoStack>>,
+) -> Result<String> {
+    let entries: Vec<super::generated::Entry> =
+        serde_json::from_str(trimmed).with_context(|| {
+            format!("Expected JSON array of {{path,before,after}} in '{raw_manifest}'")
+        })?;
+    ensure!(
+        (1..=MAX_PATCH_FILE_TARGETS).contains(&entries.len()),
+        "Patch file '{raw_manifest}' must contain 1..={MAX_PATCH_FILE_TARGETS} entries"
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut all_paths = BTreeSet::new();
+    let mut staged = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        validate_file_target_path(&entry.path, "edit")?;
+        let resolved = resolve_path(cwd, &entry.path);
+        crate::agent::sandbox::check(&resolved)?;
+        super::generated::check_target(cwd, &entry.path, &resolved)?;
+        ensure!(
+            seen.insert(file_key(&resolved)),
+            "Duplicate path '{}' in patch file '{raw_manifest}'",
+            entry.path
+        );
+        all_paths.insert(resolved.clone());
+        let view = views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(&resolved);
+        let plan = super::generated::plan(&resolved, entry, view)?;
+        staged.push((entry.path.clone(), resolved, plan));
+    }
+    if staged
+        .iter()
+        .all(|(_, _, p)| matches!(p, super::EditPlan::Unchanged { .. }))
+    {
+        bail!("All entries in '{raw_manifest}' are no-ops; nothing written.");
+    }
+    let undo_handle = undo.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let locks = lock_files(all_paths.iter().map(PathBuf::as_path))?;
+    // Re-check hashes under held locks before publishing.
+    for (_, path, plan) in &staged {
+        let base = match plan {
+            super::EditPlan::Changed(p) => &p.base,
+            super::EditPlan::Unchanged { base } => base,
+        };
+        ensure!(
+            fs::symlink_metadata(path)?.is_file()
+                && fs::metadata(path)?.len() <= MAX_EDIT_BYTES
+                && sha256_hex(&fs::read(path)?) == *base,
+            "File changed while preparing patch file: {}",
+            path.display()
+        );
+    }
+    let mut reports = Vec::with_capacity(staged.len());
+    let mut applied_targets = Vec::new();
+    for (raw_path, path, plan) in staged {
+        match plan {
+            super::EditPlan::Unchanged { .. } => {
+                reports.push(format!("=== {raw_path} ===\nUnchanged (no-op skipped)."));
+            }
+            super::EditPlan::Changed(prepared) => {
+                let file = super::WriteGuard::for_path(&locks, &path)?;
+                let warn = undo_handle.write_and_record_locked(
+                    &path,
+                    prepared.content.as_bytes(),
+                    Some(&prepared.base),
+                    "edit",
+                    file,
+                )?;
+                {
+                    let mut guard = views.lock().unwrap_or_else(|e| e.into_inner());
+                    prepared.record_view(&path, &mut guard);
+                }
+                applied_targets.push(serde_json::json!({ "path": raw_path }));
+                let mut report = format!("=== {raw_path} ===\n{}", prepared.diff);
+                if let Some(note) = warn {
+                    report.push_str(&format!("\n[note: {note}]"));
+                }
+                reports.push(report);
+            }
+        }
+    }
+    drop(locks);
+    Ok(format!(
+        "{}{}\n{}",
+        super::generated::TARGETS,
+        serde_json::Value::Array(applied_targets),
+        reports.join("\n\n")
+    ))
+}
+
+fn apply_parsed_hunks(
+    hunks: &[PatchHunk],
+    cwd: &Path,
+    views: &Arc<Mutex<FileViewTracker>>,
+    undo: &Arc<Mutex<FileUndoStack>>,
+    from_patch_file: bool,
+) -> Result<String> {
     // Validate and resolve every path before locking or reading.
     let mut all_paths = BTreeSet::new();
-    for hunk in &parsed.hunks {
+    for hunk in hunks {
         match hunk {
+            PatchHunk::ApplyFile { .. } => {
+                bail!("Unexpected nested '*** Apply Patch File:' hunk");
+            }
             PatchHunk::Add { path, .. } | PatchHunk::Delete { path } => {
                 validate_file_target_path(path, "edit")?;
                 let resolved = resolve_path(cwd, path);
                 crate::agent::sandbox::check(&resolved)?;
+                if from_patch_file {
+                    super::generated::check_target_or_new(cwd, path, &resolved)?;
+                }
                 all_paths.insert(resolved);
             }
             PatchHunk::Update { path, move_to, .. } => {
                 validate_file_target_path(path, "edit")?;
                 let resolved = resolve_path(cwd, path);
                 crate::agent::sandbox::check(&resolved)?;
+                if from_patch_file {
+                    super::generated::check_target(cwd, path, &resolved)?;
+                }
                 all_paths.insert(resolved);
                 if let Some(dest) = move_to {
                     validate_file_target_path(dest, "edit")?;
                     let resolved_dest = resolve_path(cwd, dest);
                     crate::agent::sandbox::check(&resolved_dest)?;
+                    if from_patch_file {
+                        super::generated::check_target_or_new(cwd, dest, &resolved_dest)?;
+                    }
                     all_paths.insert(resolved_dest);
                 }
             }
@@ -545,8 +736,11 @@ pub(crate) fn apply_patch(
         }
     };
 
-    for hunk in &parsed.hunks {
+    for hunk in hunks {
         match hunk {
+            PatchHunk::ApplyFile { .. } => {
+                bail!("Unexpected nested '*** Apply Patch File:' hunk");
+            }
             PatchHunk::Add { path: raw, content } => {
                 ensure!(
                     !content.contains('\0') && content.len() as u64 <= MAX_EDIT_BYTES,
@@ -738,7 +932,8 @@ pub(crate) fn apply_patch(
 
     // Phase 2: Commit staged changes under held locks.
     let mut reports = Vec::new();
-    let multi = order.len() > 1;
+    let mut applied_targets = Vec::new();
+    let multi = order.len() > 1 || from_patch_file;
 
     for key in &order {
         let entry = &staged[key];
@@ -763,6 +958,7 @@ pub(crate) fn apply_patch(
                 } else {
                     guard.record_created(&entry.path, bytes);
                 }
+                applied_targets.push(serde_json::json!({ "path": entry.raw_display }));
                 let mut section = if multi {
                     format!("=== {} ===\n{}", entry.raw_display, entry.summary)
                 } else {
@@ -785,6 +981,7 @@ pub(crate) fn apply_patch(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .invalidate(&entry.path);
+                    applied_targets.push(serde_json::json!({ "path": entry.raw_display }));
                     let mut section = if multi {
                         format!("=== {} ===\n{}", entry.raw_display, entry.summary)
                     } else {
@@ -800,7 +997,17 @@ pub(crate) fn apply_patch(
     }
 
     drop(locks);
-    Ok(reports.join("\n\n"))
+    let body = reports.join("\n\n");
+    if from_patch_file {
+        Ok(format!(
+            "{}{}\n{}",
+            super::generated::TARGETS,
+            serde_json::Value::Array(applied_targets),
+            body
+        ))
+    } else {
+        Ok(body)
+    }
 }
 
 #[cfg(test)]
@@ -901,6 +1108,92 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("existing.txt")).unwrap(),
             "alpha\nbeta\n"
+        );
+    }
+
+    #[test]
+    fn apply_patch_file_supports_lark_patch_and_json_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("crlf.py"), "x = 1\r\ny = 2\r\n").unwrap();
+        fs::write(dir.path().join("plain.py"), "a = 10\n").unwrap();
+        let patch_body = "\
+*** Begin Patch
+*** Update File: crlf.py
+@@
+-x = 1
++x = 42
+ y = 2
+*** Add File: reports/audit.json
++{\"ok\": true}
+*** End Patch
+";
+        fs::write(dir.path().join("gen.patch"), patch_body).unwrap();
+
+        let views = Arc::new(Mutex::new(FileViewTracker::default()));
+        let undo = Arc::new(Mutex::new(FileUndoStack::default()));
+
+        let wrapper = "*** Begin Patch\n*** Apply Patch File: gen.patch\n*** End Patch\n";
+        let out = apply_patch(wrapper, dir.path(), &views, &undo).unwrap();
+        assert!(out.starts_with(super::super::generated::TARGETS), "{out}");
+        assert_eq!(
+            fs::read(dir.path().join("crlf.py")).unwrap(),
+            b"x = 42\r\ny = 2\r\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("reports/audit.json")).unwrap(),
+            "{\"ok\": true}\n"
+        );
+
+        let mut args = serde_json::json!({ "patch": wrapper });
+        super::super::generated::recover_targets(&mut args, &out);
+        let paths = crate::gap::evidence::write_edit_paths(&args);
+        assert_eq!(paths, vec!["crlf.py", "reports/audit.json"]);
+
+        // JSON manifest support via the same directive.
+        let manifest = serde_json::json!([{
+            "path": "plain.py",
+            "before": "a = 10\n",
+            "after": "a = 99\n"
+        }])
+        .to_string();
+        fs::write(dir.path().join("gen.json"), manifest).unwrap();
+        let out_json = apply_patch(
+            "*** Begin Patch\n*** Apply Patch File: gen.json\n*** End Patch\n",
+            dir.path(),
+            &views,
+            &undo,
+        )
+        .unwrap();
+        assert!(out_json.starts_with(super::super::generated::TARGETS));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("plain.py")).unwrap(),
+            "a = 99\n"
+        );
+
+        // Reject nested Apply Patch File and parent-escape targets.
+        fs::write(dir.path().join("nested.patch"), wrapper).unwrap();
+        assert!(
+            apply_patch(
+                "*** Begin Patch\n*** Apply Patch File: nested.patch\n*** End Patch\n",
+                dir.path(),
+                &views,
+                &undo,
+            )
+            .is_err()
+        );
+        fs::write(
+            dir.path().join("escape.patch"),
+            "*** Begin Patch\n*** Add File: ../escape.txt\n+bad\n*** End Patch\n",
+        )
+        .unwrap();
+        assert!(
+            apply_patch(
+                "*** Begin Patch\n*** Apply Patch File: escape.patch\n*** End Patch\n",
+                dir.path(),
+                &views,
+                &undo,
+            )
+            .is_err()
         );
     }
 }

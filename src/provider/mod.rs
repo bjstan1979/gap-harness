@@ -377,6 +377,22 @@ impl ProviderClient {
         let _ = out.send(StreamEvent::Done { stop_reason });
         Ok(())
     }
+
+    pub fn release_session_ws(&self, session_id: &str) {
+        if let Self::Codex(c) = self {
+            c.release_session_ws(session_id);
+        }
+    }
+
+    pub async fn prewarm_ws(&self, cache_route_id: &str) {
+        if let Self::Codex(c) = self {
+            c.prewarm_ws(cache_route_id).await;
+        }
+    }
+}
+
+pub(crate) fn codex_raw_edit_enabled() -> bool {
+    codex::raw_edit_enabled()
 }
 
 pub fn has_credentials(kind: ProviderKind, auth_store: &AuthStore) -> bool {

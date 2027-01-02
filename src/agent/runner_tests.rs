@@ -578,6 +578,20 @@ fn child_prompt_is_frozen_at_construction_for_both_modes() {
 }
 
 #[test]
+fn root_system_prompt_matches_active_edit_wire_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = test_runtime(dir.path());
+    let codex_prompt = rt.system_prompt_for(Some(ProviderKind::Codex));
+    let json_prompt = rt.system_prompt_for(Some(ProviderKind::CodeBuddy));
+    assert!(codex_prompt.contains("*** Apply Patch File:"));
+    assert!(codex_prompt.contains("*** Verify:"));
+    assert!(!codex_prompt.contains("Unique oldText"));
+    assert!(!codex_prompt.contains("write or edit"));
+    assert!(json_prompt.contains("Unique oldText"));
+    assert!(!json_prompt.contains("write or edit"));
+}
+
+#[test]
 fn harness_frame_does_not_start_a_turn_or_override_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let mut rt = test_runtime(dir.path());

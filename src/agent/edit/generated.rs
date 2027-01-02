@@ -133,7 +133,11 @@ pub(crate) fn plan(path: &Path, change: &Entry, view: Option<FileView>) -> Resul
 pub(crate) const TARGETS: &str = "Applied patchFile targets: ";
 
 pub(crate) fn recover_targets(args: &mut serde_json::Value, content: &str) {
-    if !args["patchFile"].is_string() || !args["files"].is_null() {
+    let is_generated_patch = args["patchFile"].is_string()
+        || args["patch"]
+            .as_str()
+            .is_some_and(super::patch::has_apply_file);
+    if !is_generated_patch || !args["files"].is_null() {
         return;
     }
     let detail = crate::gap::evidence::split_verification(content).map_or(content, |(_, d)| d);
@@ -158,4 +162,44 @@ pub(crate) fn check_target(cwd: &Path, raw: &str, path: &Path) -> Result<()> {
         "Automatic patchFile target must stay inside the workspace: {raw}"
     );
     Ok(())
+}
+
+/// Workspace containment check that also allows newly created files whose final
+/// component (or nested parent directories) do not exist on disk yet.
+pub(crate) fn check_target_or_new(cwd: &Path, raw: &str, path: &Path) -> Result<()> {
+    ensure!(
+        raw.trim() == raw
+            && !raw.is_empty()
+            && !raw.chars().any(char::is_control)
+            && !Path::new(raw)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "Automatic patch file target must stay inside the workspace: {raw}"
+    );
+    let cwd_canon = cwd.canonicalize()?;
+    if path.exists() {
+        ensure!(
+            path.canonicalize()
+                .with_context(|| format!("Resolving patch file target {raw}"))?
+                .starts_with(&cwd_canon),
+            "Automatic patch file target must stay inside the workspace: {raw}"
+        );
+        return Ok(());
+    }
+    // Walk up until an existing ancestor is found and confirm it is inside cwd.
+    let mut cur = path.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.exists() {
+            ensure!(
+                ancestor
+                    .canonicalize()
+                    .with_context(|| format!("Resolving patch file parent for {raw}"))?
+                    .starts_with(&cwd_canon),
+                "Automatic patch file target must stay inside the workspace: {raw}"
+            );
+            return Ok(());
+        }
+        cur = ancestor.parent();
+    }
+    anyhow::bail!("Automatic patch file target must stay inside the workspace: {raw}");
 }

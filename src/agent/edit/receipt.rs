@@ -90,21 +90,28 @@ fn receipt(content: &str, arguments: &str, id: &str) -> Option<String> {
         .filter(|l| l.starts_with("[edit output recall:") && l.contains("edit-output:"));
     let applied_count = diff
         .lines()
-        .filter(|line| line.starts_with("Applied "))
+        .filter(|line| {
+            line.starts_with("Applied ")
+                || line.starts_with("Wrote ")
+                || line.starts_with("Replaced ")
+                || line.starts_with("Deleted ")
+                || line.starts_with("Moved ")
+        })
         .count();
+    let is_clean_bracket_line = |line: &str| {
+        !line.starts_with('[')
+            || line.starts_with("[line shift:")
+            || (recall.is_some()
+                && (line.starts_with("[inline edit output truncated:")
+                    || line.starts_with("[edit output recall:")))
+    };
     if let Some(files) = args["files"]
         .as_array()
         .filter(|f| f.len() >= 3 || generated)
         && diff.len() >= 512
         && diff.starts_with("=== ")
         && !diff.contains("no-op skipped")
-        && !diff.lines().any(|line| {
-            line.starts_with('[')
-                && !line.starts_with("[line shift:")
-                && !(recall.is_some()
-                    && (line.starts_with("[inline edit output truncated:")
-                        || line.starts_with("[edit output recall:")))
-        })
+        && diff.lines().all(is_clean_bracket_line)
         && ((recall.is_none() && applied_count == files.len())
             || (recall.is_some() && generated && applied_count > 0))
         && files
@@ -127,6 +134,37 @@ fn receipt(content: &str, arguments: &str, id: &str) -> Option<String> {
             prefix,
             files.len()
         ));
+    }
+    // Compact raw Lark patch (`{"patch": "*** Begin Patch..."}`) receipts whose
+    // full diff echoes back changes the model just submitted verbatim.
+    if let Some(patch_text) = args["patch"].as_str()
+        && diff.len() >= 512
+        && !diff.contains("no-op skipped")
+        && diff.lines().all(is_clean_bracket_line)
+    {
+        let suffix = recall.map(|r| format!("\n{r}")).unwrap_or_default();
+        if diff.starts_with("=== ") {
+            let section_count = diff.lines().filter(|l| l.starts_with("=== ")).count();
+            let target_count = crate::agent::edit::patch::extract_paths(patch_text).len();
+            if section_count >= 2 && (recall.is_some() || applied_count >= section_count) {
+                let count = if recall.is_some() && target_count > section_count {
+                    target_count
+                } else {
+                    section_count
+                };
+                return Some(format!(
+                    "{prefix}Applied patch to {count} files. Details: history_ref({{\"entryId\":\"{id}\"}}){suffix}"
+                ));
+            }
+        } else if !unknown
+            && recall.is_none()
+            && let Some((first_line, _)) = diff.split_once('\n')
+            && first_line.starts_with("Applied patch (")
+        {
+            return Some(format!(
+                "{prefix}{first_line} Details: history_ref({{\"entryId\":\"{id}\"}})"
+            ));
+        }
     }
     if unknown
         || diff.len() < 256
@@ -289,5 +327,68 @@ mod generated_tests {
         assert!(short.contains("Applied changes to 4 files."));
         assert!(short.contains(r#"history_ref({"entryId":"e_49"})"#));
         assert!(short.contains("[edit output recall:"));
+    }
+
+    #[test]
+    fn lark_patch_multi_file_and_large_single_file_receipts_compact_cleanly() {
+        let patch = "\
+*** Begin Patch
+*** Update File: a.py
+@@
+-old_a
++new_a
+*** Update File: b.py
+@@
+-old_b
++new_b
+*** End Patch
+";
+        let args = json!({ "patch": patch }).to_string();
+        let filler = "x".repeat(400);
+        let multi_body = format!(
+            "=== a.py ===\nApplied patch (lines 1..1, +1 -1).\n-old_a\n+new_a_{filler}\n\n=== b.py ===\nApplied patch (lines 1..1, +1 -1).\n-old_b\n+new_b_{filler}"
+        );
+        let short = receipt(&multi_body, &args, "e_10").unwrap();
+        assert_eq!(
+            short,
+            "Applied patch to 2 files. Details: history_ref({\"entryId\":\"e_10\"})"
+        );
+        // Preserves verification output verbatim while folding the diff body.
+        let verified = crate::gap::evidence::verified_edit_output(false, None, "ok\n", &multi_body);
+        let short_v = receipt(&verified, &args, "e_11").unwrap();
+        let (v_out, v_detail) = crate::gap::evidence::split_verification(&short_v).unwrap();
+        assert_eq!(v_out, "ok\n");
+        assert!(v_detail.contains("Applied patch to 2 files."));
+        assert!(!v_detail.contains(&filler));
+
+        // Notes/warnings disable compaction so the model never misses them.
+        let with_note = format!("{multi_body}\n[note: undo failed]");
+        assert!(receipt(&with_note, &args, "e_12").is_none());
+
+        // Single-file large Lark patch collapses to its header line + history_ref.
+        let single_body =
+            format!("Applied patch (lines 4..38, +35 -35).\n-old_{filler}\n+new_{filler}");
+        let short_single = receipt(&single_body, &args, "e_13").unwrap();
+        assert_eq!(
+            short_single,
+            "Applied patch (lines 4..38, +35 -35). Details: history_ref({\"entryId\":\"e_13\"})"
+        );
+
+        // Apply Patch File manifest with TARGETS header compacts using generated branch.
+        let targets = json!([{"path": "a.py"}, {"path": "b.py"}]);
+        let gen_body = format!(
+            "{}{targets}\n{multi_body}",
+            super::super::generated::TARGETS
+        );
+        let gen_args = json!({
+            "patch": "*** Begin Patch\n*** Apply Patch File: gen.patch\n*** End Patch\n"
+        })
+        .to_string();
+        let short_gen = receipt(&gen_body, &gen_args, "e_14").unwrap();
+        assert!(
+            short_gen.contains("Applied changes to 2 files."),
+            "{short_gen}"
+        );
+        assert!(!short_gen.contains(&filler));
     }
 }

@@ -5,9 +5,10 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 const PATCH_GRAMMAR: &str = "\
-start: begin_patch verify_line? hunk+ end_patch
+start: begin_patch verify_line? (apply_file | hunk+) end_patch
 begin_patch: \"*** Begin Patch\" LF
 verify_line: \"*** Verify: \" /(.+)/ LF
+apply_file: \"*** Apply Patch File: \" filename LF
 end_patch: \"*** End Patch\" LF?
 
 hunk: add_hunk | delete_hunk | update_hunk
@@ -31,7 +32,7 @@ pub(super) fn spec() -> Value {
     json!({
         "type": "custom",
         "name": "edit",
-        "description": "Create, update, move, or delete one or more UTF-8 files in a single patch.\nFormat:\n*** Begin Patch\n[*** Verify: <shell command>]\n*** Add File: <path>\n+<line>\n*** Update File: <path>\n[*** Move to: <new_path>]\n@@ [context line]\n <unchanged context>\n-<removed line>\n+<added line>\n*** Delete File: <path>\n*** End Patch\nRules: Use relative workspace paths. Prefix every content line in Add File with '+'. In Update File, include ~3 unchanged context lines (prefixed with a space) around edits so each hunk matches uniquely. Optional '*** Verify: cmd' right after '*** Begin Patch' runs a post-edit shell check (Bash pipefail; failure keeps edits). Undo per file.",
+        "description": "Create, update, move, or delete one or more UTF-8 files in a single patch.\nFormat:\n*** Begin Patch\n[*** Verify: <shell command>]\n*** Add File: <path>\n+<line>\n*** Update File: <path>\n[*** Move to: <new_path>]\n@@ [context line]\n <unchanged context>\n-<removed line>\n+<added line>\n*** Delete File: <path>\n*** End Patch\nBulk/generated edits: to apply a locally generated patch file (same '*** Begin Patch ... *** End Patch' format) or JSON manifest ([{\"path\",\"before\",\"after\"}]) inside the workspace without retranscribing large outputs through model tokens, send:\n*** Begin Patch\n[*** Verify: <shell command>]\n*** Apply Patch File: <path>\n*** End Patch\nRules: Use relative workspace paths. Prefix every content line in Add File with '+'. In Update File, include ~3 unchanged context lines (prefixed with a space) around edits so each hunk matches uniquely. Optional '*** Verify: cmd' right after '*** Begin Patch' runs a post-edit shell check (Bash pipefail; failure keeps edits) in the same turn. Undo per file.",
         "format": {
             "type": "grammar",
             "syntax": "lark",
@@ -40,7 +41,7 @@ pub(super) fn spec() -> Value {
     })
 }
 
-pub(super) fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     let disabled = |key: &str| std::env::var(key).is_ok_and(|s| s.trim() == "0");
     !disabled("GAP_RAW_EDIT") && !disabled("GAP_RAW_WRITE")
 }

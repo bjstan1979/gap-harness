@@ -13,6 +13,10 @@ use catalog::{
 };
 #[path = "codex_efforts.rs"]
 mod efforts;
+pub(crate) fn raw_edit_enabled() -> bool {
+    write::enabled()
+}
+
 pub use catalog::{cap_context_window, context_window_for, list_codex_models};
 pub use efforts::thinking_levels;
 #[path = "codex_timing.rs"]
@@ -269,6 +273,51 @@ impl CodexProvider {
             ws_pool: CodexWsPool::new(),
             refused_verbosity: Refusals::default(),
         })
+    }
+
+    pub fn release_session_ws(&self, session_id: &str) {
+        if let Some(key) = clamp_prompt_cache_key(session_id) {
+            self.ws_pool.release_session(&key);
+        }
+    }
+
+    pub async fn prewarm_ws(&self, cache_route_id: &str) {
+        let Some(route) = clamp_prompt_cache_key(cache_route_id) else {
+            return;
+        };
+        let url = self.resolve_url();
+        let Some(ws_url) = resolve_codex_ws_url(&url) else {
+            return;
+        };
+        let Ok((_, cred)) = self.ensure_fresh_cred().await else {
+            return;
+        };
+        let Ok(account_id) = extract_account(&cred) else {
+            return;
+        };
+        let mut headers = HeaderMap::new();
+        let Ok(auth) = HeaderValue::from_str(&format!("Bearer {}", cred.access)) else {
+            return;
+        };
+        let Ok(acct) = HeaderValue::from_str(&account_id) else {
+            return;
+        };
+        headers.insert("authorization", auth);
+        headers.insert("chatgpt-account-id", acct);
+        headers.insert("originator", HeaderValue::from_static("pi"));
+        if let Ok(ua) = HeaderValue::from_str(&codex_user_agent()) {
+            headers.insert("user-agent", ua);
+        }
+        if let Ok(sid) = HeaderValue::from_str(&route) {
+            headers.insert("session-id", sid);
+        }
+        let req_id = uuid::Uuid::now_v7().to_string();
+        if let Ok(v) = HeaderValue::from_str(&req_id) {
+            headers.insert("x-client-request-id", v);
+        }
+        self.ws_pool
+            .prewarm(&ws_url, &headers, &account_id, &route)
+            .await;
     }
 
     pub fn refresh_efforts_if_stale(&self) {
@@ -758,6 +807,7 @@ impl CodexProvider {
                             model: &req.model,
                             full_body: &body,
                             session_key: ws_pool_key.as_deref(),
+                            cache_route_id: cache_route_id.as_deref(),
                             account_id: &account_id,
                         },
                         &tx,
