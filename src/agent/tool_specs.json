@@ -412,7 +412,7 @@
         "context_files": {"type": "array", "items": {"type": "string"}, "description": "Shared files preloaded first for all units (even with auto_context:false)"},
         "contract": {"description": "Shared interfaces, schemas, CLI examples and ownership decisions for all units"},
         "verify": {"description": "Optional post-merge check command string or {command,cwd?,timeout?}"},
-        "max_calls": {"type": "integer", "description": "Tool-call cap per unit (defaults: explore 24, worker 60; max 300). Each call in a batch counts individually."},
+        "max_calls": {"type": "integer", "description": "Tool-call cap per unit (defaults: explore 90, worker 150; max 300). Each call in a batch counts individually."},
         "tasks": {
           "type": "array",
           "description": "1..12 units (inherit top-level mode/worktree/auto_merge/auto_context/context_files/max_calls)",
@@ -433,7 +433,7 @@
               "context_files": {"type": "array", "items": {"type": "string"}},
               "depends_on": {"type": "array", "items": {"type": "string"}},
               "produces": {"type": "array", "items": {"type": "string"}},
-              "max_calls": {"type": "integer", "description": "Overrides top-level max_calls (defaults: explore 24, worker 60; max 300; each batched call counts)."}
+              "max_calls": {"type": "integer", "description": "Overrides top-level max_calls (defaults: explore 90, worker 150; max 300; each batched call counts)."}
             }
           }
         }

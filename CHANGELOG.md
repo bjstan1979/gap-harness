@@ -18,8 +18,8 @@ See [release instructions](README.md#releases) · [中文发布流程](README.zh
 
 ### Changed
 
-- Restored subagent default call budgets to 24 (`explore`) and 60 (`worker`),
-  keeping top-level `max_calls` overrides up to 300, and report call budgets
+- Raised subagent default call budgets to 90 (`explore`) and 150 (`worker`)
+  with top-level `max_calls` overrides up to 300, while reporting call budgets
   only when entering the low-remaining zone instead of announcing full headroom
   on turn 1.
 - Clarified leaf subagent prompts and `<parent_request>` framing so subagents

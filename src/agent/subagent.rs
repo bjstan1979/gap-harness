@@ -43,8 +43,8 @@ mod worktree_cache;
 #[path = "worktree_merge.rs"]
 mod worktree_merge;
 
-pub(crate) const DEFAULT_EXPLORE_MAX_CALLS: u64 = 24;
-pub(crate) const DEFAULT_WORKER_MAX_CALLS: u64 = 60;
+pub(crate) const DEFAULT_EXPLORE_MAX_CALLS: u64 = 90;
+pub(crate) const DEFAULT_WORKER_MAX_CALLS: u64 = 150;
 pub(crate) const MAX_SUBAGENT_CALLS: u64 = 300;
 const MAX_OUTLINE_FILES: usize = 8;
 const MAX_OUTLINE_TOTAL_CHARS: usize = 3_200;
@@ -2487,13 +2487,13 @@ mod tests {
     fn max_calls_uses_role_defaults_inherits_top_level_and_clamps_to_ceiling() {
         let explore = parse_batch(&json!({"prompt": "scan repo"})).unwrap().specs;
         assert_eq!(explore[0].max_calls, DEFAULT_EXPLORE_MAX_CALLS);
-        assert_eq!(explore[0].max_calls, 24);
+        assert_eq!(explore[0].max_calls, 90);
 
         let worker = parse_batch(&json!({"prompt": "edit file", "mode": "worker"}))
             .unwrap()
             .specs;
         assert_eq!(worker[0].max_calls, DEFAULT_WORKER_MAX_CALLS);
-        assert_eq!(worker[0].max_calls, 60);
+        assert_eq!(worker[0].max_calls, 150);
 
         let clamped = parse_batch(&json!({"prompt": "deep audit", "max_calls": 999}))
             .unwrap()
