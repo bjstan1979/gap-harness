@@ -372,7 +372,7 @@ impl Frontend {
             return;
         }
         let lower = arg.to_ascii_lowercase();
-        let clear = matches!(lower.as_str(), "clear" | "reset" | "default" | "inherit");
+        let clear = matches!(lower.as_str(), "clear" | "reset" | "inherit");
         if clear {
             match SubagentModelDefaults::clear_effort(self.app.provider, role) {
                 Ok(saved) => self.app.saved_subagent_models = saved,

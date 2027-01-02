@@ -633,7 +633,7 @@ impl ProviderSubagentModels {
     pub fn set_effort(&mut self, role: SubagentRole, value: Option<String>) {
         let cleaned = value
             .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && !matches!(s.as_str(), "inherit" | "default"));
+            .filter(|s| !s.is_empty() && s != "inherit");
         match role {
             SubagentRole::Subagent => self.subagent_effort = cleaned,
             SubagentRole::Worker => self.worker_effort = cleaned,
@@ -1180,14 +1180,32 @@ mod tests {
         );
 
         let levels = supported_thinking_levels(ProviderKind::Codex, "gpt-6.2-sol");
-        assert!(!levels.is_empty());
-        let first = cycle_subagent_thinking_level(ProviderKind::Codex, "gpt-6.2-sol", None);
-        assert_eq!(first.as_deref(), Some(levels[0].as_str()));
-        let wrap = cycle_subagent_thinking_level(
-            ProviderKind::Codex,
-            "gpt-6.2-sol",
-            Some(levels.last().unwrap()),
+        assert!(
+            levels.len() >= 2,
+            "expected multiple Codex levels: {levels:?}"
         );
+        assert_eq!(levels[0], "default");
+        // Verify full cycle on Codex including saving `"default"` without resetting to None.
+        let mut cur: Option<String> = None;
+        for expected in &levels {
+            let next =
+                cycle_subagent_thinking_level(ProviderKind::Codex, "gpt-6.2-sol", cur.as_deref());
+            assert_eq!(next.as_deref(), Some(expected.as_str()));
+            let persisted = SubagentModelDefaults::set_effort_at(
+                &path,
+                ProviderKind::Codex,
+                SubagentRole::Fast,
+                expected,
+            )
+            .unwrap();
+            assert_eq!(
+                persisted.effort(SubagentRole::Fast),
+                Some(expected.as_str())
+            );
+            cur = persisted.effort(SubagentRole::Fast).map(str::to_owned);
+        }
+        let wrap =
+            cycle_subagent_thinking_level(ProviderKind::Codex, "gpt-6.2-sol", cur.as_deref());
         assert_eq!(wrap, None);
 
         let _ = fs::remove_dir_all(&dir);
