@@ -92,7 +92,8 @@ pub(super) fn draw_content(frame: &mut Frame, app: &mut AppState) -> Option<(u16
         (app.monitor.len().min(cap) as u16) + 2
     };
     let extras_budget = extras_budget - job_lines;
-    let has_subagents = !app.subagents_hidden && !app.subagents.is_empty();
+    let has_subagents = !matches!(app.overlay, Some(Overlay::Subagents))
+        && app.subagent_monitor.show_strip(!app.subagents.is_empty());
     let has_plan = app.plan.as_ref().is_some_and(|p| p.has_incomplete());
     let has_queue = !app.follow_up_queue.is_empty();
 
@@ -195,6 +196,10 @@ pub(super) fn draw_content(frame: &mut Frame, app: &mut AppState) -> Option<(u16
         let inner = overlay::popup_frame(frame, area, " ❯ Background jobs ".into(), &t);
         app.monitor
             .detail(frame, inner, &app.cwd, app.spinner_tick, &t);
+    } else if matches!(app.overlay, Some(Overlay::Subagents)) {
+        let inner = overlay::popup_frame(frame, area, " ⑂ Subagents ".into(), &t);
+        app.subagent_monitor
+            .detail(frame, inner, app.spinner_tick, &t);
     } else if matches!(app.overlay, Some(Overlay::Help)) {
         draw_help_overlay(frame, area, &mut app.help_scroll, &t);
     } else if matches!(app.overlay, Some(Overlay::Hotkeys)) {
@@ -336,11 +341,12 @@ fn draw_subagents_strip(frame: &mut Frame, area: Rect, app: &AppState, t: &Theme
             };
             parts.push(format!("{icon} {} {}", row.name, row.action));
         }
+        let hint = app.subagent_monitor.strip_hint();
         let summary = if parts.is_empty() {
-            format!("⑂ Subagents ({done}/{total} done) · F3 hide")
+            format!("⑂ Subagents ({done}/{total} done) · {hint}")
         } else {
             format!(
-                "⑂ Subagents ({running}/{total}) · F3 hide: {}",
+                "⑂ Subagents ({running}/{total}) · {hint}: {}",
                 parts.join(" · ")
             )
         };
@@ -384,10 +390,11 @@ fn draw_subagents_strip(frame: &mut Frame, area: Rect, app: &AppState, t: &Theme
     } else {
         format!("{done}/{total} done")
     };
+    let hint = app.subagent_monitor.strip_hint();
     let title = if hidden > 0 {
-        format!(" ⑂ Subagents ({status_part} · +{hidden} more) · F3 hide ")
+        format!(" ⑂ Subagents ({status_part} · +{hidden} more) · {hint} ")
     } else {
-        format!(" ⑂ Subagents ({status_part}) · F3 hide ")
+        format!(" ⑂ Subagents ({status_part}) · {hint} ")
     };
 
     let inner_w = area.width.saturating_sub(2) as usize;

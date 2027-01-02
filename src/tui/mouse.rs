@@ -23,6 +23,7 @@ pub(super) fn handle_mouse(app: &mut AppState, mouse: MouseEvent) {
     match mouse.kind {
         MouseEventKind::ScrollUp => match &mut app.overlay {
             Some(Overlay::Jobs) => app.monitor.scroll(-3),
+            Some(Overlay::Subagents) => app.subagent_monitor.scroll(-3),
             Some(Overlay::SessionPicker {
                 sessions,
                 selected,
@@ -87,6 +88,7 @@ pub(super) fn handle_mouse(app: &mut AppState, mouse: MouseEvent) {
         },
         MouseEventKind::ScrollDown => match &mut app.overlay {
             Some(Overlay::Jobs) => app.monitor.scroll(3),
+            Some(Overlay::Subagents) => app.subagent_monitor.scroll(3),
             Some(Overlay::SessionPicker {
                 sessions,
                 selected,

@@ -1748,6 +1748,7 @@ fn subagent_live_rows_render_one_per_worker_update_in_place_and_clean_up_on_turn
             action: action.into(),
             tool_calls,
             elapsed_ms,
+            ..Default::default()
         })
     };
 
@@ -1910,6 +1911,7 @@ fn f3_toggles_the_current_subagent_panel_and_reclaims_transcript_space() {
             action: String::new(),
             tool_calls: 0,
             elapsed_ms: None,
+            ..Default::default()
         })
     };
     let f3 = KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE);
@@ -1919,34 +1921,131 @@ fn f3_toggles_the_current_subagent_panel_and_reclaims_transcript_space() {
     app.set_input("draft".into());
     app.apply_agent_event(update("first-worker", SubagentStatus::Running));
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
-    assert!(buffer_text(&terminal).contains("F3 hide"));
+    assert!(buffer_text(&terminal).contains("F3 details"));
     assert!(matches!(handle_key(&mut app, f5), Some(KeyAction::Redraw)));
     let visible_height = app.transcript_rect.height;
 
-    assert!(handle_key(&mut app, f3).is_none());
+    // 1st F3 from Auto opens the detail overlay without touching input draft.
+    assert!(matches!(
+        handle_key(&mut app, f3),
+        Some(KeyAction::OpenSubagents)
+    ));
+    app.overlay = Some(Overlay::Subagents);
     assert_eq!(app.input, "draft");
     assert_eq!(app.running_subagent_count(), 1);
+    terminal.draw(|f| render::draw(f, &mut app)).unwrap();
+    assert!(buffer_text(&terminal).contains("⑂ Subagents"));
+
+    // 2nd F3 inside detail closes overlay AND hides strip, reclaiming transcript space.
+    assert!(handle_key(&mut app, f3).is_none());
+    assert!(app.overlay.is_none());
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
     assert!(!buffer_text(&terminal).contains("Subagents ("));
     assert!(app.transcript_rect.height > visible_height);
 
+    // Status updates while hidden keep the strip hidden.
     app.apply_agent_event(update("first-worker", SubagentStatus::Completed));
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
     assert!(!buffer_text(&terminal).contains("Subagents ("));
 
+    // 3rd F3 restores inline preview strip (with F3 hide hint).
     assert!(handle_key(&mut app, f3).is_none());
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
-    assert!(buffer_text(&terminal).contains("Subagents (1/1 done)"));
+    let preview = buffer_text(&terminal);
+    assert!(preview.contains("Subagents (1/1 done)"), "{preview}");
+    assert!(preview.contains("F3 hide"), "{preview}");
 
+    // 4th F3 hides preview strip again, 5th F3 re-opens detail overlay.
     assert!(handle_key(&mut app, f3).is_none());
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
     assert!(!buffer_text(&terminal).contains("Subagents ("));
-    app.apply_agent_event(update("next-worker", SubagentStatus::Queued));
+    assert!(matches!(
+        handle_key(&mut app, f3),
+        Some(KeyAction::OpenSubagents)
+    ));
+    app.overlay = Some(Overlay::Subagents);
+    // Esc closes detail without hiding strip state.
+    assert!(handle_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).is_none());
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn subagent_detail_shows_prompt_activity_files_result_and_switches_workers() {
+    use crate::agent::runner::{SubagentActivity, SubagentStatus};
+    use ratatui::backend::TestBackend;
+
+    let mut app = AppState::new(
+        PathBuf::new(),
+        ProviderKind::Codex,
+        "gpt-6.2-sol".into(),
+        "ON".into(),
+    );
+    app.apply_agent_event(AgentEvent::SubagentUpdate(SubagentActivity {
+        id: "sa-1".into(),
+        name: "audit-auth".into(),
+        mode: "explore".into(),
+        model: "gpt-6.2-sol".into(),
+        status: SubagentStatus::Running,
+        action: "read src/auth.rs".into(),
+        tool_calls: 1,
+        prompt: Some("Inspect OAuth token refresh flow".into()),
+        detail_line: Some("▶ read src/auth.rs".into()),
+        ..Default::default()
+    }));
+    app.apply_agent_event(AgentEvent::SubagentUpdate(SubagentActivity {
+        id: "sa-2".into(),
+        name: "patch-codex".into(),
+        mode: "worker".into(),
+        model: "gpt-6.2-sol".into(),
+        status: SubagentStatus::Completed,
+        action: "done (1 file(s))".into(),
+        tool_calls: 3,
+        elapsed_ms: Some(4_200),
+        prompt: Some("Add zstd body encoding".into()),
+        detail_line: Some("✓ edit src/provider/codex.rs".into()),
+        result: Some("Enabled zstd encoding with 415 fallback.".into()),
+        modified_files: vec!["src/provider/codex.rs".into()],
+        tokens: Some((12_400, 1_800, 9_000)),
+        ..Default::default()
+    }));
+
+    // Even after TurnDone clears the inline strip, detail history remains inspectable.
+    app.apply_agent_event(AgentEvent::TurnDone {
+        status: RunStatus::Completed,
+    });
+    assert_eq!(app.subagent_monitor.len(), 2);
+
+    app.overlay = Some(Overlay::Subagents);
+    let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
     terminal.draw(|f| render::draw(f, &mut app)).unwrap();
     let view = buffer_text(&terminal);
-    assert!(view.contains("Subagents (1/1 queued)"), "{view}");
-    assert!(view.contains("next-worker"), "{view}");
-    assert!(!view.contains("first-worker"), "{view}");
+    assert!(view.contains("⑂ Subagents"), "{view}");
+    assert!(view.contains("audit-auth"), "{view}");
+    assert!(view.contains("patch-codex"), "{view}");
+    assert!(view.contains("Add zstd body encoding"), "{view}");
+    assert!(view.contains("src/provider/codex.rs"), "{view}");
+    assert!(
+        view.contains("Enabled zstd encoding with 415 fallback."),
+        "{view}"
+    );
+    assert!(view.contains("F3 hide all"), "{view}");
+
+    // Tab switches to the other subagent.
+    handle_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    terminal.draw(|f| render::draw(f, &mut app)).unwrap();
+    let switched = buffer_text(&terminal);
+    assert!(
+        switched.contains("Inspect OAuth token refresh flow"),
+        "{switched}"
+    );
+    assert!(switched.contains("▶ read src/auth.rs"), "{switched}");
+
+    // D clears finished subagents while preserving running ones.
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+    );
+    assert_eq!(app.subagent_monitor.len(), 1);
 }
 #[test]
 fn bg_task_monitor_strip_renders_rounded_rows_with_live_tail_and_degrades_on_short_screens() {

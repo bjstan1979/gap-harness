@@ -67,6 +67,11 @@ pub(super) fn handle_key(app: &mut AppState, key: KeyEvent) -> Option<KeyAction>
         return (key.kind == KeyEventKind::Press && app.monitor.cycle_strip())
             .then_some(KeyAction::OpenJobs);
     }
+    if key.code == KeyCode::F(3) && key.modifiers.is_empty() {
+        return (key.kind == KeyEventKind::Press
+            && app.subagent_monitor.cycle_strip(!app.subagents.is_empty()))
+        .then_some(KeyAction::OpenSubagents);
+    }
     if key.code == KeyCode::Left
         && key.modifiers.is_empty()
         && app.input.is_empty()
@@ -130,6 +135,30 @@ fn overlay_key(app: &mut AppState, key: KeyEvent) -> Option<KeyAction> {
                     }
                     app.monitor.set_notice("No finished jobs to clear.".into());
                 }
+                _ => {}
+            }
+            None
+        }
+        Overlay::Subagents => {
+            match key.code {
+                KeyCode::F(3) if key.modifiers.is_empty() && key.kind == KeyEventKind::Press => {
+                    app.subagent_monitor.hide_strip_after_detail();
+                    app.overlay = None;
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.overlay = None;
+                }
+                KeyCode::Up => app.subagent_monitor.scroll(-1),
+                KeyCode::Down => app.subagent_monitor.scroll(1),
+                KeyCode::PageUp => app.subagent_monitor.page(-1),
+                KeyCode::PageDown => app.subagent_monitor.page(1),
+                KeyCode::Home => app.subagent_monitor.top(),
+                KeyCode::End => app.subagent_monitor.follow(),
+                KeyCode::Char('f') => app.subagent_monitor.toggle_follow(),
+                KeyCode::Left | KeyCode::BackTab => app.subagent_monitor.step(false),
+                KeyCode::Right | KeyCode::Tab => app.subagent_monitor.step(true),
+                KeyCode::Char('d') | KeyCode::Delete => app.subagent_monitor.clear_selected_done(),
+                KeyCode::Char('D') => app.subagent_monitor.clear_all_done(),
                 _ => {}
             }
             None
@@ -583,11 +612,6 @@ fn editor_key(app: &mut AppState, key: KeyEvent) -> Option<KeyAction> {
             return Some(KeyAction::OpenModelPicker);
         }
         (KeyCode::F(5), KeyModifiers::NONE) => return Some(KeyAction::Redraw),
-        (KeyCode::F(3), KeyModifiers::NONE)
-            if key.kind == KeyEventKind::Press && !app.subagents.is_empty() =>
-        {
-            app.subagents_hidden = !app.subagents_hidden;
-        }
         (KeyCode::Char('g'), KeyModifiers::CONTROL) => return Some(KeyAction::OpenEditor),
         (KeyCode::Char('z'), KeyModifiers::CONTROL) => return Some(KeyAction::Suspend),
         (KeyCode::Char('r'), KeyModifiers::CONTROL) => return Some(KeyAction::SearchHistory),

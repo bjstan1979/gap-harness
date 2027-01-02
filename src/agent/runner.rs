@@ -86,9 +86,10 @@ pub enum SubagentMode {
     Worker,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubagentStatus {
     Queued,
+    #[default]
     Running,
     Completed,
     Failed,
@@ -113,7 +114,7 @@ impl SubagentStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubagentActivity {
     pub id: String,
     pub name: String,
@@ -123,6 +124,12 @@ pub struct SubagentActivity {
     pub action: String,
     pub tool_calls: u64,
     pub elapsed_ms: Option<u64>,
+    pub prompt: Option<String>,
+    pub detail_line: Option<String>,
+    pub result: Option<String>,
+    pub error: Option<String>,
+    pub modified_files: Vec<String>,
+    pub tokens: Option<(u64, u64, u64)>,
 }
 
 #[derive(Debug, Clone)]

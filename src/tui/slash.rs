@@ -320,6 +320,15 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         subcommands: &[],
     },
     SlashCommandSpec {
+        name: "/subagents",
+        usage: "[<name|id>]",
+        description: "Open live subagents detail panel (F3)",
+        category: CommandCategory::Workspace,
+        takes_arg: true,
+        requires_arg: false,
+        subcommands: &[],
+    },
+    SlashCommandSpec {
         name: "/jobs",
         usage: "[<id>|cancel <id>|clear [id]]",
         description: "Open live background jobs window, or cancel/clear jobs",

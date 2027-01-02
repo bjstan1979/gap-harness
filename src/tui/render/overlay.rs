@@ -325,7 +325,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, app: &AppState, overla
         Overlay::ThemePicker { selected, original } => {
             draw_theme_picker(frame, area, *selected, *original, &t);
         }
-        Overlay::Jobs | Overlay::Help | Overlay::Hotkeys => {}
+        Overlay::Jobs | Overlay::Subagents | Overlay::Help | Overlay::Hotkeys => {}
         Overlay::List(list) => draw_list(frame, area, list, &t),
         Overlay::PluginDialog(dialog) => draw_plugin_dialog(frame, area, dialog, &t),
         Overlay::Pager { .. } => {}
@@ -2136,7 +2136,7 @@ pub(super) fn draw_hotkeys_overlay(
                 ("Ctrl+R", "Search input history"),
                 ("Esc Esc", "Go back to an earlier message"),
                 ("F2", "Cycle job details / preview / hidden"),
-                ("F3", "Hide / show current subagent panel"),
+                ("F3", "Cycle subagent details / preview / hidden"),
                 ("F5 / Ctrl+Z", "Redraw / suspend"),
                 ("Ctrl+C", "Clear / twice to quit"),
                 ("Ctrl+D", "Quit immediately"),
@@ -2163,6 +2163,7 @@ pub(super) fn draw_hotkeys_overlay(
                 ("/theme", "Switch display theme (4 themes)"),
                 ("Ctrl+L", "Open model picker (/model)"),
                 ("/jobs / ← (empty input)", "Open background job details"),
+                ("/subagents / F3", "Open subagent details"),
                 ("Ctrl+S in /model", "Select and save default model"),
                 ("↑/↓ Tab Enter", "Select / complete / run"),
                 ("Esc", "Close menu"),

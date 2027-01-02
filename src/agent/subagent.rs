@@ -1135,9 +1135,12 @@ async fn run_one_subagent(
                 mode: mode_label.clone(),
                 model: model.clone(),
                 status,
-                action,
+                action: action.clone(),
                 tool_calls,
                 elapsed_ms: done.then(|| started.elapsed().as_millis() as u64),
+                prompt: (!done).then(|| spec.prompt.clone()),
+                detail_line: Some(action),
+                ..Default::default()
             },
         );
     };
@@ -1360,7 +1363,7 @@ async fn run_one_subagent(
         let mut tool_calls = 0u64;
         let mut last_error: Option<String> = None;
         let mut phase = Phase::Idle;
-        let emit_child = |action: String, calls: u64| {
+        let emit_child = |action: String, calls: u64, detail_line: Option<String>| {
             emit_subagent_activity(
                 parent_events_for_child.as_ref(),
                 SubagentActivity {
@@ -1372,6 +1375,8 @@ async fn run_one_subagent(
                     action,
                     tool_calls: calls,
                     elapsed_ms: None,
+                    detail_line,
+                    ..Default::default()
                 },
             );
         };
@@ -1384,13 +1389,13 @@ async fn run_one_subagent(
                 AgentEvent::ThinkingDelta(_) => {
                     if phase != Phase::Thinking {
                         phase = Phase::Thinking;
-                        emit_child("thinking…".into(), tool_calls);
+                        emit_child("thinking…".into(), tool_calls, None);
                     }
                 }
                 AgentEvent::TextDelta(_) => {
                     if phase != Phase::Writing {
                         phase = Phase::Writing;
-                        emit_child("writing response…".into(), tool_calls);
+                        emit_child("writing response…".into(), tool_calls, None);
                     }
                 }
                 AgentEvent::ToolCallStart { name, args, .. } => {
@@ -1403,9 +1408,15 @@ async fn run_one_subagent(
                             action.clone(),
                         );
                     }
-                    emit_child(action, tool_calls);
+                    let log = format!("▶ {action}");
+                    emit_child(action, tool_calls, Some(log));
                 }
-                AgentEvent::ToolCallEnd { name, is_error, .. } => {
+                AgentEvent::ToolCallEnd {
+                    name,
+                    is_error,
+                    output_preview,
+                    ..
+                } => {
                     tool_calls += 1;
                     phase = Phase::Idle;
                     let status = if is_error { "err" } else { "ok" };
@@ -1417,14 +1428,24 @@ async fn run_one_subagent(
                             format!("last: {name} ({status})"),
                         );
                     }
-                    emit_child(format!("{icon} {name} · thinking…"), tool_calls);
+                    let log = if is_error && !output_preview.trim().is_empty() {
+                        format!(
+                            "{icon} {name}: {}",
+                            compact_clip(output_preview.trim(), 120)
+                        )
+                    } else {
+                        format!("{icon} {name}")
+                    };
+                    emit_child(format!("{icon} {name} · thinking…"), tool_calls, Some(log));
                 }
                 AgentEvent::Retry(note) => {
                     phase = Phase::Idle;
-                    emit_child(format!("retrying: {}", compact_clip(&note, 60)), tool_calls);
+                    let msg = format!("retrying: {}", compact_clip(&note, 60));
+                    emit_child(msg.clone(), tool_calls, Some(msg));
                 }
                 AgentEvent::Error { message: e, .. } => {
-                    emit_child(format!("error: {}", compact_clip(&e, 60)), tool_calls);
+                    let msg = format!("error: {}", compact_clip(&e, 60));
+                    emit_child(msg.clone(), tool_calls, Some(msg));
                     last_error = Some(e);
                 }
                 _ => {}
@@ -1630,7 +1651,31 @@ async fn run_one_subagent(
             )
         }
     };
-    emit_status(final_status, final_action, tool_calls, true);
+    let final_modified = pending_merge
+        .as_ref()
+        .map(|m| m.changed_files.clone())
+        .unwrap_or_else(|| direct_modified.clone());
+    let final_error = out["error"].as_str().map(str::to_owned);
+    let final_result = (!answer.trim().is_empty()).then(|| compact_clip(&answer, 16_000));
+    emit_subagent_activity(
+        parent.events.as_ref(),
+        SubagentActivity {
+            id: ui_id.clone(),
+            name: spec.label.clone(),
+            mode: mode_label.clone(),
+            model: model.clone(),
+            status: final_status,
+            action: final_action.clone(),
+            tool_calls,
+            elapsed_ms: Some(started.elapsed().as_millis() as u64),
+            prompt: Some(spec.prompt.clone()),
+            detail_line: Some(final_action),
+            result: final_result,
+            error: final_error,
+            modified_files: final_modified,
+            tokens: Some((usage.input_tokens, usage.output_tokens, usage.cached_tokens)),
+        },
+    );
     AsyncWorkerOutcome {
         result: out,
         pending_merge,
@@ -1924,6 +1969,9 @@ async fn execute_batch_graph(
                     action: format!("waiting on {}", deps.join(", ")),
                     tool_calls: 0,
                     elapsed_ms: None,
+                    prompt: Some(spec.prompt.clone()),
+                    detail_line: Some(format!("waiting on {}", deps.join(", "))),
+                    ..Default::default()
                 },
             );
         }
@@ -2077,6 +2125,12 @@ async fn execute_batch_graph(
                             action: format!("skipped ({bad_name} failed)"),
                             tool_calls: 0,
                             elapsed_ms: Some(0),
+                            prompt: Some(batch.specs[dep_target].prompt.clone()),
+                            detail_line: Some(format!("skipped ({bad_name} failed)")),
+                            error: Some(format!(
+                                "Skipped because upstream dependency '{bad_name}' failed or had a merge conflict"
+                            )),
+                            ..Default::default()
                         },
                     );
                     outcomes[dep_target] = Some(AsyncWorkerOutcome {
@@ -2144,6 +2198,10 @@ async fn execute_batch_graph(
                             action: action.into(),
                             tool_calls: 0,
                             elapsed_ms: Some(0),
+                            prompt: Some(batch.specs[i].prompt.clone()),
+                            detail_line: Some(action.into()),
+                            error: Some(action.into()),
+                            ..Default::default()
                         },
                     );
                 };

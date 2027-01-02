@@ -19,6 +19,7 @@ mod plugin_command_tests;
 pub mod render;
 mod selection;
 pub(crate) mod slash;
+mod subagent_monitor;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -116,6 +117,7 @@ enum KeyAction {
     Abort,
     Submit(String),
     OpenJobs,
+    OpenSubagents,
     CancelJob(String),
     ClearJob(String),
     ClearDoneJobs,
@@ -880,6 +882,9 @@ impl Frontend {
             }
             KeyAction::Submit(text) => return self.submit(text).await,
             KeyAction::OpenJobs => self.open_jobs_window(false),
+            KeyAction::OpenSubagents => {
+                self.app.overlay = Some(Overlay::Subagents);
+            }
             KeyAction::CancelJob(id) => self.cancel_job_by_id(id),
             KeyAction::ClearJob(id) => self.clear_job_by_id(id),
             KeyAction::ClearDoneJobs => self.clear_done_jobs(),
@@ -1545,7 +1550,7 @@ impl Frontend {
                 value.push_str(&text::one_line(&text));
             }
             Some(Overlay::PluginDialog(app::PluginDialogState::Confirm { .. })) => {}
-            Some(Overlay::Jobs | Overlay::Pager { .. }) => {}
+            Some(Overlay::Jobs | Overlay::Subagents | Overlay::Pager { .. }) => {}
             None => self.app.paste(&text),
         }
     }

@@ -37,6 +37,7 @@ impl Frontend {
                 | "/tools"
                 | "/plugin"
                 | "/jobs"
+                | "/subagents"
                 | "/schedule"
                 | "/theme"
                 | "/diff"
@@ -80,6 +81,14 @@ impl Frontend {
             "/continue" => self.continue_turn().await,
             "/jobs" if arg.is_empty() => self.open_jobs_window(false),
             "/jobs" => self.jobs(arg),
+            "/subagents" => {
+                if !arg.is_empty() && !self.app.subagent_monitor.select_by_query(arg) {
+                    self.app
+                        .subagent_monitor
+                        .set_notice(format!("No subagent matching '{arg}' in this session."));
+                }
+                self.app.overlay = Some(Overlay::Subagents);
+            }
             "/schedule" => self.schedule(arg),
             "/diff" => self.diff(),
             "/copy" => self.copy(),

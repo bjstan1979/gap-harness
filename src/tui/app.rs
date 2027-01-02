@@ -177,6 +177,7 @@ pub fn filter_dialog_items<'a>(items: &'a [String], filter: &str) -> Vec<(usize,
 #[derive(Debug, Clone)]
 pub enum Overlay {
     Jobs,
+    Subagents,
     ModelPicker {
         models: Vec<ModelInfo>,
         selected: usize,
@@ -390,7 +391,7 @@ pub struct AppState {
     pub plan: Option<PlanState>,
     /// Activity rows for the current subagent batch, including finished rows.
     pub subagents: Vec<SubagentRow>,
-    pub subagents_hidden: bool,
+    pub(super) subagent_monitor: super::subagent_monitor::SubagentMonitor,
     pub provider: ProviderKind,
     pub active_account: Option<String>,
     pub hud_quota: Option<String>,
@@ -531,7 +532,7 @@ impl AppState {
             alarm_cancels: UserCancels::default(),
             plan: None,
             subagents: Vec::new(),
-            subagents_hidden: false,
+            subagent_monitor: Default::default(),
             provider,
             active_account: None,
             hud_quota: None,
@@ -664,12 +665,12 @@ impl AppState {
         self.goal_updates = rt.goal_updates.clone();
         self.alarm_cancels = rt.alarm_cancels.clone();
         self.plan = rt.session.latest_plan();
+        self.subagent_monitor = Default::default();
         self.clear_subagent_rows();
     }
 
     pub(super) fn clear_subagent_rows(&mut self) {
         self.subagents.clear();
-        self.subagents_hidden = false;
     }
 
     pub fn has_running_subagents(&self) -> bool {
@@ -684,6 +685,8 @@ impl AppState {
     }
 
     pub fn apply_subagent_update(&mut self, update: SubagentActivity) {
+        let browsing = matches!(self.overlay, Some(Overlay::Subagents));
+        self.subagent_monitor.apply_update(&update, browsing);
         if update.status.is_active()
             && !self.subagents.is_empty()
             && self.subagents.iter().all(|s| !s.status.is_active())
