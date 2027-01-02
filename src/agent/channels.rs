@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
 const MAX_PENDING_EVENTS: usize = 32;
+const DEFAULT_GROUP_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_GROUP_STRAGGLER_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
 pub struct PendingMerge {
@@ -33,12 +35,31 @@ struct AsyncWorkerSlot {
     name: String,
     mode: String,
     model: String,
+    group_id: Option<String>,
     started_at: Instant,
     tool_calls: u64,
     last_activity: String,
     finished: Option<AsyncWorkerOutcome>,
     collected: bool,
     cancel_tx: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone)]
+struct CompletedGroupMember {
+    id: String,
+    name: String,
+    status: String,
+    elapsed_s: f64,
+    merge_files: usize,
+}
+
+#[derive(Debug)]
+struct WorkerGroup {
+    member_ids: Vec<String>,
+    completed: Vec<CompletedGroupMember>,
+    first_pending_at: Option<Instant>,
+    delivered_count: usize,
+    is_straggler: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -160,18 +181,41 @@ struct PreparedIngress {
     dropped_workspace_events: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ChannelHubInner {
     prepared: Option<PreparedIngress>,
     sequence: u64,
     committed: IngressSnapshot,
     active_this_turn: bool,
     workers: BTreeMap<String, AsyncWorkerSlot>,
-    worker_events: VecDeque<(u64, String, String)>,
+    groups: BTreeMap<String, WorkerGroup>,
+    group_join_timeout: Duration,
+    group_straggler_timeout: Duration,
+    worker_events: VecDeque<(u64, Vec<String>, String)>,
     workspace_events: VecDeque<(u64, String)>,
     dropped_worker_events: usize,
     dropped_workspace_events: usize,
     merged_files: Vec<String>,
+}
+
+impl Default for ChannelHubInner {
+    fn default() -> Self {
+        Self {
+            prepared: None,
+            sequence: 0,
+            committed: IngressSnapshot::default(),
+            active_this_turn: false,
+            workers: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            group_join_timeout: DEFAULT_GROUP_JOIN_TIMEOUT,
+            group_straggler_timeout: DEFAULT_GROUP_STRAGGLER_TIMEOUT,
+            worker_events: VecDeque::new(),
+            workspace_events: VecDeque::new(),
+            dropped_worker_events: 0,
+            dropped_workspace_events: 0,
+            merged_files: Vec::new(),
+        }
+    }
 }
 
 fn append_evidence(
@@ -209,7 +253,7 @@ impl ChannelHubInner {
     // One watermark across queues: a late producer (even with identical text)
     // cannot be acknowledged by an earlier request. The frozen frame survives
     // eviction from the bounded queues while that request is in flight.
-    fn enqueue_worker_event(&mut self, worker_id: String, text: String) -> bool {
+    fn enqueue_worker_event(&mut self, worker_ids: Vec<String>, text: String) -> bool {
         self.sequence += 1;
         let seq = self.sequence;
         let dropped = if self.worker_events.len() >= MAX_PENDING_EVENTS {
@@ -218,8 +262,133 @@ impl ChannelHubInner {
         } else {
             false
         };
-        self.worker_events.push_back((seq, worker_id, text));
+        self.worker_events.push_back((seq, worker_ids, text));
         dropped
+    }
+
+    fn format_group_event(
+        members: &[&CompletedGroupMember],
+        total_done: usize,
+        total_members: usize,
+        still_running: usize,
+    ) -> String {
+        let items: Vec<String> = members
+            .iter()
+            .map(|m| {
+                let merge_note = if m.merge_files > 0 {
+                    format!(", {} file(s) ready to auto-merge", m.merge_files)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}(id={}, {}, {:.1}s{})",
+                    m.name, m.id, m.status, m.elapsed_s, merge_note
+                )
+            })
+            .collect();
+        if still_running == 0 {
+            format!(
+                "group ({total_done}/{total_members} done): {} — call subagent(action='wait') to merge & collect all",
+                items.join(", ")
+            )
+        } else {
+            format!(
+                "group ({total_done}/{total_members} done, {still_running} still running): {} — call subagent(action='wait') to collect ready or wait for all",
+                items.join(", ")
+            )
+        }
+    }
+
+    /// Flush any grouped background completions whose join/straggler window elapsed.
+    fn flush_timed_out_groups(&mut self, now: Instant) {
+        let join_timeout = self.group_join_timeout;
+        let straggler_timeout = self.group_straggler_timeout;
+        let group_ids: Vec<String> = self.groups.keys().cloned().collect();
+        let mut to_enqueue: Vec<(Vec<String>, String)> = Vec::new();
+        let mut to_remove: Vec<String> = Vec::new();
+
+        for gid in group_ids {
+            let Some(group) = self.groups.get(&gid) else {
+                continue;
+            };
+            let remaining_running = group
+                .member_ids
+                .iter()
+                .filter(|mid| {
+                    self.workers
+                        .get(*mid)
+                        .is_some_and(|s| s.finished.is_none() && !s.collected)
+                })
+                .count();
+            let pending_slice = &group.completed[group.delivered_count..];
+            let uncollected: Vec<&CompletedGroupMember> = pending_slice
+                .iter()
+                .filter(|m| self.workers.get(&m.id).is_some_and(|s| !s.collected))
+                .collect();
+
+            if uncollected.is_empty() {
+                if remaining_running == 0 {
+                    to_remove.push(gid);
+                }
+                continue;
+            }
+
+            let timeout = if group.is_straggler {
+                straggler_timeout
+            } else {
+                join_timeout
+            };
+            let timed_out = remaining_running == 0
+                || group
+                    .first_pending_at
+                    .is_some_and(|t| now.saturating_duration_since(t) >= timeout);
+            if !timed_out {
+                continue;
+            }
+
+            let total_members = group.member_ids.len();
+            let total_done = group.completed.len();
+            let line = Self::format_group_event(
+                &uncollected,
+                total_done,
+                total_members,
+                remaining_running,
+            );
+            let ids: Vec<String> = uncollected.iter().map(|m| m.id.clone()).collect();
+            to_enqueue.push((ids, line));
+
+            if let Some(group_mut) = self.groups.get_mut(&gid) {
+                group_mut.delivered_count = group_mut.completed.len();
+                group_mut.first_pending_at = None;
+                group_mut.is_straggler = true;
+            }
+            if remaining_running == 0 {
+                to_remove.push(gid);
+            }
+        }
+
+        for gid in to_remove {
+            self.groups.remove(&gid);
+        }
+        for (ids, line) in to_enqueue {
+            if self.enqueue_worker_event(ids, line) {
+                self.dropped_worker_events += 1;
+            }
+        }
+    }
+
+    fn prune_collected_events_and_groups(&mut self) {
+        self.worker_events.retain(|(_, wids, _)| {
+            wids.iter()
+                .any(|wid| self.workers.get(wid).is_some_and(|s| !s.collected))
+        });
+        let workers = &self.workers;
+        self.groups.retain(|_, group| {
+            group
+                .member_ids
+                .iter()
+                .any(|mid| workers.get(mid).is_some_and(|s| !s.collected))
+        });
     }
 
     fn enqueue_workspace_event(&mut self, text: String) -> bool {
@@ -274,6 +443,18 @@ impl ChannelHub {
         mode: String,
         model: String,
     ) -> watch::Receiver<bool> {
+        self.register_worker_in_group(id, name, mode, model, None)
+    }
+
+    /// Register a newly spawned non-blocking subagent worker optionally belonging to a sibling group.
+    pub fn register_worker_in_group(
+        &self,
+        id: String,
+        name: String,
+        mode: String,
+        model: String,
+        group_id: Option<String>,
+    ) -> watch::Receiver<bool> {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.workers.insert(
@@ -283,6 +464,7 @@ impl ChannelHub {
                 name,
                 mode,
                 model,
+                group_id,
                 started_at: Instant::now(),
                 tool_calls: 0,
                 last_activity: "starting".into(),
@@ -292,6 +474,37 @@ impl ChannelHub {
             },
         );
         cancel_rx
+    }
+
+    /// Register a sibling group of 2+ background workers so their completions coalesce into
+    /// a single `<channels>` notification (with 30s partial / 15s straggler timeout fallback).
+    pub fn register_worker_group(&self, group_id: String, member_ids: Vec<String>) {
+        if member_ids.len() < 2 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for mid in &member_ids {
+            if let Some(slot) = g.workers.get_mut(mid) {
+                slot.group_id = Some(group_id.clone());
+            }
+        }
+        g.groups.insert(
+            group_id,
+            WorkerGroup {
+                member_ids,
+                completed: Vec::new(),
+                first_pending_at: None,
+                delivered_count: 0,
+                is_straggler: false,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub fn set_group_join_timeouts(&self, initial: Duration, straggler: Duration) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.group_join_timeout = initial;
+        g.group_straggler_timeout = straggler;
     }
 
     /// Update live in-flight activity telemetry for a running async worker.
@@ -339,7 +552,8 @@ impl ChannelHub {
         })
     }
 
-    /// Record completion of an async worker and push a compact notification to the `workers` channel.
+    /// Record completion of an async worker and push (or coalesce by group) a compact
+    /// notification to the `workers` channel.
     pub fn complete_worker(&self, id: &str, outcome: AsyncWorkerOutcome) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = g.workers.get_mut(id) {
@@ -347,20 +561,67 @@ impl ChannelHub {
                 .result
                 .get("status")
                 .and_then(Value::as_str)
-                .unwrap_or("completed");
-            let file_note = outcome
+                .unwrap_or("completed")
+                .to_owned();
+            let merge_files = outcome
                 .pending_merge
                 .as_ref()
-                .map(|m| format!(", {} file(s) ready to auto-merge", m.changed_files.len()))
-                .unwrap_or_default();
-            let line = format!(
-                "worker '{}' (id={}) {} in {:.1}s{} — call subagent(action='wait', ids=['{}']) to merge & collect full output",
-                slot.name, slot.id, status, outcome.elapsed_s, file_note, slot.id
-            );
+                .map(|m| m.changed_files.len())
+                .unwrap_or(0);
+            let elapsed_s = outcome.elapsed_s;
             let worker_id = slot.id.clone();
+            let worker_name = slot.name.clone();
+            let group_id = slot.group_id.clone();
             slot.finished = Some(outcome);
-            if g.enqueue_worker_event(worker_id, line) {
-                g.dropped_worker_events += 1;
+
+            if let Some(gid) = group_id
+                && g.groups.contains_key(&gid)
+            {
+                let now = Instant::now();
+                if let Some(group) = g.groups.get_mut(&gid) {
+                    if !group.completed.iter().any(|m| m.id == worker_id) {
+                        group.completed.push(CompletedGroupMember {
+                            id: worker_id,
+                            name: worker_name,
+                            status,
+                            elapsed_s,
+                            merge_files,
+                        });
+                    }
+                    group.first_pending_at.get_or_insert(now);
+                }
+                // Flush immediately if all members in this group have now completed.
+                let remaining_running = g
+                    .groups
+                    .get(&gid)
+                    .map(|group| {
+                        group
+                            .member_ids
+                            .iter()
+                            .filter(|mid| {
+                                g.workers
+                                    .get(*mid)
+                                    .is_some_and(|s| s.finished.is_none() && !s.collected)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if remaining_running == 0 {
+                    g.flush_timed_out_groups(now);
+                }
+            } else {
+                let file_note = if merge_files > 0 {
+                    format!(", {merge_files} file(s) ready to auto-merge")
+                } else {
+                    String::new()
+                };
+                let line = format!(
+                    "worker '{}' (id={}) {} in {:.1}s{} — call subagent(action='wait', ids=['{}']) to merge & collect full output",
+                    worker_name, worker_id, status, elapsed_s, file_note, worker_id
+                );
+                if g.enqueue_worker_event(vec![worker_id], line) {
+                    g.dropped_worker_events += 1;
+                }
             }
         }
         drop(g);
@@ -421,6 +682,7 @@ impl ChannelHub {
                 slot.cancel_tx.send_replace(true);
             }
         }
+        g.groups.clear();
         g.worker_events.clear();
         g.dropped_worker_events = 0;
         drop(g);
@@ -533,8 +795,7 @@ impl ChannelHub {
                         }
                     }
                     if !finished_keys.is_empty() {
-                        g.worker_events
-                            .retain(|(_, wid, _)| !finished_keys.iter().any(|k| k == wid));
+                        g.prune_collected_events_and_groups();
                     }
                     // Also handle explicitly requested already-collected IDs cleanly if none uncollected.
                     return Ok((out, still_running));
@@ -572,13 +833,163 @@ impl ChannelHub {
                     }
                 }
                 if !collected_ids.is_empty() {
-                    g.worker_events
-                        .retain(|(_, wid, _)| !collected_ids.iter().any(|k| k == wid));
+                    g.prune_collected_events_and_groups();
                 }
                 return Ok((out, running));
             }
 
             let remaining = deadline.saturating_duration_since(now);
+            tokio::select! {
+                biased;
+                _ = crate::agent::shell::cancelled(cancel_rx) => {
+                    anyhow::bail!("Cancelled while waiting for async subagent workers");
+                }
+                _ = tokio::time::sleep(remaining) => {}
+                _ = notified => {}
+            }
+        }
+    }
+
+    /// Smart coalescing wait for reactive 0-token wakeup when the parent is idle:
+    /// - Solo (ungrouped) workers wake immediately on completion.
+    /// - Grouped sibling workers hold until the whole group finishes, or until the
+    ///   group join/straggler timeout elapses (30s / 15s) to deliver partial results.
+    pub async fn wait_workers_coalesced(
+        &self,
+        timeout_secs: u64,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> anyhow::Result<(Vec<AsyncWorkerOutcome>, usize)> {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 600));
+        loop {
+            let notified = self.notify.notified();
+            let sleep_until: Instant;
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let matched_keys: Vec<String> = g
+                    .workers
+                    .values()
+                    .filter(|slot| !slot.collected)
+                    .map(|s| s.id.clone())
+                    .collect();
+
+                if matched_keys.is_empty() {
+                    return Ok((Vec::new(), 0));
+                }
+
+                let finished_keys: Vec<String> = matched_keys
+                    .iter()
+                    .filter(|k| {
+                        g.workers
+                            .get(*k)
+                            .is_some_and(|s| s.finished.is_some() && !s.collected)
+                    })
+                    .cloned()
+                    .collect();
+                let still_running = matched_keys
+                    .iter()
+                    .filter(|k| {
+                        g.workers
+                            .get(*k)
+                            .is_some_and(|s| s.finished.is_none() && !s.collected)
+                    })
+                    .count();
+
+                let now = Instant::now();
+                let has_solo_finished = finished_keys.iter().any(|k| {
+                    g.workers.get(k).is_some_and(|s| {
+                        s.group_id
+                            .as_ref()
+                            .is_none_or(|gid| !g.groups.contains_key(gid))
+                    })
+                });
+                let mut next_group_deadline: Option<Instant> = None;
+                let mut any_group_ready = false;
+                if !finished_keys.is_empty() && still_running > 0 && !has_solo_finished {
+                    let join_t = g.group_join_timeout;
+                    let straggler_t = g.group_straggler_timeout;
+                    for group in g.groups.values() {
+                        let group_running = group
+                            .member_ids
+                            .iter()
+                            .filter(|mid| {
+                                g.workers
+                                    .get(*mid)
+                                    .is_some_and(|s| s.finished.is_none() && !s.collected)
+                            })
+                            .count();
+                        let group_has_ready = group.member_ids.iter().any(|mid| {
+                            g.workers
+                                .get(mid)
+                                .is_some_and(|s| s.finished.is_some() && !s.collected)
+                        });
+                        if !group_has_ready {
+                            continue;
+                        }
+                        if group_running == 0 {
+                            any_group_ready = true;
+                            break;
+                        }
+                        let t_dur = if group.is_straggler {
+                            straggler_t
+                        } else {
+                            join_t
+                        };
+                        if let Some(first_at) = group.first_pending_at {
+                            let gd = first_at + t_dur;
+                            if now >= gd {
+                                any_group_ready = true;
+                                break;
+                            }
+                            next_group_deadline = Some(match next_group_deadline {
+                                Some(cur) => cur.min(gd),
+                                None => gd,
+                            });
+                        } else {
+                            any_group_ready = true;
+                            break;
+                        }
+                    }
+                }
+
+                let ready = still_running == 0
+                    || (!finished_keys.is_empty()
+                        && (has_solo_finished || any_group_ready || now >= deadline));
+
+                if ready {
+                    let mut out = Vec::with_capacity(finished_keys.len());
+                    for k in &finished_keys {
+                        if let Some(slot) = g.workers.get_mut(k) {
+                            slot.collected = true;
+                            if let Some(outcome) = slot.finished.take() {
+                                out.push(outcome);
+                            }
+                        }
+                    }
+                    // Advance straggler state for any partially collected group.
+                    for group in g.groups.values_mut() {
+                        if group.completed.len() > group.delivered_count {
+                            group.delivered_count = group.completed.len();
+                            group.first_pending_at = None;
+                            group.is_straggler = true;
+                        }
+                    }
+                    if !finished_keys.is_empty() {
+                        g.prune_collected_events_and_groups();
+                    }
+                    return Ok((out, still_running));
+                }
+
+                sleep_until = next_group_deadline.map_or(deadline, |gd| gd.min(deadline));
+            }
+
+            if *cancel_rx.borrow() {
+                anyhow::bail!("Cancelled while waiting for async subagent workers");
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return self.wait_workers(None, false, 1, cancel_rx).await;
+            }
+            let remaining = sleep_until.saturating_duration_since(now);
             tokio::select! {
                 biased;
                 _ = crate::agent::shell::cancelled(cancel_rx) => {
@@ -616,6 +1027,7 @@ impl ChannelHub {
         refreshed: bool,
     ) -> Option<String> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.flush_timed_out_groups(Instant::now());
         let budget = remaining.filter(|&seconds| {
             // Announce the initial limit, crossing a minute boundary, then
             // keep the existing second resolution for the final 30 seconds.
@@ -769,6 +1181,7 @@ impl ChannelHub {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.finish_turn();
         g.workers.retain(|_, s| !s.collected);
+        g.prune_collected_events_and_groups();
     }
 }
 
@@ -1133,5 +1546,203 @@ mod tests {
         // Tight budget (1/1) stays quiet on turn 1 before any call is spent.
         hub.clear_idle_workers();
         assert!(frame(1, 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn group_join_holds_until_all_complete_then_emits_single_consolidated_notice() {
+        let hub = ChannelHub::new();
+        let gid = "g-batch".to_owned();
+        let _r1 = hub.register_worker_in_group(
+            "w1".into(),
+            "alpha".into(),
+            "explore".into(),
+            "m".into(),
+            Some(gid.clone()),
+        );
+        let _r2 = hub.register_worker_in_group(
+            "w2".into(),
+            "beta".into(),
+            "explore".into(),
+            "m".into(),
+            Some(gid.clone()),
+        );
+        let _r3 = hub.register_worker_in_group(
+            "w3".into(),
+            "gamma".into(),
+            "worker".into(),
+            "m".into(),
+            Some(gid.clone()),
+        );
+        hub.register_worker_group(gid, vec!["w1".into(), "w2".into(), "w3".into()]);
+        let _ = hub.build_ingress_frame(None, RuntimeStatus::Empty);
+        hub.commit_ingress_frame();
+
+        let mk = |name: &str, elapsed_s: f64| AsyncWorkerOutcome {
+            result: json!({"name": name, "status": "completed"}),
+            pending_merge: None,
+            pending_verify: None,
+            elapsed_s,
+        };
+
+        // First two complete: individual completion notices are held until the group finishes.
+        hub.complete_worker("w1", mk("alpha", 1.2));
+        hub.complete_worker("w2", mk("beta", 2.4));
+        let mid = hub
+            .build_ingress_frame(None, RuntimeStatus::Empty)
+            .expect("running set changed");
+        assert!(
+            !mid.contains("call subagent(action='wait'"),
+            "partial completion before timeout must not nudge wait: {mid}"
+        );
+        assert!(
+            mid.contains("1 running in background: gamma(id=w3)"),
+            "{mid}"
+        );
+        hub.commit_ingress_frame();
+
+        // Third completes: single consolidated group notification is emitted.
+        hub.complete_worker("w3", mk("gamma", 3.1));
+        let done = hub
+            .build_ingress_frame(None, RuntimeStatus::Empty)
+            .expect("consolidated group completion");
+        assert!(done.contains("group (3/3 done):"), "{done}");
+        assert!(done.contains("alpha(id=w1, completed, 1.2s)"), "{done}");
+        assert!(done.contains("beta(id=w2, completed, 2.4s)"), "{done}");
+        assert!(done.contains("gamma(id=w3, completed, 3.1s)"), "{done}");
+        hub.commit_ingress_frame();
+
+        // Collecting all workers clears the group cleanly.
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let (outcomes, remaining) = hub
+            .wait_workers(None, true, 5, &mut cancel_rx)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), 3);
+        assert_eq!(remaining, 0);
+        assert!(
+            hub.build_ingress_frame(None, RuntimeStatus::Empty)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn group_join_flushes_partial_after_timeout_and_straggler_later() {
+        let hub = ChannelHub::new();
+        hub.set_group_join_timeouts(Duration::from_millis(25), Duration::from_millis(15));
+        let gid = "g-timeout".to_owned();
+        let _r1 = hub.register_worker_in_group(
+            "w1".into(),
+            "fast".into(),
+            "explore".into(),
+            "m".into(),
+            Some(gid.clone()),
+        );
+        let _r2 = hub.register_worker_in_group(
+            "w2".into(),
+            "slow".into(),
+            "explore".into(),
+            "m".into(),
+            Some(gid.clone()),
+        );
+        hub.register_worker_group(gid, vec!["w1".into(), "w2".into()]);
+        let _ = hub.build_ingress_frame(None, RuntimeStatus::Empty);
+        hub.commit_ingress_frame();
+
+        hub.complete_worker(
+            "w1",
+            AsyncWorkerOutcome {
+                result: json!({"name": "fast", "status": "completed"}),
+                pending_merge: None,
+                pending_verify: None,
+                elapsed_s: 0.5,
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(35)).await;
+
+        let partial = hub
+            .build_ingress_frame(None, RuntimeStatus::Empty)
+            .expect("partial group flush after timeout");
+        assert!(
+            partial.contains("group (1/2 done, 1 still running):"),
+            "{partial}"
+        );
+        assert!(
+            partial.contains("fast(id=w1, completed, 0.5s)"),
+            "{partial}"
+        );
+        hub.commit_ingress_frame();
+
+        hub.complete_worker(
+            "w2",
+            AsyncWorkerOutcome {
+                result: json!({"name": "slow", "status": "completed"}),
+                pending_merge: None,
+                pending_verify: None,
+                elapsed_s: 4.0,
+            },
+        );
+        let final_frame = hub
+            .build_ingress_frame(None, RuntimeStatus::Empty)
+            .expect("final straggler completion");
+        assert!(final_frame.contains("group (2/2 done):"), "{final_frame}");
+        assert!(
+            final_frame.contains("slow(id=w2, completed, 4.0s)"),
+            "{final_frame}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_workers_coalesced_waits_for_group_completion_in_single_wake() {
+        let hub = ChannelHub::new();
+        hub.set_group_join_timeouts(Duration::from_secs(5), Duration::from_secs(2));
+        let gid = "g-wake".to_owned();
+        let _r1 = hub.register_worker_in_group(
+            "w1".into(),
+            "a".into(),
+            "explore".into(),
+            "m".into(),
+            Some(gid.clone()),
+        );
+        let _r2 = hub.register_worker_in_group(
+            "w2".into(),
+            "b".into(),
+            "explore".into(),
+            "m".into(),
+            Some(gid.clone()),
+        );
+        hub.register_worker_group(gid, vec!["w1".into(), "w2".into()]);
+
+        let hub_bg = hub.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            hub_bg.complete_worker(
+                "w1",
+                AsyncWorkerOutcome {
+                    result: json!({"name": "a", "status": "completed"}),
+                    pending_merge: None,
+                    pending_verify: None,
+                    elapsed_s: 0.1,
+                },
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            hub_bg.complete_worker(
+                "w2",
+                AsyncWorkerOutcome {
+                    result: json!({"name": "b", "status": "completed"}),
+                    pending_merge: None,
+                    pending_verify: None,
+                    elapsed_s: 0.2,
+                },
+            );
+        });
+
+        let (_tx, mut cancel_rx) = watch::channel(false);
+        let (outcomes, remaining) = hub.wait_workers_coalesced(5, &mut cancel_rx).await.unwrap();
+        assert_eq!(
+            outcomes.len(),
+            2,
+            "both grouped workers should coalesce into one wake"
+        );
+        assert_eq!(remaining, 0);
     }
 }

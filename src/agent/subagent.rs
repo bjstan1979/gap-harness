@@ -2351,6 +2351,10 @@ pub async fn execute(
 
             let mut started = Vec::with_capacity(batch.specs.len());
             let contract = batch.contract;
+            let group_id = (batch.specs.len() >= 2)
+                .then(|| format!("g-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+            let mut planned = Vec::with_capacity(batch.specs.len());
+            let mut member_ids = Vec::with_capacity(batch.specs.len());
             for spec in batch.specs {
                 let id = format!("w-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
                 let model = pick_model(&spec, parent);
@@ -2359,18 +2363,26 @@ pub async fn execute(
                     SubagentMode::Worker | SubagentMode::Root => "worker",
                 }
                 .to_owned();
-                let worker_cancel = parent.channels.register_worker(
+                let worker_cancel = parent.channels.register_worker_in_group(
                     id.clone(),
                     spec.label.clone(),
                     mode_str.clone(),
                     model.clone(),
+                    group_id.clone(),
                 );
+                member_ids.push(id.clone());
                 started.push(json!({
                     "id": id,
                     "name": spec.label,
                     "mode": mode_str,
                     "model": model,
                 }));
+                planned.push((id, spec, worker_cancel));
+            }
+            if let Some(gid) = group_id.clone() {
+                parent.channels.register_worker_group(gid, member_ids);
+            }
+            for (id, spec, worker_cancel) in planned {
                 let cwd_buf = cwd.to_path_buf();
                 let parent_clone = parent.clone();
                 let id_for_task = id.clone();
@@ -2402,11 +2414,15 @@ pub async fn execute(
                     ),
                 });
             }
-            json!({
+            let mut payload = json!({
                 "status": "started",
                 "workers": started,
-                "hint": "Collect all workers in a single subagent(action='wait') call (omit ids or pass all ids together; wait_all defaults to true).",
-            })
+                "hint": "Continue non-overlapping work now; completions coalesce in <channels>, then collect once with subagent(action='wait').",
+            });
+            if let Some(gid) = group_id {
+                payload["group_id"] = json!(gid);
+            }
+            payload
         }
         "run" | "wait" => {
             match execute_parent_owned(call_id, args, cwd, parent, cancel_rx, events).await? {
